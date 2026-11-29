@@ -3,6 +3,9 @@
 #include "Core/Log.h"
 
 #include "MainComponent.h"
+#include "UI/SplashWindow.h"
+
+#include <BuildInfo.h>
 
 #if JUCE_WINDOWS
 // 予期しない終了の際に、例外コードと発生アドレスをログへ残す（仕様 6.3 のログ収集）。
@@ -27,7 +30,7 @@ public:
     EasyEQAssistantApplication() = default;
 
     const juce::String getApplicationName() override    { return eeq::strings::appName; }
-    const juce::String getApplicationVersion() override { return "0.1.0"; }
+    const juce::String getApplicationVersion() override { return eeq::buildinfo::version; }
     bool moreThanOneInstanceAllowed() override          { return true; }
 
     void initialise (const juce::String& commandLine) override
@@ -35,11 +38,19 @@ public:
        #if JUCE_WINDOWS
         SetUnhandledExceptionFilter (eeqCrashHandler);
        #endif
+        const auto args = juce::StringArray::fromTokens (commandLine, true);
+        const bool headless = args.contains ("--screenshot") || args.contains ("--no-splash");
+
+        if (! headless)
+            eeq::ui::SplashWindow::show();
+
         mainWindow = std::make_unique<MainWindow> (getApplicationName());
+
+        // メインウィンドウ（とデバイスを開く処理）が一巡してからスプラッシュを閉じる
+        juce::MessageManager::callAsync ([] { eeq::ui::SplashWindow::finish(); });
 
         // 画面の確認用: --screenshot <png> [--page N] [--size WxH] [--light] [--live] [--measure] [--sweep]
         // 起動して数秒後に画面を PNG に保存して終了する（UI のゴールデン確認・資料用。ロードマップ A-5）
-        const auto args = juce::StringArray::fromTokens (commandLine, true);
         if (const auto index = args.indexOf ("--screenshot"); index >= 0 && index + 1 < args.size())
             scheduleScreenshot (args, juce::File (args[index + 1].unquoted()));
     }

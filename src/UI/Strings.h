@@ -12,6 +12,10 @@ namespace eeq::strings
 // 必ず u8 プレフィックスを付け、C++20 の char8_t 版コンストラクタを使う。
 
 inline const juce::String appName { u8"Easy EQ assistant" };
+inline const juce::String splashTagline { u8"PA システムの測定と補正" };
+inline const juce::String splashBuilt { u8"ビルド " };
+inline const juce::String splashStarting { u8"オーディオデバイスを準備しています" };
+inline const juce::String splashReady { u8"準備ができました" };
 
 // 上部バー
 inline const juce::String deviceLabel { u8"デバイス" };

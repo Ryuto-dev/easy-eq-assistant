@@ -1,5 +1,7 @@
 #include "MainComponent.h"
 
+#include <BuildInfo.h>
+
 #include "Core/Log.h"
 #include "Core/MicPermission.h"
 #include "UI/Strings.h"
@@ -28,7 +30,8 @@ MainComponent::MainComponent()
       liveOverlay (engine)
 {
     context.sweep = &sweepSession;
-    eeq::log::write ("--- Easy EQ assistant started ---");
+    eeq::log::write ("--- Easy EQ assistant started --- v" + juce::String (eeq::buildinfo::version) + " commit " + eeq::buildinfo::commit
+                     + " built " + eeq::buildinfo::builtAt);
     setOpaque (true);
 
     // アプリ全体の LookAndFeel（ダイアログ・メニューもテーマに追従させる: issue #132）

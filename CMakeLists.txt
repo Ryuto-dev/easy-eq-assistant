@@ -10,7 +10,7 @@ if(APPLE)
     endif()
 endif()
 
-project(EasyEQAssistant VERSION 0.1.0 LANGUAGES C CXX)
+project(EasyEQAssistant VERSION 0.3.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -71,6 +71,21 @@ juce_add_gui_app(EasyEQAssistant
 )
 
 target_include_directories(EasyEQAssistant PRIVATE src)
+
+# ビルド情報（バージョン・コミット・日時）。ビルドのたびに更新する
+set(EEQ_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_custom_target(EasyEQBuildInfo
+    COMMAND "${CMAKE_COMMAND}" -DGIT=${GIT_EXECUTABLE} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+            -DOUT=${EEQ_GENERATED_DIR}/BuildInfo.h -DVERSION=${PROJECT_VERSION}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildInfo.cmake"
+    BYPRODUCTS "${EEQ_GENERATED_DIR}/BuildInfo.h"
+    VERBATIM)
+add_dependencies(EasyEQAssistant EasyEQBuildInfo)
+target_include_directories(EasyEQAssistant PRIVATE "${EEQ_GENERATED_DIR}")
+
+# スプラッシュ用の画像など（BinaryData）
+juce_add_binary_data(EasyEQAssets SOURCES assets/icons/splash_monogram.png)
+target_link_libraries(EasyEQAssistant PRIVATE EasyEQAssets)
 
 target_sources(EasyEQAssistant PRIVATE
     src/Main.cpp
@@ -141,6 +156,7 @@ target_sources(EasyEQAssistant PRIVATE
     src/UI/LiveModeOverlay.cpp
     src/UI/LiveModeOverlay.h
     src/UI/UiContext.h
+    src/UI/SplashWindow.h
     src/UI/LogFrequencyGraph.h
     src/UI/Theme.h
     src/UI/Buttons.h
