@@ -102,7 +102,7 @@ TEST (VirtualRig, TransferFunctionMatchesKnownSystemAtSeveralDelays)
         SCOPED_TRACE (extraMs);
         VirtualRig rig (rate, 256, roomWith ((int) std::lround (extraMs * rate / 1000.0)));
         startNoiseAndMeasure (rig, 16384, true);
-        rig.run (5.0);
+        rig.run (10.0);
 
         auto& measurement = rig.getEngine().getMeasurement();
         const auto estimate = measurement.estimateCurrentDelay (true);
@@ -158,6 +158,7 @@ TEST (VirtualRig, ClockDriftIsEstimatedAndCompensated)
     system.clockDriftPpm = 100.0;
     VirtualRig rig (rate, 256, system);
     startNoiseAndMeasure (rig, 16384, true);
+    rig.getEngine().getMeasurement().setClockDriftCompensation (true);
     rig.run (20.0);
 
     auto& measurement = rig.getEngine().getMeasurement();
