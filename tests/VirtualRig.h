@@ -11,6 +11,9 @@
 
 #include <juce_audio_devices/juce_audio_devices.h>
 
+#include <gtest/gtest.h>
+
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <random>
@@ -42,6 +45,14 @@ struct AudioEngineCallbackTestAccess
     }
 
     static void stopDevice (AudioEngine& engine) { engine.audioDeviceStopped(); }
+
+    // 解析スレッドの処理待ち（壁時計の固定待ちに頼らない。CPU が混んでいても結果が変わらないように）
+    static int ringPending (const AudioEngine& engine) { return engine.measurementRing.samplesAvailable(); }
+    static int ringCapacity (const AudioEngine& engine) { return engine.measurementRing.capacity(); }
+    static bool allSamplesProcessed (AudioEngine& engine)
+    {
+        return engine.getMeasurement().getSamplesConsumed() >= engine.measurementRing.getTotalWritten();
+    }
 };
 }
 
@@ -160,11 +171,31 @@ public:
             }
             written += device.blockSize;
 
-            if (b % 8 == 7)
-                std::this_thread::sleep_for (std::chrono::milliseconds (2));
+            // 背圧: リングが半分を超えたら解析スレッドが追いつくまで待つ（あふれてサンプルを捨てないように）
+            if (Access::ringPending (engine) > Access::ringCapacity (engine) / 4)
+                waitUntil ([this] { return Access::ringPending (engine) < Access::ringCapacity (engine) / 16; });
         }
 
-        std::this_thread::sleep_for (std::chrono::milliseconds (60)); // 解析スレッドが最後のフレームを出すまで
+        // 書き込んだサンプルをすべて処理し、最後のフレームが公開されるまで待つ
+        waitUntil ([this] { return Access::allSamplesProcessed (engine); });
+    }
+
+    /** 条件が満たされるまで待つ。60 秒たっても満たされなければテストを失敗にする（ハングさせない） */
+    template <typename Predicate>
+    void waitUntil (Predicate&& done)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds (60);
+
+        while (! done())
+        {
+            if (std::chrono::steady_clock::now() > deadline)
+            {
+                ADD_FAILURE() << "VirtualRig: the analysis thread did not catch up within 60 s";
+                return;
+            }
+
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
     }
 
     eeq::audio::AudioEngine& getEngine() noexcept { return engine; }

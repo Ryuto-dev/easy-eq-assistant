@@ -367,6 +367,7 @@ void MeasurementEngine::run()
             }
 
             drained += got;
+            samplesConsumed.fetch_add ((std::uint64_t) got, std::memory_order_release);
 
             if (drained > (1 << 20))
                 break; // 滞留しすぎたら一旦抜けてスレッド終了を確認する

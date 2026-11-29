@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+
 #include <juce_core/juce_core.h>
 
 #include <vector>
@@ -31,6 +34,7 @@ public:
         copyInto (measData.data(), measSamples, start1, size1, start2, size2);
 
         fifo.finishedWrite (size1 + size2);
+        totalWritten.fetch_add ((std::uint64_t) (size1 + size2), std::memory_order_release);
     }
 
     /** 解析スレッドから呼ぶ。実際に読めたサンプル数を返す */
@@ -47,6 +51,11 @@ public:
     }
 
     int samplesAvailable() const noexcept { return (int) fifo.getNumReady(); }
+    int capacity() const noexcept { return fifo.getTotalSize(); }
+
+    // これまでに書き込めたサンプル数の累計（あふれて捨てた分は含まない）。
+    // 解析スレッドの処理済み数と比べて「全部処理し終えたか」を判定する（テストハーネス用）
+    std::uint64_t getTotalWritten() const noexcept { return totalWritten.load (std::memory_order_acquire); }
 
     void reset() noexcept { fifo.reset(); }
 
@@ -70,6 +79,7 @@ private:
     }
 
     juce::AbstractFifo fifo;
+    std::atomic<std::uint64_t> totalWritten { 0 };
     std::vector<float> refData;
     std::vector<float> measData;
 };

@@ -3,8 +3,10 @@
 #include "Core/JuceModules.h"
 
 // エラーとデバイス情報をローカルのログファイルに保存する（仕様 6.3）。
-// macOS: ~/Library/Application Support/EasyEQAssistant/eeq.log
+// macOS: ~/Library/Logs/EasyEQAssistant/eeq.log（4 MB を超えると古い行から消える）
 // Windows: %APPDATA%\EasyEQAssistant\eeq.log
+// 単体テストなどアプリ以外から呼ばれたときは一時フォルダの EasyEQAssistant-tests/eeq-test.log に書く。
+// 環境変数 EEQ_LOG_FILE を指定すると、そのファイルに書く
 
 namespace eeq::log
 {

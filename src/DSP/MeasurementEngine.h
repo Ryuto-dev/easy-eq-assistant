@@ -30,6 +30,9 @@ public:
     void stopMeasurement();
     bool isMeasuring() const noexcept { return measuring.load (std::memory_order_relaxed); }
 
+    // リングから読み出して処理し終えたサンプル数の累計（フレームの公開まで済んだもの）
+    std::uint64_t getSamplesConsumed() const noexcept { return samplesConsumed.load (std::memory_order_acquire); }
+
     void resetAverages();
 
     /** Ref の遅延補償（issue #106）: Meas との時間合わせのため、Ref をこのサンプル数だけ遅らせてから
@@ -133,6 +136,7 @@ private:
     std::atomic<double> driftIntercept { 0.0 }, driftRateAtomic { 0.0 };
     std::atomic<bool> driftFitActive { false };
     std::atomic<std::uint64_t> driftProcessed { 0 };
+    std::atomic<std::uint64_t> samplesConsumed { 0 }; // リングから読んで処理（フレーム公開まで）を終えたサンプル数
     std::uint64_t nextDriftObservationAt = 0;
     std::vector<float> driftRef, driftMeas;
 
