@@ -323,7 +323,9 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             "ping, help, state, devices, setDevices{input,output,sampleRate,bufferSize}, "
             "measurement{action:start|stop}, frame{curve?,points?}, spl, noise{action:start|stop,levelDb?}, "
             "delay{samples|ms}, channel{output?,ref?,meas?,routingMask?}, temperature{c}, "
-            "log{lines?}, report, ui{page}, snapshots, align{a,b,crossoverHz?}"));
+            "log{lines?}, report, ui{page}, snapshots, snapshotSave{name?,micPoint?,systemName?}, "
+            "delayDetect{phat?,apply?}, rta, venue{...get/set,micPointName?}, systemAdd{name,outputChannel?}, "
+            "sweep{action:start|stop|status,seconds?}, align{a,b,crossoverHz?}"));
         return juce::var (o);
     }
 
@@ -513,16 +515,18 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             const auto step = juce::jmax (1, bins / points);
             const auto binHz = frame->sampleRate / (double) frame->fftSize;
 
-            juce::Array<juce::var> freqs, magnitude, coherence;
+            juce::Array<juce::var> freqs, magnitude, phase, coherence;
             for (int k = 1; k < bins; k += step)
             {
                 freqs.add (k * binHz);
                 magnitude.add (frame->magnitudeDb[(size_t) k]);
+                phase.add ((size_t) k < frame->phaseDeg.size() ? frame->phaseDeg[(size_t) k] : 0.0f);
                 coherence.add ((size_t) k < frame->coherence.size() ? frame->coherence[(size_t) k] : 0.0f);
             }
 
             o->setProperty ("freqHz", juce::var (freqs));
             o->setProperty ("magnitudeDb", juce::var (magnitude));
+            o->setProperty ("phaseDeg", juce::var (phase));
             o->setProperty ("coherence", juce::var (coherence));
         }
 
@@ -804,6 +808,276 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         eeq::log::write ("automation: align a=" + snapshotA->name + " b=" + snapshotB->name
                          + " crossover=" + juce::String (crossover, 1) + " relDelay=" + juce::String (align.relDelayMs, 2)
                          + " ms invert=" + (align.invertB ? "yes" : "no"));
+        return juce::var (o);
+    }
+
+    if (command == "delayDetect")
+    {
+        // D キーと同じ処理を遠隔から。apply: true なら検出値をそのまま適用する
+        const bool phat = has ("phat") ? (bool) args->getProperty ("phat") : true;
+        const auto estimate = measurement.estimateCurrentDelay (phat);
+
+        if (! estimate.valid)
+            return makeError (juce::String (u8"遅延を検出できませんでした（励起が鳴っているか、Ref/Meas の割り当てを確認してください）"));
+
+        bool applied = false;
+
+        if (has ("apply") && (bool) args->getProperty ("apply"))
+        {
+            const auto samples = juce::jlimit (0, eeq::dsp::MeasurementEngine::maxReferenceDelaySamples,
+                                               (int) std::lround (estimate.delaySamples));
+            measurement.setReferenceDelaySamples (samples);
+            uiState.appliedDelaySamples.store ((double) samples);
+            applied = true;
+            eeq::log::write ("automation: delay detected and applied " + juce::String (samples) + " samples");
+        }
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("samples", estimate.delaySamples);
+        o->setProperty ("ms", estimate.delaySamples * 1000.0 / juce::jmax (1.0, engine.getCurrentSampleRate()));
+        o->setProperty ("confidence", estimate.confidence);
+        o->setProperty ("peakToSidelobeDb", estimate.peakToSidelobe);
+        o->setProperty ("applied", applied);
+        return juce::var (o);
+    }
+
+    if (command == "rta")
+    {
+        eeq::dsp::RtaSplAnalyzer::RtaFrame rta;
+
+        if (! engine.getSplAnalyzer().tryCopyRta (rta))
+            return makeError (juce::String (u8"RTA を取得できませんでした（解析中）"));
+
+        juce::Array<juce::var> freqs, nominal, levels, peaks;
+        for (const auto f : rta.centerFreq) freqs.add (f);
+        for (const auto f : rta.nominalFreq) nominal.add (f);
+        for (const auto v : rta.levelDb) levels.add (v);
+        for (const auto v : rta.peakHoldDb) peaks.add (v);
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("centerFreqHz", juce::var (freqs));
+        o->setProperty ("nominalFreq", juce::var (nominal));
+        o->setProperty ("levelDb", juce::var (levels));
+        o->setProperty ("peakHoldDb", juce::var (peaks));
+        o->setProperty ("weighting", (int) engine.getSplAnalyzer().getWeighting());
+        return juce::var (o);
+    }
+
+    if (command == "venue")
+    {
+        auto& venue = project.currentVenue();
+
+        if (has ("name")) venue.name = getString ("name");
+        if (has ("temperatureC"))
+        {
+            venue.temperatureC = getDouble ("temperatureC");
+            uiState.airTemperatureC.store (venue.temperatureC);
+        }
+        if (has ("humidityPercent")) venue.humidityPercent = getDouble ("humidityPercent");
+        if (has ("subCrossoverHz")) venue.subCrossoverHz = getDouble ("subCrossoverHz");
+        if (has ("roomWidthM")) venue.roomWidthM = getDouble ("roomWidthM");
+        if (has ("roomDepthM")) venue.roomDepthM = getDouble ("roomDepthM");
+        if (has ("roomHeightM")) venue.roomHeightM = getDouble ("roomHeightM");
+
+        // micPointName があればマイクポイントを登録/更新する（座標は任意。既存点なら座標を上書き）
+        if (has ("micPointName"))
+        {
+            const auto pointName = getString ("micPointName").trim();
+
+            if (pointName.isNotEmpty())
+            {
+                auto existing = std::find_if (venue.micPoints.begin(), venue.micPoints.end(),
+                                              [&] (const auto& p) { return p.name == pointName; });
+
+                if (existing == venue.micPoints.end())
+                {
+                    eeq::core::MicPoint point;
+                    point.name = pointName;
+                    venue.micPoints.push_back (point);
+                    existing = std::prev (venue.micPoints.end());
+                }
+
+                if (has ("micPointDescription"))
+                    existing->description = getString ("micPointDescription");
+
+                if (has ("x") && has ("y") && has ("z"))
+                {
+                    existing->positionSet = true;
+                    existing->x = getDouble ("x");
+                    existing->y = getDouble ("y");
+                    existing->z = getDouble ("z");
+                }
+            }
+        }
+
+        juce::Array<juce::var> points;
+        for (const auto& p : venue.micPoints)
+        {
+            auto* po = new juce::DynamicObject();
+            po->setProperty ("name", p.name);
+            po->setProperty ("positionSet", p.positionSet);
+            po->setProperty ("x", p.x);
+            po->setProperty ("y", p.y);
+            po->setProperty ("z", p.z);
+            points.add (juce::var (po));
+        }
+
+        juce::Array<juce::var> systems;
+        for (const auto& s : venue.systems)
+        {
+            auto* so = new juce::DynamicObject();
+            so->setProperty ("name", s.name);
+            so->setProperty ("outputChannel", s.outputChannel);
+            so->setProperty ("delaySet", s.delaySet);
+            so->setProperty ("delayMs", s.delayMs);
+            so->setProperty ("invertPolarity", s.invertPolarity);
+            so->setProperty ("positionSet", s.positionSet);
+            so->setProperty ("x", s.x);
+            so->setProperty ("y", s.y);
+            so->setProperty ("z", s.z);
+            systems.add (juce::var (so));
+        }
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("name", venue.name);
+        o->setProperty ("temperatureC", venue.temperatureC);
+        o->setProperty ("humidityPercent", venue.humidityPercent);
+        o->setProperty ("subCrossoverHz", venue.subCrossoverHz);
+        o->setProperty ("roomWidthM", venue.roomWidthM);
+        o->setProperty ("roomDepthM", venue.roomDepthM);
+        o->setProperty ("roomHeightM", venue.roomHeightM);
+        o->setProperty ("micPoints", points);
+        o->setProperty ("systems", systems);
+        o->setProperty ("reverbRecords", (int) venue.reverbRecords.size());
+        o->setProperty ("snapshots", (int) project.snapshots().size());
+        return juce::var (o);
+    }
+
+    if (command == "systemAdd")
+    {
+        auto& systems = project.currentVenue().systems;
+        const auto name = getString ("name").trim();
+
+        if (name.isNotEmpty()
+            && std::any_of (systems.begin(), systems.end(), [&] (const auto& s) { return s.name == name; }))
+            return makeError (juce::String (u8"同じ名前の系統があります: ") + name);
+
+        eeq::core::SpeakerSystemInfo info;
+        info.name = name.isNotEmpty() ? name : juce::String (u8"系統 ") + juce::String ((int) systems.size() + 1);
+        info.outputChannel = has ("outputChannel") ? (int) getDouble ("outputChannel")
+                                                   : juce::jmax (0, engine.getOutputChannel());
+        const juce::Colour palette[] = { theme::get (theme::ColourId::accent), theme::get (theme::ColourId::snapshotPalette1),
+                                         theme::get (theme::ColourId::snapshotPalette3), theme::get (theme::ColourId::snapshotPalette4),
+                                         theme::get (theme::ColourId::snapshotPalette2), theme::get (theme::ColourId::snapshotPalette6) };
+        info.colour = palette[systems.size() % 6];
+        systems.push_back (info);
+        uiState.snapshotVersion.fetch_add (1);
+        eeq::log::write ("automation: system added " + info.name);
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("name", info.name);
+        o->setProperty ("outputChannel", info.outputChannel);
+        o->setProperty ("count", (int) systems.size());
+        return juce::var (o);
+    }
+
+    if (command == "snapshotSave")
+    {
+        // S キーと同じ（表示中のフレームに、表示と同じ補正をかけて保存する）
+        auto latest = context.latestDisplayFrame();
+
+        if (latest == nullptr || latest->averages == 0)
+            return makeError (juce::String (u8"保存できる測定結果がありません（測定を開始して平均をためてください）"));
+
+        eeq::core::Snapshot snapshot;
+        snapshot.name = getString ("name").trim();
+
+        if (snapshot.name.isEmpty())
+            snapshot.name = juce::Time::getCurrentTime().formatted ("%H:%M:%S");
+
+        snapshot.note = getString ("note");
+        snapshot.micPoint = getString ("micPoint").trim();
+        snapshot.systemName = getString ("systemName").trim();
+
+        if (snapshot.systemName.isEmpty())
+            snapshot.systemName = uiState.currentSystemName;
+
+        snapshot.temperatureC = uiState.airTemperatureC.load();
+        snapshot.timestamp = juce::Time::getCurrentTime();
+
+        const int paletteCount = 6;
+        snapshot.colour = theme::get ((theme::ColourId) ((int) theme::ColourId::snapshotPalette1
+                                                       + project.snapshots().size() % paletteCount));
+        snapshot.frame = *latest;
+        snapshot.delaySamples = uiState.appliedDelaySamples.load();
+
+        if (context.correction.isActive() && uiState.loopbackEnabled.load()
+            && context.correction.matches (snapshot.frame))
+        {
+            eeq::dsp::SpectrumFrame corrected;
+            context.correction.apply (snapshot.frame, corrected, true);
+            snapshot.frame = corrected;
+            snapshot.correctionApplied = true;
+        }
+
+        uiState.applyMicCalibration (snapshot.frame);
+
+        auto& snapshots = project.snapshots();
+        snapshots.push_back (std::move (snapshot));
+        uiState.snapshotVersion.fetch_add (1);
+        eeq::log::write ("automation: snapshot saved " + snapshot.name + " system=" + snapshot.systemName
+                         + " point=" + snapshot.micPoint);
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("name", snapshot.name);
+        o->setProperty ("systemName", snapshot.systemName);
+        o->setProperty ("micPoint", snapshot.micPoint);
+        o->setProperty ("index", (int) snapshots.size() - 1);
+        o->setProperty ("count", (int) snapshots.size());
+        return juce::var (o);
+    }
+
+    if (command == "sweep")
+    {
+        const auto action = getString ("action").isEmpty() ? juce::String ("status") : getString ("action");
+
+        if (action == "start")
+        {
+            sweepSession.startSweep (has ("seconds") ? getDouble ("seconds") : 10.0);
+            eeq::log::write ("automation: sweep started");
+        }
+        else if (action == "stop")
+        {
+            engine.stopExcitation();
+        }
+        else if (action != "status")
+        {
+            return makeError (juce::String (u8"action は start / stop / status です"));
+        }
+
+        const auto reverb = sweepSession.getReverb();
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("phase", (int) sweepSession.getPhase());
+        o->setProperty ("progress", sweepSession.getProgress());
+        o->setProperty ("failureText", sweepSession.getFailureText());
+        o->setProperty ("reverbBands", reverb != nullptr ? (int) reverb->bands.size() : 0);
+
+        if (reverb != nullptr)
+        {
+            o->setProperty ("sti", reverb->sti);
+            o->setProperty ("measuredAt", sweepSession.getResultTime().formatted ("%H:%M:%S"));
+
+            juce::Array<juce::var> t30;
+            for (const auto& band : reverb->bands)
+            {
+                if (band.t30 > 0.0)
+                    t30.add (band.t30);
+                else
+                    t30.add (juce::var());
+            }
+            o->setProperty ("t30", juce::var (t30));
+        }
+
         return juce::var (o);
     }
 
