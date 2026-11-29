@@ -8,6 +8,7 @@
 #include "Core/JuceModules.h"
 
 #include "Audio/AudioEngine.h"
+#include "Automation/AutomationServer.h"
 #include "Core/Log.h"
 #include "Core/ProjectStore.h"
 #include "Core/SystemCorrection.h"
@@ -69,6 +70,8 @@ private:
     juce::Component* componentForPage (int page);
     bool pageHasInspector (int page) const noexcept;
     void showShortcutHelp();
+    /** 自動操作サーバ（127.0.0.1）のコマンド。結果は juce::var、エラーは {"error":"..."} */
+    juce::var handleAutomationCommand (const juce::String& command, const juce::var& request);
     // 設定ファイルの保存先を確定させてから engine に渡す必要があるため、
     // 初期化順を保証するラッパ（メンバー宣言順に構築される）
     struct AppPropertiesStorage
@@ -129,6 +132,7 @@ private:
     eeq::ui::LogViewerTab logTab;
 
     eeq::ui::LiveModeOverlay liveOverlay;
+    eeq::automation::AutomationServer automationServer;
 
     int currentPage = pageMeasure;
     uint32_t lastSeenGeneration = 0;

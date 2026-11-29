@@ -14,4 +14,7 @@ namespace eeq::log
 /** ログに1行追記する（未初期化なら最初の呼び出しでファイルを作る） */
 void write (const juce::String& line);
 
+/** 現在のログファイル（自動操作サーバの log コマンドで読む） */
+juce::File currentLogFile();
+
 } // namespace eeq::log

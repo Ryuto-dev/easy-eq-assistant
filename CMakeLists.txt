@@ -170,8 +170,13 @@ target_sources(EasyEQAssistant PRIVATE
     src/Core/ProjectStore.h
     src/Core/Exporters.cpp
     src/Core/Exporters.h
+    src/Core/RoomReport.cpp
+    src/Core/RoomReport.h
+    src/Core/Idw.h
     src/Core/SystemCorrection.h
     src/Core/MicPermission.h
+    src/Automation/AutomationServer.cpp
+    src/Automation/AutomationServer.h
 )
 
 if(APPLE)
@@ -258,12 +263,14 @@ if(EASYEQ_BUILD_TESTS)
         tests/EndToEndTests.cpp
         tests/TransferFunctionRegressionTests.cpp
         tests/MeasurementRegressionTests.cpp
+        tests/RoomReportTests.cpp
         src/Audio/AudioEngine.cpp
         src/Audio/AggregateDevicePair.cpp
         src/Audio/BuiltInSpeakerKeepAlive.cpp
         src/Core/Log.cpp
         src/Core/ProjectStore.cpp
         src/Core/Exporters.cpp
+        src/Core/RoomReport.cpp
         src/DSP/TransferFunctionAccumulator.cpp
         src/DSP/MeasurementEngine.cpp
         src/DSP/DelayEstimator.cpp

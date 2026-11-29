@@ -26,6 +26,7 @@ public:
     juce::String getMicPointText (int row) const;
     int getNumSessions() const;
     juce::String getSessionText (int row) const;
+    void micPointRowSelected (int row);
 
 private:
     // ListBoxModel（会場一覧）
@@ -40,6 +41,9 @@ private:
     void loadProject();
     void loadProjectConfirmed();
     void exportReportPng();
+    void exportRoomReport();
+    void loadMicPointFields (int row);
+    void saveMicPointFields();
 
     UiContext& ctx;
 
@@ -51,15 +55,24 @@ private:
     juce::Label nameLabel, tempLabel2, humidityLabel, crossoverLabel, equipmentLabel, notesLabel;
     juce::TextEditor nameEditor, tempEditor, humidityEditor, crossoverEditor, equipmentEditor, notesEditor;
 
+    // 部屋の大きさ（m。部屋レポートの 3D 図と平面ヒートマップに使う。issue #99）
+    juce::Label roomSizeTitle, roomWidthLabel, roomDepthLabel, roomHeightLabel;
+    juce::TextEditor roomWidthEditor, roomDepthEditor, roomHeightEditor;
+
     juce::ListBox micPointList { {}, nullptr };
     std::unique_ptr<juce::ListBoxModel> micPointModel;
     juce::TextEditor micPointNameEditor, micPointDescEditor;
+    // マイクポイントの座標（m。原点 = ステージ側の壁の左隅・床）
+    juce::Label micPointPosLabel;
+    juce::TextEditor micPointXEditor, micPointYEditor, micPointZEditor;
     juce::TextButton micPointAddButton, micPointRemoveButton;
+    int editingMicPointRow = -1;
+    bool loadingMicPointFields = false;
 
     juce::ListBox sessionList { {}, nullptr };
     std::unique_ptr<juce::ListBoxModel> sessionModel;
 
-    juce::TextButton saveProjectButton, loadProjectButton, reportButton, clearProjectButton;
+    juce::TextButton saveProjectButton, loadProjectButton, reportButton, reportHtmlButton, clearProjectButton;
     juce::Label statusLabel;
 
     int selectedVenueIndex = 0;

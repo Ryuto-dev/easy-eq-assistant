@@ -1,0 +1,51 @@
+#pragma once
+
+#include "Core/JuceModules.h"
+
+#include <atomic>
+#include <functional>
+
+namespace eeq::automation
+{
+
+// アプリを外部（同じ Mac 上のスクリプト・エージェント）から操作するための、
+// ローカル（127.0.0.1）だけで待ち受ける JSON 行プロトコルのサーバ。
+//
+//   1 行 1 リクエスト:  {"cmd":"state"}                        （改行で区切る）
+//   1 行 1 応答:        {"ok":true,"result":{...}}
+//                       {"ok":false,"error":"..."}
+//
+// 画面・オーディオデバイスの操作はメッセージスレッドで行う（ハンドラを callAsync で呼ぶ）。
+// 認証は任意: 設定に automationToken があれば、各リクエストの "token" と一致することを要求する。
+// 現場で使うときはポートを固定（既定 47823）し、トークンはログに 1 度だけ書く。
+class AutomationServer : private juce::Thread
+{
+public:
+    /** コマンドを処理して結果を返す。エラーは {"error":"..."} を返す（サーバが ok:false にする） */
+    using Handler = std::function<juce::var (const juce::String& command, const juce::var& args)>;
+
+    AutomationServer();
+    ~AutomationServer() override;
+
+    /** 待ち受けを始める。port 0 なら OS が空きポートを選ぶ。戻り値は実際のポート（0 = 失敗） */
+    int start (int port, Handler handler, juce::String token = {});
+    void stop();
+
+    bool isRunning() const noexcept { return running.load (std::memory_order_relaxed); }
+    int getPort() const noexcept { return port.load (std::memory_order_relaxed); }
+
+private:
+    void run() override;
+    void handleClient (juce::StreamingSocket& client);
+    juce::String dispatch (const juce::String& line);
+
+    Handler handler;
+    juce::StreamingSocket listener;
+    juce::String expectedToken;
+    std::atomic<bool> running { false };
+    std::atomic<int> port { 0 };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutomationServer)
+};
+
+} // namespace eeq::automation

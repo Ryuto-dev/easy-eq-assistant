@@ -2,7 +2,10 @@
 
 #include <BuildInfo.h>
 
+#include <cmath>
+
 #include "Core/Log.h"
+#include "Core/RoomReport.h"
 #include "Core/MicPermission.h"
 #include "UI/Strings.h"
 #include "UI/Theme.h"
@@ -244,11 +247,452 @@ MainComponent::MainComponent()
 
     startTimerHz (30); // 解析は別スレッド、UI操作と表示更新は30Hzで維持
 
+    // 自動操作サーバ（127.0.0.1 のみ）。同じ Mac 上のスクリプト・エージェントから
+    // デバイス選択・測定・遅延・SPL・レポートを操作するための入口。
+    // 設定 automationServer=false で無効にできる。トークンはログに 1 度書く
+    {
+        auto* settings = appPropertiesStorage.properties.getUserSettings();
+
+        if (settings->getBoolValue ("automationServer", true))
+        {
+            auto token = juce::SystemStats::getEnvironmentVariable ("EEA_AUTOMATION_TOKEN", {});
+
+            if (token.isEmpty())
+                token = settings->getValue ("automationToken");
+
+            if (token.isEmpty())
+            {
+                token = juce::Uuid().toDashedString();
+                settings->setValue ("automationToken", token);
+                settings->saveIfNeeded();
+            }
+
+            const auto requestedPort = settings->getIntValue ("automationPort", 47823);
+            const auto actualPort = automationServer.start (
+                requestedPort,
+                [this] (const juce::String& command, const juce::var& request)
+                {
+                    return handleAutomationCommand (command, request);
+                },
+                token);
+
+            if (actualPort > 0)
+                eeq::log::write ("automation server: 127.0.0.1:" + juce::String (actualPort) + " token " + token);
+            else
+                eeq::log::write ("automation server: FAILED to listen on port " + juce::String (requestedPort));
+        }
+    }
+
     lastAutoSave = juce::Time::getCurrentTime();
+}
+
+juce::var MainComponent::handleAutomationCommand (const juce::String& command, const juce::var& request)
+{
+    auto* args = request.getDynamicObject();
+
+    auto makeError = [] (const juce::String& message)
+    {
+        auto* object = new juce::DynamicObject();
+        object->setProperty ("error", message);
+        return juce::var (object);
+    };
+    auto has = [args] (const char* key) { return args != nullptr && args->hasProperty (key); };
+    auto getString = [args] (const char* key) { return args != nullptr ? args->getProperty (key).toString() : juce::String(); };
+    auto getDouble = [args] (const char* key, double fallback = 0.0)
+    {
+        return args != nullptr ? (double) args->getProperty (key) : fallback;
+    };
+
+    auto& measurement = engine.getMeasurement();
+
+    if (command == "ping")
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("app", "EasyEQAssistant");
+        o->setProperty ("version", eeq::buildinfo::version);
+        o->setProperty ("commit", eeq::buildinfo::commit);
+        return juce::var (o);
+    }
+
+    if (command == "help")
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("commands", juce::String (
+            "ping, help, state, devices, setDevices{input,output,sampleRate,bufferSize}, "
+            "measurement{action:start|stop}, frame{curve?,points?}, spl, noise{action:start|stop,levelDb?}, "
+            "delay{samples|ms}, channel{output?,ref?,meas?,routingMask?}, temperature{c}, "
+            "log{lines?}, report, ui{page}"));
+        return juce::var (o);
+    }
+
+    if (command == "state")
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("version", eeq::buildinfo::version);
+        o->setProperty ("commit", eeq::buildinfo::commit);
+        o->setProperty ("inputDevice", engine.getSelectedInputDeviceName());
+        o->setProperty ("outputDevice", engine.getSelectedOutputDeviceName());
+        o->setProperty ("sampleRate", engine.getCurrentSampleRate());
+        o->setProperty ("bufferSize", engine.getCurrentBufferSize());
+        o->setProperty ("status", engine.getStatusText());
+        o->setProperty ("measuring", measurement.isMeasuring());
+        o->setProperty ("averages", measurement.getAverages());
+        o->setProperty ("averageCapacity", measurement.getAverageCapacity());
+        o->setProperty ("fftSize", measurement.getFftSize());
+        o->setProperty ("refDelaySamples", measurement.getReferenceDelaySamples());
+        o->setProperty ("estimatedDriftPpm", (double) measurement.getEstimatedDriftPpm());
+        o->setProperty ("compensatedDriftPpm", (double) measurement.getCompensatedDriftPpm());
+        o->setProperty ("driftRealignments", measurement.getDriftRealignments());
+        o->setProperty ("noiseAudible", engine.isExcitationAudible());
+        o->setProperty ("noiseLevelDb", (double) engine.getNoiseLevelDb());
+        o->setProperty ("outputChannel", engine.getOutputChannel());
+        o->setProperty ("refChannel", engine.getRefChannel());
+        o->setProperty ("measChannel", engine.getMeasChannel());
+        o->setProperty ("routingMask", (juce::int64) engine.getOutputRoutingMask());
+        o->setProperty ("venue", project.currentVenue().name);
+        o->setProperty ("systems", (int) project.currentVenue().systems.size());
+        o->setProperty ("snapshots", (int) project.snapshots().size());
+        o->setProperty ("page", currentPage);
+        o->setProperty ("outputCeilingDb", (double) engine.getOutputCeilingDb());
+
+        eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
+
+        if (engine.getSplAnalyzer().tryCopySpl (spl))
+        {
+            auto* so = new juce::DynamicObject();
+            so->setProperty ("currentDb", spl.currentDb);
+            so->setProperty ("leq1minDb", spl.leq1minDb);
+            so->setProperty ("leq15minDb", spl.leq15minDb);
+            so->setProperty ("leqSessionDb", spl.leqSessionDb);
+            so->setProperty ("peakDb", spl.peakDb);
+            so->setProperty ("hasSignal", spl.hasSignal);
+            o->setProperty ("spl", juce::var (so));
+        }
+
+        return juce::var (o);
+    }
+
+    if (command == "devices")
+    {
+        auto* o = new juce::DynamicObject();
+
+        auto toStringArrayVar = [] (const juce::StringArray& values)
+        {
+            juce::Array<juce::var> list;
+            for (const auto& v : values)
+                list.add (v);
+            return juce::var (list);
+        };
+
+        o->setProperty ("inputs", toStringArrayVar (engine.getAvailableDeviceNames (true)));
+        o->setProperty ("outputs", toStringArrayVar (engine.getAvailableDeviceNames (false)));
+        o->setProperty ("currentInput", engine.getSelectedInputDeviceName());
+        o->setProperty ("currentOutput", engine.getSelectedOutputDeviceName());
+        o->setProperty ("sampleRate", engine.getCurrentSampleRate());
+        o->setProperty ("bufferSize", engine.getCurrentBufferSize());
+
+        juce::Array<juce::var> rates;
+        for (const auto r : engine.getAvailableSampleRates())
+            rates.add (r);
+        o->setProperty ("sampleRates", juce::var (rates));
+
+        juce::Array<juce::var> buffers;
+        for (const auto b : engine.getAvailableBufferSizes())
+            buffers.add (b);
+        o->setProperty ("bufferSizes", juce::var (buffers));
+
+        juce::Array<int> inputIndices, outputIndices;
+        juce::StringArray inputNames, outputNames;
+        engine.getOpenedInputChannels (inputIndices, inputNames);
+        engine.getOpenedOutputChannels (outputIndices, outputNames);
+        o->setProperty ("openedInputChannels", toStringArrayVar (inputNames));
+        o->setProperty ("openedOutputChannels", toStringArrayVar (outputNames));
+
+        return juce::var (o);
+    }
+
+    if (command == "setDevices")
+    {
+        juce::String error;
+
+        if (has ("input"))
+            error = engine.selectInputDevice (getString ("input"));
+
+        if (error.isEmpty() && has ("output"))
+            error = engine.selectOutputDevice (getString ("output"));
+
+        if (error.isEmpty() && (has ("sampleRate") || has ("bufferSize")))
+            error = engine.applyRateAndBuffer (has ("sampleRate") ? getDouble ("sampleRate") : engine.getCurrentSampleRate(),
+                                               has ("bufferSize") ? (int) getDouble ("bufferSize") : engine.getCurrentBufferSize());
+
+        if (error.isNotEmpty())
+            return makeError (error);
+
+        eeq::log::write ("automation: setDevices input=" + engine.getSelectedInputDeviceName()
+                         + " output=" + engine.getSelectedOutputDeviceName());
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("inputDevice", engine.getSelectedInputDeviceName());
+        o->setProperty ("outputDevice", engine.getSelectedOutputDeviceName());
+        o->setProperty ("sampleRate", engine.getCurrentSampleRate());
+        o->setProperty ("bufferSize", engine.getCurrentBufferSize());
+        return juce::var (o);
+    }
+
+    if (command == "measurement")
+    {
+        const auto action = getString ("action").toLowerCase();
+
+        if (action == "start")
+        {
+            measurement.startMeasurement();
+            eeq::log::write ("automation: measurement start");
+        }
+        else if (action == "stop")
+        {
+            measurement.stopMeasurement();
+            eeq::log::write ("automation: measurement stop");
+        }
+        else
+        {
+            return makeError (juce::String (u8"action は start か stop です"));
+        }
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("measuring", measurement.isMeasuring());
+        return juce::var (o);
+    }
+
+    if (command == "frame")
+    {
+        auto frame = measurement.getLatestFrame();
+
+        if (frame == nullptr)
+            return makeError (juce::String (u8"まだ測定結果がありません（measurement start のあと、音を出して待ってください）"));
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("fftSize", frame->fftSize);
+        o->setProperty ("sampleRate", frame->sampleRate);
+        o->setProperty ("averages", frame->averages);
+        o->setProperty ("refDelaySamples", frame->refDelaySamples);
+        o->setProperty ("hasReliableCoherence", frame->hasReliableCoherence());
+
+        double coherenceSum = 0.0;
+        int coherenceCount = 0;
+
+        if (frame->hasReliableCoherence() && ! frame->coherence.empty() && frame->fftSize > 0)
+        {
+            const auto binHz = frame->sampleRate / (double) frame->fftSize;
+
+            for (int k = (int) std::ceil (100.0 / binHz); k <= (int) std::floor (10000.0 / binHz) && k < (int) frame->coherence.size(); ++k)
+            {
+                coherenceSum += frame->coherence[(size_t) k];
+                ++coherenceCount;
+            }
+        }
+
+        o->setProperty ("coherenceMean", coherenceCount > 0 ? coherenceSum / coherenceCount : -1.0);
+
+        const auto levels = eeq::core::report::octaveBandLevels (*frame);
+        juce::Array<juce::var> bandLevels;
+        for (const auto level : levels)
+        {
+            if (std::isfinite (level))
+                bandLevels.add (level);
+            else
+                bandLevels.add (juce::var());
+        }
+        o->setProperty ("octaveLevelsDb", juce::var (bandLevels));
+
+        if (has ("curve") && (bool) args->getProperty ("curve") && ! frame->magnitudeDb.empty())
+        {
+            const auto points = juce::jlimit (32, 4096, (int) getDouble ("points", 512));
+            const auto bins = (int) frame->magnitudeDb.size();
+            const auto step = juce::jmax (1, bins / points);
+            const auto binHz = frame->sampleRate / (double) frame->fftSize;
+
+            juce::Array<juce::var> freqs, magnitude, coherence;
+            for (int k = 1; k < bins; k += step)
+            {
+                freqs.add (k * binHz);
+                magnitude.add (frame->magnitudeDb[(size_t) k]);
+                coherence.add ((size_t) k < frame->coherence.size() ? frame->coherence[(size_t) k] : 0.0f);
+            }
+
+            o->setProperty ("freqHz", juce::var (freqs));
+            o->setProperty ("magnitudeDb", juce::var (magnitude));
+            o->setProperty ("coherence", juce::var (coherence));
+        }
+
+        return juce::var (o);
+    }
+
+    if (command == "spl")
+    {
+        eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
+
+        if (! engine.getSplAnalyzer().tryCopySpl (spl))
+            return makeError (juce::String (u8"SPL を取得できませんでした（解析中）"));
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("currentDb", spl.currentDb);
+        o->setProperty ("leq1minDb", spl.leq1minDb);
+        o->setProperty ("leq15minDb", spl.leq15minDb);
+        o->setProperty ("leqSessionDb", spl.leqSessionDb);
+        o->setProperty ("peakDb", spl.peakDb);
+        o->setProperty ("sessionSeconds", spl.sessionSeconds);
+        o->setProperty ("hasSignal", spl.hasSignal);
+        o->setProperty ("weighting", (int) engine.getSplAnalyzer().getWeighting());
+        o->setProperty ("calibrationOffsetDb", engine.getSplAnalyzer().getCalibrationOffsetDb());
+        return juce::var (o);
+    }
+
+    if (command == "noise")
+    {
+        const auto action = getString ("action").toLowerCase();
+
+        if (has ("levelDb"))
+            engine.setNoiseLevelDb ((float) getDouble ("levelDb"));
+
+        if (action == "start")
+        {
+            engine.startExcitation();
+            eeq::log::write ("automation: noise start");
+        }
+        else if (action == "stop")
+        {
+            engine.stopExcitation();
+            eeq::log::write ("automation: noise stop");
+        }
+        else
+        {
+            return makeError (juce::String (u8"action は start か stop です"));
+        }
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("audible", engine.isExcitationAudible());
+        o->setProperty ("levelDb", (double) engine.getNoiseLevelDb());
+        return juce::var (o);
+    }
+
+    if (command == "delay")
+    {
+        int samples = -1;
+
+        if (has ("samples"))
+            samples = (int) getDouble ("samples");
+        else if (has ("ms"))
+            samples = (int) std::lround (getDouble ("ms") * engine.getCurrentSampleRate() / 1000.0);
+        else
+            return makeError (juce::String (u8"samples か ms を指定してください"));
+
+        samples = juce::jlimit (0, eeq::dsp::MeasurementEngine::maxReferenceDelaySamples, samples);
+        measurement.setReferenceDelaySamples (samples);
+        uiState.appliedDelaySamples.store ((double) samples);
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("samples", samples);
+        o->setProperty ("ms", samples * 1000.0 / juce::jmax (1.0, engine.getCurrentSampleRate()));
+        return juce::var (o);
+    }
+
+    if (command == "channel")
+    {
+        if (has ("output"))
+            engine.setOutputChannel ((int) getDouble ("output"));
+
+        if (has ("ref"))
+            engine.setRefChannel ((int) getDouble ("ref"));
+
+        if (has ("meas"))
+            engine.setMeasChannel ((int) getDouble ("meas"));
+
+        if (has ("routingMask"))
+            engine.setOutputRoutingMask ((juce::uint64) (juce::int64) getDouble ("routingMask"));
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("outputChannel", engine.getOutputChannel());
+        o->setProperty ("refChannel", engine.getRefChannel());
+        o->setProperty ("measChannel", engine.getMeasChannel());
+        o->setProperty ("routingMask", (juce::int64) engine.getOutputRoutingMask());
+        return juce::var (o);
+    }
+
+    if (command == "temperature")
+    {
+        const auto celsius = getDouble ("c", 20.0);
+        uiState.airTemperatureC.store (celsius);
+        project.currentVenue().temperatureC = celsius;
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("c", celsius);
+        return juce::var (o);
+    }
+
+    if (command == "log")
+    {
+        const auto lines = juce::jlimit (1, 5000, (int) getDouble ("lines", 80));
+        const auto file = eeq::log::currentLogFile();
+
+        if (! file.existsAsFile())
+            return makeError (juce::String (u8"ログファイルがありません: ") + file.getFullPathName());
+
+        auto all = juce::StringArray::fromLines (file.loadFileAsString());
+        const auto start = juce::jmax (0, all.size() - lines);
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("path", file.getFullPathName());
+        o->setProperty ("lines", all.joinIntoString ("\n", start, lines));
+        return juce::var (o);
+    }
+
+    if (command == "report")
+    {
+        const auto& venue = project.currentVenue();
+        const auto data = eeq::core::report::collect (venue, eeq::buildinfo::version, eeq::buildinfo::commit);
+        const auto dir = eeq::core::report::reportDirectory (eeq::core::report::defaultReportBase(),
+                                                             venue.name, juce::Time::getCurrentTime());
+        const auto error = eeq::core::report::writeReport (data, dir);
+
+        if (error.isNotEmpty())
+            return makeError (error);
+
+        eeq::log::write ("automation: report written to " + dir.getFullPathName());
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("directory", dir.getFullPathName());
+        o->setProperty ("summary", dir.getChildFile ("summary.html").getFullPathName());
+        o->setProperty ("full", dir.getChildFile ("report.html").getFullPathName());
+        return juce::var (o);
+    }
+
+    if (command == "ui")
+    {
+        const auto page = getString ("page").toLowerCase();
+        const std::pair<const char*, int> pages[] = {
+            { "setup", pageSetup }, { "measure", pageMeasure }, { "delay", pageDelay }, { "eq", pageEq },
+            { "apply", pageApply }, { "rta", pageRta }, { "limit", pageLimit }, { "tools", pageTools },
+            { "venue", pageVenue }, { "reverb", pageReverb }, { "log", pageLog }
+        };
+
+        for (const auto& entry : pages)
+            if (page == entry.first)
+            {
+                showPage (entry.second);
+                auto* o = new juce::DynamicObject();
+                o->setProperty ("page", entry.first);
+                return juce::var (o);
+            }
+
+        return makeError (juce::String (u8"page が不明です: ") + page);
+    }
+
+    return makeError (juce::String (u8"不明な cmd です: ") + command);
 }
 
 MainComponent::~MainComponent()
 {
+    automationServer.stop();
     stopTimer();
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
 

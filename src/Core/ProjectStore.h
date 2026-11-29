@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../DSP/PEQ.h"
+#include "../DSP/SweepAnalysis.h"
 #include "../DSP/TransferFunctionAccumulator.h"
 
 #include "Core/JuceModules.h"
@@ -52,10 +53,29 @@ struct Snapshot
     eeq::dsp::SpectrumFrame frame;
 };
 
+// 部屋の座標（多地点測定・部屋レポート。issue #99）: 単位 m。
+//   原点 = ステージ側の壁の左隅（客席からステージを見て左）、床の高さ
+//   x = 左右（客席からステージを見て右へ +）、y = 前後（ステージ側 = 0、後方へ +）、z = 高さ（床 = 0）
 struct MicPoint
 {
     juce::String name;
     juce::String description;
+    bool positionSet = false; // 座標を入れたか（入れていない点は 3D 図に出さない）
+    double x = 0.0, y = 0.0, z = 0.0;
+};
+
+// 残響測定 1 回分の記録（issue #99 / 残響レポート）。減衰曲線は 10 ms ごとに間引いて保存する
+struct ReverbRecord
+{
+    juce::String id;          // 一意な識別子（Uuid）
+    juce::Time timestamp;
+    juce::String micPoint;    // 測った位置（会場のマイクポイント名。空 = 未選択）
+    double sampleRate = 0.0;
+    eeq::dsp::ReverbResult result; // 帯域ごとの値（0 = 測れなかった、hasClarity = 明瞭度が有効）＋最後に広帯域
+
+    /** 解析結果から記録を作る（曲線を間引き、最長 6 秒に切る） */
+    static ReverbRecord fromResult (const eeq::dsp::ReverbResult& result, const juce::String& micPoint,
+                                    double sampleRate, juce::Time when);
 };
 
 // スピーカー構成の1系統（仕様 3.3.4 / 6.4）。会場メモと測定UIで共通にする
@@ -77,6 +97,10 @@ struct SpeakerSystemInfo
     bool entered = false;          // 卓・プロセッサーに入力済み（チェックリスト）
     juce::String tuningNote;       // 決めた根拠など（「サブ基準 +2.1 ms、FOH で測定」）
     juce::Time tuningUpdated;
+
+    // 部屋の中の位置（任意。部屋レポートの 3D 図に出す。座標の決め方は MicPoint と同じ）
+    bool positionSet = false;
+    double x = 0.0, y = 0.0, z = 0.0;
 };
 
 struct Session
@@ -97,9 +121,13 @@ struct Venue
     juce::String equipment; // 使用機材とマイクのゲイン位置
     double subCrossoverHz = 0.0; // 0 = 未入力（仕様 3.3.3: 既定値を置かない）
 
+    // 部屋の大きさ（m。0 = 未入力）。幅 = x、奥行き = y、高さ = z（MicPoint の座標の決め方）
+    double roomWidthM = 0.0, roomDepthM = 0.0, roomHeightM = 0.0;
+
     std::vector<SpeakerSystemInfo> systems;
     std::vector<MicPoint> micPoints;
     std::vector<Session> sessions;
+    std::vector<ReverbRecord> reverbRecords; // 残響測定の記録（測った順）
 
     // この版が知らない項目（新しい版で保存したファイルを開いたとき）。保存時にそのまま書き戻して消さない（A-7）
     juce::NamedValueSet unknownProperties;
@@ -139,7 +167,8 @@ public:
 
     // ---- ファイル形式のバージョン管理（ロードマップ A-7）----
     /** このアプリが書く形式の版。読み込みは古い版から migrate() で上げる */
-    static constexpr int formatVersion = 2;
+    // v3: 部屋の大きさ・マイクポイント/系統の座標・残響測定の記録（issue #99）
+    static constexpr int formatVersion = 3;
     /** 読み込んだファイルの版（新しい版なら formatVersion より大きい） */
     int getLoadedVersion() const noexcept { return loadedVersion; }
     /** 最上位でこの版が知らない項目（自動保存にも渡して消さない） */
@@ -170,6 +199,8 @@ private:
     static Venue venueFromVar (const juce::var& v);
     static juce::var snapshotToVar (const Snapshot& snapshot);
     static Snapshot snapshotFromVar (const juce::var& v);
+    static juce::var reverbRecordToVar (const ReverbRecord& record);
+    static ReverbRecord reverbRecordFromVar (const juce::var& v);
     static juce::var frameToVar (const eeq::dsp::SpectrumFrame& frame);
     static eeq::dsp::SpectrumFrame frameFromVar (const juce::var& v);
     static juce::var correctionToVar (const eeq::dsp::SpectrumFrame& frame, double delaySamples, const juce::Time& measuredAt, bool active);

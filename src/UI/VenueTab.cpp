@@ -2,9 +2,12 @@
 
 #include "../Core/Log.h"
 #include "../Core/Exporters.h"
+#include "../Core/RoomReport.h"
 #include "Buttons.h"
 #include "Strings.h"
 #include "Theme.h"
+
+#include <BuildInfo.h>
 
 namespace eeq::ui
 {
@@ -25,6 +28,8 @@ public:
         g.setFont (juce::Font (juce::FontOptions (12.0f)));
         g.drawText (owner.getMicPointText (rowNumber), 6, 0, width - 10, height, juce::Justification::centredLeft);
     }
+
+    void selectedRowsChanged (int lastRowSelected) override { owner.micPointRowSelected (lastRowSelected); }
 
 private:
     VenueTab& owner;
@@ -149,6 +154,26 @@ VenueTab::VenueTab (UiContext& context)
     humidityEditor.setInputRestrictions (6, "0123456789.");
     crossoverEditor.setInputRestrictions (8, "0123456789.");
 
+    // ---- 部屋の大きさ（部屋レポートの 3D 図・平面ヒートマップ。issue #99） ----
+    roomSizeTitle.setText (juce::String (u8"部屋の大きさ (m。レポートの 3D 図に使う)"), juce::dontSendNotification);
+    styleLabel (roomSizeTitle, 12.0f, false);
+    addAndMakeVisible (roomSizeTitle);
+
+    auto makeDim = [this] (juce::Label& label, juce::TextEditor& editor, const juce::String& title)
+    {
+        label.setText (title, juce::dontSendNotification);
+        styleLabel (label);
+        addAndMakeVisible (label);
+        styleTextEditor (editor);
+        editor.setInputRestrictions (6, "0123456789.");
+        editor.setTextToShowWhenEmpty ("0", theme::get (theme::ColourId::textDim));
+        editor.onTextChange = [this] { saveFieldsToVenue(); };
+        addAndMakeVisible (editor);
+    };
+    makeDim (roomWidthLabel, roomWidthEditor, juce::String (u8"幅"));
+    makeDim (roomDepthLabel, roomDepthEditor, juce::String (u8"奥行"));
+    makeDim (roomHeightLabel, roomHeightEditor, juce::String (u8"高さ"));
+
     // ---- マイクポイント ----
     micPointsTitle.setText (strings::venueMicPoints, juce::dontSendNotification);
     styleLabel (micPointsTitle, 12.5f, false);
@@ -164,6 +189,23 @@ VenueTab::VenueTab (UiContext& context)
     micPointDescEditor.setTextToShowWhenEmpty (strings::venueMicPointDesc, theme::get (theme::ColourId::textDim));
     addAndMakeVisible (micPointNameEditor);
     addAndMakeVisible (micPointDescEditor);
+
+    // 座標（m）。選んだマイクポイントの位置を入れると、部屋レポートの 3D 図と平面ヒートマップに出る
+    micPointPosLabel.setText (juce::String (u8"位置 x / y / z (m)"), juce::dontSendNotification);
+    styleLabel (micPointPosLabel, 11.0f);
+    addAndMakeVisible (micPointPosLabel);
+
+    auto makeCoord = [this] (juce::TextEditor& editor, const juce::String& emptyText)
+    {
+        styleTextEditor (editor);
+        editor.setInputRestrictions (6, "0123456789.-");
+        editor.setTextToShowWhenEmpty (emptyText, theme::get (theme::ColourId::textDim));
+        editor.onTextChange = [this] { saveMicPointFields(); };
+        addAndMakeVisible (editor);
+    };
+    makeCoord (micPointXEditor, "x");
+    makeCoord (micPointYEditor, "y");
+    makeCoord (micPointZEditor, "z");
 
     styleButton (micPointAddButton);
     micPointAddButton.setButtonText (strings::addButton);
@@ -232,6 +274,13 @@ VenueTab::VenueTab (UiContext& context)
     reportButton.setButtonText (strings::venueReportButton);
     reportButton.onClick = [this] { exportReportPng(); };
     addAndMakeVisible (reportButton);
+
+    // A4 1 枚の部屋レポート（3D 図・平面ヒートマップ・帯域表・残響。issue #99）。
+    // HTML を書き出し、ブラウザの「PDF として保存」で A4 の PDF にする
+    styleButton (reportHtmlButton);
+    reportHtmlButton.setButtonText (juce::String (u8"A4 1枚レポート (HTML)"));
+    reportHtmlButton.onClick = [this] { exportRoomReport(); };
+    addAndMakeVisible (reportHtmlButton);
 
     // Issue #148: プロジェクトクリア確認
     styleButton (clearProjectButton);
@@ -326,6 +375,13 @@ void VenueTab::loadSelectedVenueFields()
                              juce::dontSendNotification);
     equipmentEditor.setText (venue.equipment, juce::dontSendNotification);
     notesEditor.setText (venue.notes, juce::dontSendNotification);
+    roomWidthEditor.setText (venue.roomWidthM > 0.0 ? juce::String (venue.roomWidthM, 2) : juce::String(), juce::dontSendNotification);
+    roomDepthEditor.setText (venue.roomDepthM > 0.0 ? juce::String (venue.roomDepthM, 2) : juce::String(), juce::dontSendNotification);
+    roomHeightEditor.setText (venue.roomHeightM > 0.0 ? juce::String (venue.roomHeightM, 2) : juce::String(), juce::dontSendNotification);
+
+    // 会場を切り替えたらマイクポイントの座標欄は空にする（別の会場の点を書き換えない）
+    editingMicPointRow = -1;
+    loadMicPointFields (-1);
 }
 
 void VenueTab::saveFieldsToVenue()
@@ -349,7 +405,68 @@ void VenueTab::saveFieldsToVenue()
     venue.subCrossoverHz = crossoverEditor.getText().getDoubleValue(); // 0 = 未入力
     venue.equipment = equipmentEditor.getText();
     venue.notes = notesEditor.getText();
+    venue.roomWidthM = roomWidthEditor.getText().getDoubleValue();
+    venue.roomDepthM = roomDepthEditor.getText().getDoubleValue();
+    venue.roomHeightM = roomHeightEditor.getText().getDoubleValue();
     venue.date = juce::Time::getCurrentTime();
+}
+
+void VenueTab::micPointRowSelected (int row)
+{
+    loadMicPointFields (row);
+}
+
+void VenueTab::loadMicPointFields (int row)
+{
+    loadingMicPointFields = true;
+    editingMicPointRow = row;
+
+    auto& points = ctx.project.currentVenue().micPoints;
+    const bool valid = row >= 0 && row < (int) points.size();
+
+    if (valid)
+    {
+        const auto& p = points[(size_t) row];
+        micPointXEditor.setText (p.positionSet ? juce::String (p.x, 2) : juce::String(), juce::dontSendNotification);
+        micPointYEditor.setText (p.positionSet ? juce::String (p.y, 2) : juce::String(), juce::dontSendNotification);
+        micPointZEditor.setText (p.positionSet ? juce::String (p.z, 2) : juce::String(), juce::dontSendNotification);
+    }
+    else
+    {
+        micPointXEditor.clear();
+        micPointYEditor.clear();
+        micPointZEditor.clear();
+    }
+
+    micPointXEditor.setEnabled (valid);
+    micPointYEditor.setEnabled (valid);
+    micPointZEditor.setEnabled (valid);
+    loadingMicPointFields = false;
+}
+
+void VenueTab::saveMicPointFields()
+{
+    if (loadingMicPointFields)
+        return;
+
+    auto& points = ctx.project.currentVenue().micPoints;
+
+    if (editingMicPointRow < 0 || editingMicPointRow >= (int) points.size())
+        return;
+
+    auto& p = points[(size_t) editingMicPointRow];
+    const auto x = micPointXEditor.getText().trim();
+    const auto y = micPointYEditor.getText().trim();
+    const auto z = micPointZEditor.getText().trim();
+
+    p.positionSet = x.isNotEmpty() && y.isNotEmpty() && z.isNotEmpty();
+
+    if (p.positionSet)
+    {
+        p.x = x.getDoubleValue();
+        p.y = y.getDoubleValue();
+        p.z = z.getDoubleValue();
+    }
 }
 
 void VenueTab::saveProject()
@@ -495,6 +612,34 @@ void VenueTab::exportReportPng()
         });
 }
 
+void VenueTab::exportRoomReport()
+{
+    // 多地点の測定結果・残響を 1 枚の HTML（A4 印刷用）にまとめる（issue #99）。
+    // 外部への参照を持たない単体のファイルなので、現場でネットが無くても開ける
+    saveFieldsToVenue();
+    const auto& venue = ctx.project.currentVenue();
+    const auto data = eeq::core::report::collect (venue, eeq::buildinfo::version, eeq::buildinfo::commit);
+    const auto dir = eeq::core::report::reportDirectory (eeq::core::report::defaultReportBase(),
+                                                         venue.name, juce::Time::getCurrentTime());
+    const auto error = eeq::core::report::writeReport (data, dir);
+
+    if (error.isNotEmpty())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                                                juce::String (u8"レポートを書き出せませんでした"), error,
+                                                strings::okButton, nullptr, nullptr);
+        return;
+    }
+
+    const auto html = dir.getChildFile ("summary.html");
+    statusLabel.setText (juce::String (u8"レポート: ") + dir.getFullPathName(), juce::dontSendNotification);
+    eeq::log::write ("room report written: " + dir.getFullPathName());
+
+    // A4 1 枚の要約をブラウザで開く（そこから「PDF として保存」）。詳細は同じフォルダの report.html
+    juce::URL (html).launchInDefaultBrowser();
+    html.revealToUser();
+}
+
 int VenueTab::getNumRows()
 {
     return venueIndices.size();
@@ -576,6 +721,21 @@ void VenueTab::resized()
     // 収まらず、入力欄の幅が 0 になって入力できなくなる）
     middle.removeFromTop (4);
     field (crossoverLabel, crossoverEditor, 24);
+
+    // 部屋の大きさ（幅・奥行・高さ）
+    roomSizeTitle.setBounds (middle.removeFromTop (16));
+    middle.removeFromTop (2);
+    auto roomRow = middle.removeFromTop (24);
+    roomWidthLabel.setBounds (roomRow.removeFromLeft (26));
+    roomWidthEditor.setBounds (roomRow.removeFromLeft (56));
+    roomRow.removeFromLeft (8);
+    roomDepthLabel.setBounds (roomRow.removeFromLeft (34));
+    roomDepthEditor.setBounds (roomRow.removeFromLeft (56));
+    roomRow.removeFromLeft (8);
+    roomHeightLabel.setBounds (roomRow.removeFromLeft (34));
+    roomHeightEditor.setBounds (roomRow.removeFromLeft (56));
+    middle.removeFromTop (4);
+
     field (equipmentLabel, equipmentEditor, 24);
     field (notesLabel, notesEditor, std::max (40, middle.getHeight() - 10));
 
@@ -595,6 +755,17 @@ void VenueTab::resized()
     micRow.removeFromRight (4);
     micPointAddButton.setBounds (micRow.removeFromRight (60));
 
+    // 座標（x / y / z）。選んだマイクポイントの位置
+    right.removeFromTop (4);
+    micPointPosLabel.setBounds (right.removeFromTop (14));
+    auto coordRow = right.removeFromTop (24);
+    const auto coordWidth = juce::jmax (40, (coordRow.getWidth() - 8) / 3);
+    micPointXEditor.setBounds (coordRow.removeFromLeft (coordWidth));
+    coordRow.removeFromLeft (4);
+    micPointYEditor.setBounds (coordRow.removeFromLeft (coordWidth));
+    coordRow.removeFromLeft (4);
+    micPointZEditor.setBounds (coordRow.removeFromLeft (coordWidth));
+
     right.removeFromTop (8);
     sessionsTitle.setBounds (right.removeFromTop (18));
     sessionList.setBounds (right.removeFromTop (110));
@@ -609,6 +780,8 @@ void VenueTab::resized()
     right.removeFromTop (4);
     // レポートボタンは独立行にする（同じ行だと右カラム幅に収まらず潰れる）
     reportButton.setBounds (right.removeFromTop (26).removeFromLeft (180));
+    right.removeFromTop (4);
+    reportHtmlButton.setBounds (right.removeFromTop (26).removeFromLeft (180));
     statusLabel.setBounds (right.removeFromTop (18));
 }
 

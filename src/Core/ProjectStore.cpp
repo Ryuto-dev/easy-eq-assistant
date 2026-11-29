@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace eeq::core
 {
@@ -38,6 +39,22 @@ std::vector<float> floatArrayFromVar (const juce::var& v, size_t expectedSize)
     return values;
 }
 
+// 長さを保存していない float 列（残響の減衰曲線など）。壊れたデータでは空を返す
+std::vector<float> floatArrayFromVarAnySize (const juce::var& v, size_t maxSize)
+{
+    juce::MemoryOutputStream decoded;
+    juce::Base64::convertFromBase64 (decoded, v.toString());
+    const auto& bytes = decoded.getMemoryBlock();
+    const auto count = bytes.getSize() / sizeof (float);
+
+    if (count == 0 || count > maxSize || bytes.getSize() % sizeof (float) != 0)
+        return {};
+
+    std::vector<float> values (count);
+    std::memcpy (values.data(), bytes.getData(), count * sizeof (float));
+    return values;
+}
+
 juce::var colourToVar (juce::Colour colour)
 {
     return juce::var ((juce::int64) colour.getARGB());
@@ -58,6 +75,121 @@ juce::Time timeFromVar (const juce::var& v)
     return juce::Time (v.isVoid() ? juce::Time::getCurrentTime().toMilliseconds() : (juce::int64) v);
 }
 } // namespace
+
+//==============================================================================
+// 残響測定の記録（issue #99）
+
+ReverbRecord ReverbRecord::fromResult (const eeq::dsp::ReverbResult& source, const juce::String& micPointName,
+                                       double rate, juce::Time when)
+{
+    ReverbRecord record;
+    record.id = juce::Uuid().toDashedString();
+    record.timestamp = when;
+    record.micPoint = micPointName;
+    record.sampleRate = rate;
+    record.result = source;
+
+    // 曲線は 10 ms ごとに間引く（減衰曲線は滑らかなので間引き、包絡は区間の最大を取る）。最長 6 秒
+    const auto step = source.stepSeconds > 0.0 ? source.stepSeconds : 0.001;
+    const auto factor = juce::jmax (1, juce::roundToInt (0.01 / step));
+    const auto maxPoints = (size_t) std::ceil (6.0 / (step * factor));
+    record.result.stepSeconds = step * factor;
+
+    for (auto& band : record.result.bands)
+    {
+        auto decimate = [&] (const std::vector<float>& in, bool takeMax)
+        {
+            std::vector<float> out;
+            for (size_t i = 0; i < in.size() && out.size() < maxPoints; i += (size_t) factor)
+            {
+                auto value = in[i];
+                if (takeMax)
+                    for (size_t j = i + 1; j < std::min (in.size(), i + (size_t) factor); ++j)
+                        value = std::max (value, in[j]);
+                out.push_back (std::isfinite (value) ? std::max (value, -200.0f) : -200.0f);
+            }
+            return out;
+        };
+        band.edcDb = decimate (band.edcDb, false);
+        band.envelopeDb = decimate (band.envelopeDb, true);
+    }
+
+    return record;
+}
+
+juce::var ProjectStore::reverbRecordToVar (const ReverbRecord& record)
+{
+    auto* o = new juce::DynamicObject();
+    juce::var object (o);
+    o->setProperty ("id", record.id);
+    o->setProperty ("timestamp", timeToVar (record.timestamp));
+    o->setProperty ("micPoint", record.micPoint);
+    o->setProperty ("sampleRate", record.sampleRate);
+    o->setProperty ("sti", record.result.sti);
+    o->setProperty ("stepSeconds", record.result.stepSeconds);
+
+    juce::Array<juce::var> bands;
+    for (const auto& band : record.result.bands)
+    {
+        auto* bo = new juce::DynamicObject();
+        bo->setProperty ("centreHz", band.centreHz);
+        bo->setProperty ("edt", band.edt);
+        bo->setProperty ("t20", band.t20);
+        bo->setProperty ("t30", band.t30);
+        bo->setProperty ("dynamicRangeDb", band.dynamicRangeDb);
+        bo->setProperty ("hasClarity", band.hasClarity);
+        bo->setProperty ("c50", band.c50);
+        bo->setProperty ("c80", band.c80);
+        bo->setProperty ("d50", band.d50);
+        bo->setProperty ("centreTimeMs", band.centreTimeMs);
+        bo->setProperty ("mti", band.mti);
+        bo->setProperty ("edcDb", floatArrayToVar (band.edcDb));
+        bo->setProperty ("envelopeDb", floatArrayToVar (band.envelopeDb));
+        bands.add (juce::var (bo));
+    }
+    o->setProperty ("bands", bands);
+    return object;
+}
+
+ReverbRecord ProjectStore::reverbRecordFromVar (const juce::var& v)
+{
+    ReverbRecord record;
+
+    if (auto* o = v.getDynamicObject())
+    {
+        record.id = o->getProperty ("id").toString();
+        if (record.id.isEmpty())
+            record.id = juce::Uuid().toDashedString();
+        record.timestamp = timeFromVar (o->getProperty ("timestamp"));
+        record.micPoint = o->getProperty ("micPoint").toString();
+        record.sampleRate = getPropertyWithDefault (o, "sampleRate", 0.0);
+        record.result.sti = getPropertyWithDefault (o, "sti", -1.0);
+        record.result.stepSeconds = juce::jlimit (0.0001, 1.0, getPropertyWithDefault (o, "stepSeconds", 0.01));
+
+        if (const auto* bands = o->getProperty ("bands").getArray())
+            for (const auto& bandVar : *bands)
+                if (auto* bo = bandVar.getDynamicObject())
+                {
+                    eeq::dsp::ReverbBand band;
+                    band.centreHz = getPropertyWithDefault (bo, "centreHz", 0.0);
+                    band.edt = getPropertyWithDefault (bo, "edt", 0.0);
+                    band.t20 = getPropertyWithDefault (bo, "t20", 0.0);
+                    band.t30 = getPropertyWithDefault (bo, "t30", 0.0);
+                    band.dynamicRangeDb = getPropertyWithDefault (bo, "dynamicRangeDb", 0.0);
+                    band.hasClarity = getPropertyWithDefault (bo, "hasClarity", false);
+                    band.c50 = getPropertyWithDefault (bo, "c50", 0.0);
+                    band.c80 = getPropertyWithDefault (bo, "c80", 0.0);
+                    band.d50 = getPropertyWithDefault (bo, "d50", 0.0);
+                    band.centreTimeMs = getPropertyWithDefault (bo, "centreTimeMs", 0.0);
+                    band.mti = getPropertyWithDefault (bo, "mti", -1.0);
+                    band.edcDb = floatArrayFromVarAnySize (bo->getProperty ("edcDb"), 100000);
+                    band.envelopeDb = floatArrayFromVarAnySize (bo->getProperty ("envelopeDb"), 100000);
+                    record.result.bands.push_back (std::move (band));
+                }
+    }
+
+    return record;
+}
 
 ProjectStore::ProjectStore()
 {
@@ -335,6 +467,9 @@ juce::var ProjectStore::venueToVar (const Venue& venue)
     o->setProperty ("notes", venue.notes);
     o->setProperty ("equipment", venue.equipment);
     o->setProperty ("subCrossoverHz", venue.subCrossoverHz);
+    o->setProperty ("roomWidthM", venue.roomWidthM);
+    o->setProperty ("roomDepthM", venue.roomDepthM);
+    o->setProperty ("roomHeightM", venue.roomHeightM);
 
     {
         juce::Array<juce::var> systems;
@@ -353,6 +488,10 @@ juce::var ProjectStore::venueToVar (const Venue& venue)
             so->setProperty ("entered", system.entered);
             so->setProperty ("tuningNote", system.tuningNote);
             so->setProperty ("tuningUpdated", system.tuningUpdated.toMilliseconds());
+            so->setProperty ("positionSet", system.positionSet);
+            so->setProperty ("x", system.x);
+            so->setProperty ("y", system.y);
+            so->setProperty ("z", system.z);
 
             juce::Array<juce::var> bands;
             for (const auto& band : system.eqBands)
@@ -380,6 +519,10 @@ juce::var ProjectStore::venueToVar (const Venue& venue)
             juce::DynamicObject* po = new juce::DynamicObject();
             po->setProperty ("name", point.name);
             po->setProperty ("description", point.description);
+            po->setProperty ("positionSet", point.positionSet);
+            po->setProperty ("x", point.x);
+            po->setProperty ("y", point.y);
+            po->setProperty ("z", point.z);
             micPoints.add (juce::var (po));
         }
 
@@ -407,6 +550,13 @@ juce::var ProjectStore::venueToVar (const Venue& venue)
         o->setProperty ("sessions", sessions);
     }
 
+    {
+        juce::Array<juce::var> records;
+        for (const auto& record : venue.reverbRecords)
+            records.add (reverbRecordToVar (record));
+        o->setProperty ("reverbRecords", records);
+    }
+
     return object;
 }
 
@@ -423,6 +573,9 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
         venue.notes = o->getProperty ("notes").toString();
         venue.equipment = o->getProperty ("equipment").toString();
         venue.subCrossoverHz = getPropertyWithDefault (o, "subCrossoverHz", 0.0);
+        venue.roomWidthM = getPropertyWithDefault (o, "roomWidthM", 0.0);
+        venue.roomDepthM = getPropertyWithDefault (o, "roomDepthM", 0.0);
+        venue.roomHeightM = getPropertyWithDefault (o, "roomHeightM", 0.0);
 
         if (const auto* systems = o->getProperty ("systems").getArray())
             for (const auto& systemVar : *systems)
@@ -441,6 +594,10 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
                     system.entered = getPropertyWithDefault (so, "entered", false);
                     system.tuningNote = so->getProperty ("tuningNote").toString();
                     system.tuningUpdated = juce::Time ((juce::int64) getPropertyWithDefault (so, "tuningUpdated", 0.0));
+                    system.positionSet = getPropertyWithDefault (so, "positionSet", false);
+                    system.x = getPropertyWithDefault (so, "x", 0.0);
+                    system.y = getPropertyWithDefault (so, "y", 0.0);
+                    system.z = getPropertyWithDefault (so, "z", 0.0);
 
                     if (const auto* bands = so->getProperty ("eqBands").getArray())
                         for (const auto& bandVar : *bands)
@@ -467,6 +624,10 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
                     MicPoint point;
                     point.name = po->getProperty ("name").toString();
                     point.description = po->getProperty ("description").toString();
+                    point.positionSet = getPropertyWithDefault (po, "positionSet", false);
+                    point.x = getPropertyWithDefault (po, "x", 0.0);
+                    point.y = getPropertyWithDefault (po, "y", 0.0);
+                    point.z = getPropertyWithDefault (po, "z", 0.0);
                     venue.micPoints.push_back (point);
                 }
             }
@@ -487,6 +648,11 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
                     venue.sessions.push_back (session);
                 }
             }
+
+        if (const auto* records = o->getProperty ("reverbRecords").getArray())
+            for (const auto& recordVar : *records)
+                if (recordVar.isObject())
+                    venue.reverbRecords.push_back (reverbRecordFromVar (recordVar));
     }
 
     // 知らない項目を覚えておく: 読み込んだ値を今の版で書き出したときに出てこない名前（A-7）
@@ -603,10 +769,12 @@ juce::String ProjectStore::saveVenuesToFile (const std::vector<Venue>& venues, i
 
 void ProjectStore::migrate (juce::DynamicObject& root, int fromVersion)
 {
-    // v1 → v2: 構造の変更はない（版の管理を始めた版）。今後の変更はここに 1 段ずつ足す:
-    //   if (fromVersion < 3) { ... v2 → v3 ... }
+    // v1 → v2: 構造の変更はない（版の管理を始めた版）。今後の変更はここに 1 段ずつ足す
     if (fromVersion < 2)
         root.setProperty ("version", 2);
+    // v2 → v3: 部屋の大きさ・座標・残響の記録を足しただけ（無ければ既定値 = 未入力で読む）
+    if (fromVersion < 3)
+        root.setProperty ("version", 3);
 }
 
 juce::String ProjectStore::loadFromFile (const juce::File& file)

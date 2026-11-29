@@ -43,7 +43,7 @@ TEST (ProjectFormat, ReadsVersionOne)
 
     juce::DynamicObject root;
     eeq::core::ProjectStore::migrate (root, 1);
-    EXPECT_EQ ((int) root.getProperty ("version"), 2);
+    EXPECT_EQ ((int) root.getProperty ("version"), eeq::core::ProjectStore::formatVersion);
     file.getParentDirectory().deleteRecursively();
 }
 
