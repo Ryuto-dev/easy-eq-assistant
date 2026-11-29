@@ -255,6 +255,7 @@ if(EASYEQ_BUILD_TESTS)
     tests/MultiTimeWindowTests.cpp
     tests/SweepAnalysisTests.cpp
     tests/DelayTrackerTests.cpp
+    tests/SystemAlignmentTests.cpp
     tests/VirtualRigTests.cpp
     tests/ProjectFormatTests.cpp
     tests/SpectrumLogTests.cpp

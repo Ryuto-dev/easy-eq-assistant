@@ -6,6 +6,8 @@
 
 #include "Core/Log.h"
 #include "Core/RoomReport.h"
+#include "DSP/ImpulseResponseBuilder.h"
+#include "DSP/SystemAlignment.h"
 #include "Core/MicPermission.h"
 #include "UI/Strings.h"
 #include "UI/Theme.h"
@@ -321,7 +323,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             "ping, help, state, devices, setDevices{input,output,sampleRate,bufferSize}, "
             "measurement{action:start|stop}, frame{curve?,points?}, spl, noise{action:start|stop,levelDb?}, "
             "delay{samples|ms}, channel{output?,ref?,meas?,routingMask?}, temperature{c}, "
-            "log{lines?}, report, ui{page}"));
+            "log{lines?}, report, ui{page}, snapshots, align{a,b,crossoverHz?}"));
         return juce::var (o);
     }
 
@@ -663,6 +665,145 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         o->setProperty ("directory", dir.getFullPathName());
         o->setProperty ("summary", dir.getChildFile ("summary.html").getFullPathName());
         o->setProperty ("full", dir.getChildFile ("report.html").getFullPathName());
+        return juce::var (o);
+    }
+
+    if (command == "snapshots")
+    {
+        juce::Array<juce::var> list;
+
+        for (const auto& snapshot : project.snapshots())
+        {
+            auto* o = new juce::DynamicObject();
+            o->setProperty ("name", snapshot.name);
+            o->setProperty ("system", snapshot.systemName);
+            o->setProperty ("micPoint", snapshot.micPoint);
+            o->setProperty ("averages", snapshot.frame.averages);
+            o->setProperty ("fftSize", snapshot.frame.fftSize);
+            o->setProperty ("refDelaySamples", snapshot.frame.refDelaySamples);
+            o->setProperty ("measuredAt", snapshot.timestamp.formatted ("%Y-%m-%d %H:%M:%S"));
+            list.add (juce::var (o));
+        }
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("snapshots", list);
+        return juce::var (o);
+    }
+
+    if (command == "align")
+    {
+        // 別々に測った 2 系統（A が基準、B が合わせる側）の合成を予測して、
+        // 位相・レベル・極性を合わせる値を求める（issue #72 の系統合わせ）
+        auto findLatest = [this] (const juce::String& name) -> const eeq::core::Snapshot*
+        {
+            const eeq::core::Snapshot* best = nullptr;
+
+            for (const auto& snapshot : project.snapshots())
+                if (snapshot.name == name || snapshot.name.containsIgnoreCase (name))
+                    if (best == nullptr || snapshot.timestamp > best->timestamp)
+                        best = &snapshot;
+
+            return best;
+        };
+
+        const auto nameA = getString ("a");
+        const auto nameB = getString ("b");
+        const auto* snapshotA = findLatest (nameA);
+        const auto* snapshotB = findLatest (nameB);
+
+        if (nameA.isEmpty() || nameB.isEmpty())
+            return makeError (juce::String (u8"a と b にスナップショット名を指定してください（snapshots で一覧）"));
+
+        if (snapshotA == nullptr)
+            return makeError (juce::String (u8"スナップショットが見つかりません: ") + nameA);
+
+        if (snapshotB == nullptr)
+            return makeError (juce::String (u8"スナップショットが見つかりません: ") + nameB);
+
+        auto pair = eeq::dsp::align::makePair (snapshotA->frame, snapshotB->frame);
+
+        if (pair.freq.empty())
+            return makeError (juce::String (u8"スナップショットの周波数データが足りません"));
+
+        // クロスオーバー: 指定がなければ会場の入力、それもなければ振幅の交点から推定
+        auto crossover = has ("crossoverHz") ? getDouble ("crossoverHz") : project.currentVenue().subCrossoverHz;
+
+        if (crossover <= 0.0)
+            crossover = eeq::dsp::align::estimateCrossover (pair);
+
+        if (crossover <= 0.0)
+            return makeError (juce::String (u8"クロスオーバーを決められませんでした。crossoverHz を指定してください"));
+
+        // 粗い遅延差: それぞれの IR の到達（IR ピーク + 測定時に取り除いた Ref 遅延）の差
+        auto arrivalMs = [] (const eeq::core::Snapshot& s)
+        {
+            const auto ir = eeq::dsp::buildImpulseResponse (s.frame);
+            return (ir.peakTimeSamples + s.frame.refDelaySamples) * 1000.0 / juce::jmax (1.0, s.frame.sampleRate);
+        };
+
+        const auto centerMs = arrivalMs (*snapshotB) - arrivalMs (*snapshotA);
+        const auto rangeMs = has ("rangeMs") ? getDouble ("rangeMs")
+                                             : juce::jmax (20.0, 1000.0 / crossover * 0.75);
+
+        const auto align = eeq::dsp::align::alignByPhase (pair, crossover, centerMs, rangeMs, 1.0, 0.5,
+                                                          getDouble ("trimADb"), getDouble ("trimBDb"));
+
+        if (! align.valid)
+            return makeError (juce::String (u8"位相を合わせられませんでした（コヒーレンスが足りない可能性）"));
+
+        const auto level = eeq::dsp::align::levelDifference (pair, crossover * 0.5, crossover * 2.0, 0.5);
+
+        eeq::dsp::align::SumParams params;
+        params.relDelayMs = align.relDelayMs;
+        params.invertB = align.invertB;
+        params.trimADb = getDouble ("trimADb");
+        params.trimBDb = level.valid ? level.recommendedTrimBDb : getDouble ("trimBDb");
+        const auto quality = eeq::dsp::align::evaluateSum (pair, params, crossover, 1.0, 0.5);
+
+        // 遅延の割り当て（A に今入っている値を保ちながら B−A を作る）
+        const auto baseAMs = has ("baseDelayMs") ? getDouble ("baseDelayMs")
+                                                 : snapshotA->frame.refDelaySamples * 1000.0 / juce::jmax (1.0, snapshotA->frame.sampleRate);
+        const auto assignment = eeq::dsp::align::assignDelays (baseAMs, align.relDelayMs);
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("a", snapshotA->name);
+        o->setProperty ("b", snapshotB->name);
+        o->setProperty ("crossoverHz", crossover);
+        o->setProperty ("arrivalDiffMs", centerMs);
+        o->setProperty ("relDelayMs", align.relDelayMs);
+        o->setProperty ("invertB", align.invertB);
+        o->setProperty ("efficiency", align.efficiency);
+        o->setProperty ("candidates", align.candidates);
+        o->setProperty ("lowCoherence", align.lowCoherence);
+
+        if (level.valid)
+        {
+            o->setProperty ("levelADb", level.levelADb);
+            o->setProperty ("levelBDb", level.levelBDb);
+            o->setProperty ("levelDifferenceDb", level.differenceDb);
+            o->setProperty ("recommendedTrimBDb", level.recommendedTrimBDb);
+        }
+
+        if (quality.valid)
+        {
+            auto* q = new juce::DynamicObject();
+            q->setProperty ("sumAtCrossoverDb", quality.sumAtCrossoverDb);
+            q->setProperty ("idealAtCrossoverDb", quality.idealAtCrossoverDb);
+            q->setProperty ("worstDipDb", quality.worstDipDb);
+            q->setProperty ("worstDipHz", quality.worstDipHz);
+            q->setProperty ("efficiency", quality.efficiency);
+            o->setProperty ("quality", juce::var (q));
+        }
+
+        auto* delays = new juce::DynamicObject();
+        delays->setProperty ("delayAMs", assignment.delayAMs);
+        delays->setProperty ("delayBMs", assignment.delayBMs);
+        delays->setProperty ("changesA", assignment.changesA);
+        o->setProperty ("delays", juce::var (delays));
+
+        eeq::log::write ("automation: align a=" + snapshotA->name + " b=" + snapshotB->name
+                         + " crossover=" + juce::String (crossover, 1) + " relDelay=" + juce::String (align.relDelayMs, 2)
+                         + " ms invert=" + (align.invertB ? "yes" : "no"));
         return juce::var (o);
     }
 
