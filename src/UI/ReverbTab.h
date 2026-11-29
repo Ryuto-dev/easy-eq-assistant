@@ -23,12 +23,14 @@ public:
 private:
     void drawTable (juce::Graphics&, juce::Rectangle<int> area);
     void drawDecay (juce::Graphics&, juce::Rectangle<int> area);
+    void refreshMicPoints();
+    void saveRecordIfNew();
 
     UiContext& ctx;
     SweepSession& sweep;
 
-    juce::Label titleLabel, hintLabel, statusLabel, lengthLabel;
-    juce::ComboBox lengthCombo;
+    juce::Label titleLabel, hintLabel, statusLabel, lengthLabel, pointLabel;
+    juce::ComboBox lengthCombo, pointCombo;
     juce::TextButton measureButton;
 
     std::vector<juce::Rectangle<int>> cardRects;
@@ -36,6 +38,8 @@ private:
     std::vector<juce::Rectangle<int>> bandCells; // 表の列（クリックで減衰曲線の帯域を選ぶ）
     int selectedBand = -1;                       // -1 = 広帯域（最後の要素）
     int seenVersion = -1;
+    int savedVersion = -1;                       // レポート用に記録済みの結果
+    std::uint32_t seenVenueVersion = 0;
     SweepSession::Phase lastPhase = SweepSession::Phase::idle;
 };
 

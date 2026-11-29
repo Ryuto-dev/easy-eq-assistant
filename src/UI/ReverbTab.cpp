@@ -1,5 +1,7 @@
 #include "ReverbTab.h"
 
+#include "../Core/Log.h"
+#include "../Core/ProjectStore.h"
 #include "Buttons.h"
 #include "Strings.h"
 #include "Theme.h"
@@ -60,12 +62,74 @@ ReverbTab::ReverbTab (UiContext& context, SweepSession& session) : ctx (context)
     statusLabel.setText (strings::reverbIdle, juce::dontSendNotification);
     styleLabel (statusLabel, 13.0f, false);
     addAndMakeVisible (statusLabel);
+
+    // 測定点（会場のマイクポイント）。選んで測ると部屋レポート（issue #99）に記録される
+    pointLabel.setText (juce::String (u8"測定点（レポートに記録）"), juce::dontSendNotification);
+    styleLabel (pointLabel, 13.0f, true);
+    addAndMakeVisible (pointLabel);
+    pointCombo.addItem (juce::String (u8"（記録しない）"), 1);
+    pointCombo.setSelectedId (1, juce::dontSendNotification);
+    styleCombo (pointCombo);
+    addAndMakeVisible (pointCombo);
+    refreshMicPoints();
+}
+
+void ReverbTab::refreshMicPoints()
+{
+    const auto version = ctx.state.snapshotVersion.load();
+
+    if (version == seenVenueVersion && pointCombo.getNumItems() > 1)
+        return;
+
+    seenVenueVersion = version;
+    const auto selected = pointCombo.getText();
+
+    pointCombo.clear (juce::dontSendNotification);
+    pointCombo.addItem (juce::String (u8"（記録しない）"), 1);
+
+    for (const auto& point : ctx.project.currentVenue().micPoints)
+        pointCombo.addItem (point.name, pointCombo.getNumItems() + 1);
+
+    if (selected.isNotEmpty())
+        pointCombo.setText (selected, juce::dontSendNotification);
+}
+
+void ReverbTab::saveRecordIfNew()
+{
+    using P = SweepSession::Phase;
+
+    if (sweep.getPhase() != P::done || savedVersion == sweep.getResultVersion())
+        return;
+
+    const auto micPoint = pointCombo.getText();
+    savedVersion = sweep.getResultVersion();
+
+    if (pointCombo.getSelectedId() <= 1 || micPoint.trim().isEmpty())
+        return; // 「記録しない」
+
+    const auto reverb = sweep.getReverb();
+
+    if (reverb == nullptr || reverb->bands.empty())
+        return;
+
+    auto& venue = ctx.project.currentVenue();
+    venue.reverbRecords.push_back (eeq::core::ReverbRecord::fromResult (*reverb, micPoint.trim(),
+                                                                        ctx.engine.getCurrentSampleRate(),
+                                                                        sweep.getResultTime()));
+    eeq::log::write ("reverb record saved: point=" + micPoint.trim()
+                     + " bands=" + juce::String ((int) reverb->bands.size()));
 }
 
 void ReverbTab::timerTick()
 {
     using P = SweepSession::Phase;
     const auto phase = sweep.getPhase();
+
+    refreshMicPoints();
+
+    const auto recordsBefore = (int) ctx.project.currentVenue().reverbRecords.size();
+    saveRecordIfNew();
+    const auto justSaved = (int) ctx.project.currentVenue().reverbRecords.size() > recordsBefore;
 
     juce::String status;
     switch (phase)
@@ -79,6 +143,10 @@ void ReverbTab::timerTick()
         default:           status = sweep.getReverb() != nullptr ? strings::reverbDone + sweep.getResultTime().formatted ("%H:%M:%S")
                                                                  : strings::reverbIdle; break;
     }
+
+    if (justSaved)
+        status = strings::reverbDone + sweep.getResultTime().formatted ("%H:%M:%S")
+                 + juce::String (u8"　→ 部屋レポートに記録: ") + pointCombo.getText();
 
     if (statusLabel.getText() != status)
         statusLabel.setText (status, juce::dontSendNotification);
@@ -380,7 +448,11 @@ void ReverbTab::resized()
     row.removeFromRight (8);
     lengthCombo.setBounds (row.removeFromRight (90).withSizeKeepingCentre (90, 30));
     lengthLabel.setBounds (row);
-    controls.removeFromTop (10);
+    controls.removeFromTop (8);
+    auto pointRow = controls.removeFromTop (30);
+    pointCombo.setBounds (pointRow.removeFromRight (juce::jmin (190, pointRow.getWidth() / 2)).withSizeKeepingCentre (juce::jmin (190, pointRow.getWidth() / 2), 28));
+    pointLabel.setBounds (pointRow);
+    controls.removeFromTop (8);
     statusLabel.setBounds (controls.removeFromTop (24));
 
     // 下: 左に表、右に減衰曲線（狭いときは縦に並べる）
