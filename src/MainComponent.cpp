@@ -508,6 +508,33 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         }
         o->setProperty ("octaveLevelsDb", juce::var (bandLevels));
 
+        // 帯域ごとのコヒーレンス平均（低域だけ悪い = モード/時間、全帯域薄く悪い = S/N、の切り分け用）
+        juce::Array<juce::var> octaveCoherence;
+        const auto cohBinHz = frame->sampleRate / (double) frame->fftSize;
+
+        for (int b = 0; b < eeq::core::report::numOctaveBands; ++b)
+        {
+            const auto lo = eeq::core::report::octaveBandsHz[b] / std::sqrt (2.0);
+            const auto hi = eeq::core::report::octaveBandsHz[b] * std::sqrt (2.0);
+            double sum = 0.0;
+            int count = 0;
+
+            if (frame->hasReliableCoherence() && ! frame->coherence.empty())
+                for (int k = std::max (1, (int) std::ceil (lo / cohBinHz));
+                     k <= (int) std::floor (hi / cohBinHz) && k < (int) frame->coherence.size(); ++k)
+                {
+                    sum += frame->coherence[(size_t) k];
+                    ++count;
+                }
+
+            if (count > 0)
+                octaveCoherence.add (sum / count);
+            else
+                octaveCoherence.add (juce::var());
+        }
+
+        o->setProperty ("octaveCoherence", juce::var (octaveCoherence));
+
         if (has ("curve") && (bool) args->getProperty ("curve") && ! frame->magnitudeDb.empty())
         {
             const auto points = juce::jlimit (32, 4096, (int) getDouble ("points", 512));
