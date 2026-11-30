@@ -90,6 +90,38 @@ void startNoiseAndMeasure (VirtualRig& rig, int fftSize, bool alignDelay)
 }
 }
 
+// 残響スイープなどが保持したフレームは、新しい測定を始めた時点で捨てられている。
+// 捨てられないと getLatestFrame() が古いスイープの結果（γ²=1）を返し続け、
+// スナップショットや EQ 案が生きている測定ではなく凍結された結果を見てしまう
+TEST (VirtualRig, NewMeasurementDiscardsTheHeldFrame)
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    const double rate = 48000.0;
+    VirtualRig rig (rate, 256, roomWith ((int) std::lround (0.020 * rate)));
+    startNoiseAndMeasure (rig, 16384, true);
+    rig.run (2.0);
+
+    auto& measurement = rig.getEngine().getMeasurement();
+
+    // スイープ測定と同じ状態を作る（保持フレーム。fftSize を目印にする）
+    auto held = std::make_shared<eeq::dsp::SpectrumFrame>();
+    held->fftSize = 1234;
+    held->sampleRate = rate;
+    held->averages = 16;
+    measurement.setHeldResult (held);
+    ASSERT_EQ (measurement.getLatestFrame()->fftSize, 1234);
+
+    // 新しい測定を始めると、保持フレームではなく生きている測定に切り替わる
+    measurement.stopMeasurement();
+    measurement.startMeasurement();
+    rig.run (2.0);
+
+    const auto frame = measurement.getLatestFrame();
+    ASSERT_NE (frame, nullptr);
+    EXPECT_EQ (frame->fftSize, 16384);
+    EXPECT_FALSE (measurement.hasHeldResult());
+}
+
 // 遅延 0 / 40 / 120 ms、全体 −12 dB ＋ PEQ の系で、振幅・位相・γ² が真値に一致する。
 // 遅延の検出（GCC-PHAT）も実際の遅延を 1 サンプル以内で当てる
 TEST (VirtualRig, TransferFunctionMatchesKnownSystemAtSeveralDelays)

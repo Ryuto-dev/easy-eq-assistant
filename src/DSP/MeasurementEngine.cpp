@@ -278,6 +278,11 @@ void MeasurementEngine::run()
             const auto queuedBeforeReset = ring.samplesAvailable();
             resetAllAverages();
 
+            // 新しい測定を始めたら、前の測定（残響スイープなど）が保持した結果は捨てる。
+            // 捨てないと getLatestFrame() が古いスイープのフレームを返し続け、
+            // 画面・スナップショット・EQ 案が生きている測定ではなく凍結された結果を見てしまう
+            setHeldResult (nullptr);
+
             // stopMeasurement() や後続の startMeasurement() が先に来た場合、
             // 古い要求で測定状態を上書きしない。
             if (generation == measurementGeneration.load (std::memory_order_acquire)

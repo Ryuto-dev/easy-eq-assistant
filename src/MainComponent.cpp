@@ -325,7 +325,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             "delay{samples|ms}, channel{output?,ref?,meas?,routingMask?}, temperature{c}, "
             "log{lines?}, report, ui{page}, snapshots, snapshotSave{name?,micPoint?,systemName?}, "
             "delayDetect{phat?,apply?}, rta, venue{...get/set,micPointName?}, systemAdd{name,outputChannel?}, "
-            "sweep{action:start|stop|status,seconds?}, align{a,b,crossoverHz?}"));
+            "sweep{action:start|stop|status,seconds?}, mtw{enabled?}, align{a,b,crossoverHz?}"));
         return juce::var (o);
     }
 
@@ -1105,6 +1105,18 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             o->setProperty ("t30", juce::var (t30));
         }
 
+        return juce::var (o);
+    }
+
+    if (command == "mtw")
+    {
+        // MTW（帯域ごとに窓長を変えた表示）の ON/OFF。系統合わせの材料にするスナップショットは
+        // 単一 FFT の方が位相の取り扱いが素直なので、測定前に off にできるようにしている
+        if (has ("enabled"))
+            measurement.setMtwEnabled ((bool) args->getProperty ("enabled"));
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("enabled", measurement.isMtwEnabled());
         return juce::var (o);
     }
 
