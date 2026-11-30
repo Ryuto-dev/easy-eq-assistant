@@ -323,7 +323,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             "ping, help, state, devices, setDevices{input,output,sampleRate,bufferSize}, "
             "measurement{action:start|stop}, frame{curve?,points?}, spl, noise{action:start|stop,levelDb?}, "
             "delay{samples|ms}, channel{output?,ref?,meas?,routingMask?}, temperature{c}, "
-            "log{lines?}, report, ui{page}, snapshots, snapshotSave{name?,micPoint?,systemName?}, "
+            "log{lines?}, report, ui{page}, snapshots, snapshotSave{name?,micPoint?,systemName?}, snapshotDelete{index}, "
             "delayDetect{phat?,apply?}, rta, venue{...get/set,micPointName?}, systemAdd{name,outputChannel?}, "
             "sweep{action:start|stop|status,seconds?}, mtw{enabled?}, align{a,b,crossoverHz?}"));
         return juce::var (o);
@@ -589,8 +589,11 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
         if (action == "start")
         {
+            // 励起ソースが校正信号やスイープのままになっていることがあるので、
+            // ピンクノイズを明示してから鳴らす（UI のノイズボタンと同じ）
+            engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::pinkNoise);
             engine.startExcitation();
-            eeq::log::write ("automation: noise start");
+            eeq::log::write ("automation: noise start (pink)");
         }
         else if (action == "stop")
         {
@@ -906,6 +909,22 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         if (has ("roomDepthM")) venue.roomDepthM = getDouble ("roomDepthM");
         if (has ("roomHeightM")) venue.roomHeightM = getDouble ("roomHeightM");
 
+        // systemName があれば既存系統の設置位置（3D 図用）を更新する
+        if (has ("systemName"))
+        {
+            const auto targetName = getString ("systemName").trim();
+            auto existing = std::find_if (venue.systems.begin(), venue.systems.end(),
+                                          [&] (const auto& s) { return s.name == targetName; });
+
+            if (existing != venue.systems.end() && has ("systemX") && has ("systemY") && has ("systemZ"))
+            {
+                existing->positionSet = true;
+                existing->x = getDouble ("systemX");
+                existing->y = getDouble ("systemY");
+                existing->z = getDouble ("systemZ");
+            }
+        }
+
         // micPointName があればマイクポイントを登録/更新する（座標は任意。既存点なら座標を上書き）
         if (has ("micPointName"))
         {
@@ -993,6 +1012,10 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         info.name = name.isNotEmpty() ? name : juce::String (u8"系統 ") + juce::String ((int) systems.size() + 1);
         info.outputChannel = has ("outputChannel") ? (int) getDouble ("outputChannel")
                                                    : juce::jmax (0, engine.getOutputChannel());
+        info.positionSet = has ("x") && has ("y") && has ("z");
+        info.x = getDouble ("x");
+        info.y = getDouble ("y");
+        info.z = getDouble ("z");
         const juce::Colour palette[] = { theme::get (theme::ColourId::accent), theme::get (theme::ColourId::snapshotPalette1),
                                          theme::get (theme::ColourId::snapshotPalette3), theme::get (theme::ColourId::snapshotPalette4),
                                          theme::get (theme::ColourId::snapshotPalette2), theme::get (theme::ColourId::snapshotPalette6) };
@@ -1011,6 +1034,9 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
     if (command == "snapshotSave")
     {
         // S キーと同じ（表示中のフレームに、表示と同じ補正をかけて保存する）
+        eeq::log::write ("automation: snapshotSave args: has(name)=" + juce::String (has ("name") ? "y" : "n")
+                         + " name=" + getString ("name") + " micPoint=" + getString ("micPoint")
+                         + " systemName=" + getString ("systemName"));
         auto latest = context.latestDisplayFrame();
 
         if (latest == nullptr || latest->averages == 0)
@@ -1052,14 +1078,37 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         auto& snapshots = project.snapshots();
         snapshots.push_back (std::move (snapshot));
         uiState.snapshotVersion.fetch_add (1);
-        eeq::log::write ("automation: snapshot saved " + snapshot.name + " system=" + snapshot.systemName
-                         + " point=" + snapshot.micPoint);
+
+        // push_back(std::move) 後の snapshot はムーブ済み（空）なので、
+        // 保存した実体から読む
+        const auto& stored = snapshots.back();
+        eeq::log::write ("automation: snapshot saved " + stored.name + " system=" + stored.systemName
+                         + " point=" + stored.micPoint);
 
         auto* o = new juce::DynamicObject();
-        o->setProperty ("name", snapshot.name);
-        o->setProperty ("systemName", snapshot.systemName);
-        o->setProperty ("micPoint", snapshot.micPoint);
+        o->setProperty ("name", stored.name);
+        o->setProperty ("systemName", stored.systemName);
+        o->setProperty ("micPoint", stored.micPoint);
         o->setProperty ("index", (int) snapshots.size() - 1);
+        o->setProperty ("count", (int) snapshots.size());
+        return juce::var (o);
+    }
+
+    if (command == "snapshotDelete")
+    {
+        auto& snapshots = project.snapshots();
+        const auto index = (int) getDouble ("index", -1);
+
+        if (index < 0 || index >= (int) snapshots.size())
+            return makeError (juce::String (u8"index が範囲外です（0〜") + juce::String ((int) snapshots.size() - 1) + "）");
+
+        const auto deletedName = snapshots[(size_t) index].name;
+        snapshots.erase (snapshots.begin() + index);
+        uiState.snapshotVersion.fetch_add (1);
+        eeq::log::write ("automation: snapshot deleted [" + juce::String (index) + "] " + deletedName);
+
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("deleted", deletedName);
         o->setProperty ("count", (int) snapshots.size());
         return juce::var (o);
     }
