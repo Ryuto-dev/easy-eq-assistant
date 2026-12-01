@@ -289,16 +289,24 @@ VenueTab::VenueTab (UiContext& context)
     loadProjectButton.onClick = [this] { loadProject(); };
     addAndMakeVisible (loadProjectButton);
 
+    // 統一されたレポート作成ダイアログ（T016: PDF/PNG/HTML 選択可能・ブラウザ自動起動なし）
     styleButton (reportButton);
-    reportButton.setButtonText (strings::venueReportButton);
-    reportButton.onClick = [this] { exportReportPng(); };
+    reportButton.setButtonText (u8"レポート作成 (PDF/PNG)…");
+    reportButton.onClick = [this]
+    {
+        if (onReportDialogRequested)
+            onReportDialogRequested();
+    };
     addAndMakeVisible (reportButton);
 
-    // A4 1 枚の部屋レポート（3D 図・平面ヒートマップ・帯域表・残響。issue #99）。
-    // HTML を書き出し、ブラウザの「PDF として保存」で A4 の PDF にする
+    // 旧 HTML レポートボタンは同じダイアログを開く（ラベル統一・ブラウザ自動起動なし）
     styleButton (reportHtmlButton);
-    reportHtmlButton.setButtonText (juce::String (u8"A4 1枚レポート (HTML)"));
-    reportHtmlButton.onClick = [this] { exportRoomReport(); };
+    reportHtmlButton.setButtonText (u8"レポート作成 (PDF/PNG)…");
+    reportHtmlButton.onClick = [this]
+    {
+        if (onReportDialogRequested)
+            onReportDialogRequested();
+    };
     addAndMakeVisible (reportHtmlButton);
 
     // Issue #148: プロジェクトクリア確認
@@ -637,8 +645,10 @@ void VenueTab::exportReportPng()
 
 void VenueTab::exportRoomReport()
 {
-    // 多地点の測定結果・残響を 1 枚の HTML（A4 印刷用）にまとめる（issue #99）。
-    // 外部への参照を持たない単体のファイルなので、現場でネットが無くても開ける
+    // 旧実装: HTML 書き出し＋ブラウザ自動起動。
+    // T016: この関数は onReportDialogRequested コールバック経由で新しい ReportDialog を開くように置換されたため、
+    // 互換性のために残すが、ブラウザ自動起動 (launchInDefaultBrowser) は行わない。
+    // 将来的にはこの関数自体を削除し、ReportExporter::exportReport (HTML) を直接呼ぶ形に統一する。
     saveFieldsToVenue();
     const auto& venue = ctx.project.currentVenue();
     const auto data = eeq::core::report::collect (venue, eeq::buildinfo::version, eeq::buildinfo::commit);
@@ -658,9 +668,8 @@ void VenueTab::exportRoomReport()
     statusLabel.setText (juce::String (u8"レポート: ") + dir.getFullPathName(), juce::dontSendNotification);
     eeq::log::write ("room report written: " + dir.getFullPathName());
 
-    // A4 1 枚の要約をブラウザで開く（そこから「PDF として保存」）。詳細は同じフォルダの report.html
-    juce::URL (html).launchInDefaultBrowser();
-    html.revealToUser();
+    // ブラウザ自動起動は行わない（T016: 仕様 §6.2 ブラウザ非依存）
+    // html.revealToUser(); // 必要ならフォルダ表示のみ行う
 }
 
 int VenueTab::getNumRows()

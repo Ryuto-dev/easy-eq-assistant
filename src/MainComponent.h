@@ -33,6 +33,7 @@
 #include "UI/UiContext.h"
 #include "UI/UtilitiesTab.h"
 #include "UI/VenueTab.h"
+#include "UI/ReportDialog.h"
 
 // 1ウィンドウ構成（2026-11 リデザイン）:
 //   上: ステータス帯（StatusStrip）  左: 作業ナビ（SideNav）  下: 操作バー（BottomBar）

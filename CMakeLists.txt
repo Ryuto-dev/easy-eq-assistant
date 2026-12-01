@@ -153,6 +153,8 @@ target_sources(EasyEQAssistant PRIVATE
     src/UI/ReverbTab.cpp
     src/UI/LogViewerTab.cpp
     src/UI/VenueTab.h
+    src/UI/ReportDialog.cpp
+    src/UI/ReportDialog.h
     src/UI/LiveModeOverlay.cpp
     src/UI/LiveModeOverlay.h
     src/UI/UiContext.h
@@ -172,6 +174,16 @@ target_sources(EasyEQAssistant PRIVATE
     src/Core/Exporters.h
     src/Core/RoomReport.cpp
     src/Core/RoomReport.h
+    src/Core/ReportModel.cpp
+    src/Core/ReportModel.h
+    src/Core/ReportLayout.cpp
+    src/Core/ReportLayout.h
+    src/Core/ReportPdfRaster.cpp
+    src/Core/ReportPdfBackend.h
+    src/Core/ReportExporter.cpp
+    src/Core/ReportExporter.h
+    src/UI/ReportRenderer.cpp
+    src/UI/ReportRenderer.h
     src/Core/Idw.h
     src/Core/SystemCorrection.h
     src/Core/MicPermission.h
@@ -182,6 +194,7 @@ target_sources(EasyEQAssistant PRIVATE
 if(APPLE)
     # マイク許可の実装は macOS のみ Objective-C++（その他プラットフォームはスタブ）
     target_sources(EasyEQAssistant PRIVATE src/Core/MicPermission.mm)
+    target_sources(EasyEQAssistant PRIVATE src/Core/ReportPdfMac.mm)
 else()
     target_sources(EasyEQAssistant PRIVATE src/Core/MicPermissionStub.cpp)
 endif()
@@ -251,14 +264,14 @@ if(EASYEQ_BUILD_TESTS)
         tests/AudioTests.cpp
         tests/DeviceSwitchHardwareTests.cpp
         tests/ClockDriftTests.cpp
-    tests/MicCalibrationTests.cpp
-    tests/MultiTimeWindowTests.cpp
-    tests/SweepAnalysisTests.cpp
-    tests/DelayTrackerTests.cpp
-    tests/SystemAlignmentTests.cpp
-    tests/VirtualRigTests.cpp
-    tests/ProjectFormatTests.cpp
-    tests/SpectrumLogTests.cpp
+        tests/MicCalibrationTests.cpp
+        tests/MultiTimeWindowTests.cpp
+        tests/SweepAnalysisTests.cpp
+        tests/DelayTrackerTests.cpp
+        tests/SystemAlignmentTests.cpp
+        tests/VirtualRigTests.cpp
+        tests/ProjectFormatTests.cpp
+        tests/SpectrumLogTests.cpp
         tests/LoudspeakerMeasurementHardwareTests.cpp
         tests/ThdTests.cpp
         tests/EndToEndTests.cpp
@@ -266,6 +279,8 @@ if(EASYEQ_BUILD_TESTS)
         tests/MeasurementRegressionTests.cpp
         tests/RoomReportTests.cpp
         tests/AutomationServerTests.cpp
+        tests/ReportModelTests.cpp
+        tests/ReportPdfTests.cpp
         src/Audio/AudioEngine.cpp
         src/Audio/AggregateDevicePair.cpp
         src/Audio/BuiltInSpeakerKeepAlive.cpp
@@ -274,6 +289,11 @@ if(EASYEQ_BUILD_TESTS)
         src/Core/Exporters.cpp
         src/Automation/AutomationServer.cpp
         src/Core/RoomReport.cpp
+        src/Core/ReportModel.cpp
+        src/Core/ReportLayout.cpp
+        src/Core/ReportPdfRaster.cpp
+        src/Core/ReportExporter.cpp
+        src/UI/ReportRenderer.cpp
         src/DSP/TransferFunctionAccumulator.cpp
         src/DSP/MeasurementEngine.cpp
         src/DSP/DelayEstimator.cpp
@@ -296,6 +316,10 @@ if(EASYEQ_BUILD_TESTS)
         juce::juce_graphics
         juce::juce_gui_basics
     )
+
+    if(APPLE)
+        target_sources(EasyEQTests PRIVATE src/Core/ReportPdfMac.mm)
+    endif()
 
     include(GoogleTest)
     gtest_discover_tests(EasyEQTests)

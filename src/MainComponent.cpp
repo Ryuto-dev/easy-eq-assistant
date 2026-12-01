@@ -136,12 +136,32 @@ MainComponent::MainComponent()
 
     applySummary.onOpenSheet = [this] { showPage (pageApply); };
 
-    // ApplySheetPage レポート作成要求（T012: §2.1 onReportRequested）
-    applyPage.onReportRequested = [this]
+    // ヘルパー: LiveModeOverlay から LiveSplSummary を構築
+    auto buildLiveSplSummary = [this]() -> eeq::core::report_v2::LiveSplSummary
     {
-        showPage (pageVenue);
-        // venueTab でレポート書き出しを呼び出す（現時点ではボタン連打相当）
-        // venueTab には exportReportPng() があるが、将来的にはネイティブ PDF/PNG ダイアログへ繋ぐ
+        eeq::core::report_v2::LiveSplSummary summary;
+        eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
+        if (engine.getSplAnalyzer().tryCopySpl (spl))
+        {
+            summary.hasData = true;
+            summary.calibrated = engine.getSplAnalyzer().getCalibrationOffsetDb() != 0.0;
+            summary.calibrationOffsetDb = engine.getSplAnalyzer().getCalibrationOffsetDb();
+            const auto w = engine.getSplAnalyzer().getWeighting();
+            summary.weighting = w == eeq::dsp::RtaSplAnalyzer::Weighting::aWeighted ? "A"
+                            : w == eeq::dsp::RtaSplAnalyzer::Weighting::cWeighted ? "C" : "Z";
+            summary.leqSessionDb = spl.leqSessionDb;
+            summary.maxSplDb = spl.peakDb; // peakDb を max として使用
+            summary.peakDb = spl.peakDb;
+            // historyPoints は LiveModeOverlay の historySpl から取得するのが理想だが、ここでは簡易的に直近値のみ
+            // 本来は LiveModeOverlay::historySpl (deque) を公開する必要がある
+        }
+        return summary;
+    };
+
+    // ApplySheetPage レポート作成要求: 新しい ReportDialog を開く
+    applyPage.onReportRequested = [this, buildLiveSplSummary]
+    {
+        eeq::ui::report_v2::ReportDialog::show (context, buildLiveSplSummary());
     };
 
     measurementPanel.setSettings (appPropertiesStorage.properties.getUserSettings());
@@ -154,6 +174,12 @@ MainComponent::MainComponent()
     bottomBar.onCalibrationRequested = [this] { showPage (pageSetup); };
 
     liveOverlay.onHideRequested = [this] { liveOverlay.endLiveMode(); };
+
+    // VenueTab のレポート作成ボタン → 新しい ReportDialog を開く（T016）
+    venueTab.onReportDialogRequested = [this, buildLiveSplSummary]
+    {
+        eeq::ui::report_v2::ReportDialog::show (context, buildLiveSplSummary());
+    };
 
     addAndMakeVisible (statusStrip);
     addAndMakeVisible (sideNav);
