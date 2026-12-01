@@ -75,12 +75,12 @@ void LimitTestTab::StepGraph::paint (juce::Graphics& g)
 
     // 横軸ラベル
     g.setColour (theme::get (theme::ColourId::gridText));
-    g.setFont (juce::Font (juce::FontOptions (10.0f)));
-    g.drawText (juce::String (juce::roundToInt (levelMin)) + " dBFS", (int) area.getX(), (int) area.getBottom() + 2, 70, 12,
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
+    g.drawText (juce::String (juce::roundToInt (levelMin)) + " dBFS", (int) area.getX(), (int) area.getBottom() + 2, 70, 14,
                 juce::Justification::centredLeft);
-    g.drawText (juce::String (juce::roundToInt (levelMax)) + " dBFS", (int) area.getRight() - 70, (int) area.getBottom() + 2, 70, 12,
+    g.drawText (juce::String (juce::roundToInt (levelMax)) + " dBFS", (int) area.getRight() - 70, (int) area.getBottom() + 2, 70, 14,
                 juce::Justification::centredRight);
-    g.drawText (strings::limitCompressionLabel + " / SPL", (int) area.getX() + 4, (int) area.getY() + 2, 200, 12,
+    g.drawText (strings::limitCompressionLabel + " / SPL", (int) area.getX() + 4, (int) area.getY() + 2, 200, 14,
                 juce::Justification::centredLeft);
 }
 
@@ -124,10 +124,10 @@ void LimitTestTab::ThermalGraph::paint (juce::Graphics& g)
     g.strokePath (path, juce::PathStrokeType (1.6f));
 
     g.setColour (theme::get (theme::ColourId::gridText));
-    g.setFont (juce::Font (juce::FontOptions (10.0f)));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
     g.drawText (strings::limitThermalDrop + ": " + juce::String (samples.front().second - samples.back().second, 2)
                     + " dB (" + juce::String (juce::roundToInt (tMax)) + "s)",
-                (int) area.getX() + 4, (int) area.getY() + 2, 260, 12, juce::Justification::centredLeft);
+                (int) area.getX() + 4, (int) area.getY() + 2, 260, 14, juce::Justification::centredLeft);
 }
 
 LimitTestTab::LimitTestTab (UiContext& context)
@@ -387,6 +387,8 @@ void LimitTestTab::stopTest (bool automatic)
     thermalRunning = false;
     ctx.engine.stopExcitation();
     ctx.engine.getMeasurement().stopMeasurement();
+    // 安全設計: テスト終了・停止時に acknowledgeToggle を未チェックへ戻す（仕様 3.7）
+    acknowledgeToggle.setToggleState (false, juce::dontSendNotification);
     // 天井はすぐ戻さない（S-1: 150ms フェードアウト中に戻すと大音量バーストになる）。
     // timerTick が idle を確認してから復元する
     pendingCeilingRestore = true;
@@ -821,12 +823,12 @@ void LimitTestTab::resized()
     bounds.removeFromTop (4);
     suggestionLabel.setBounds (bounds.removeFromTop (24));
 
-    auto inputRow = bounds;
+    auto inputRow = bounds.removeFromTop (32); // 高さを固定 (28-32px)
     ampGainLabel.setBounds (inputRow.removeFromLeft (130));
-    ampGainEditor.setBounds (inputRow.removeFromLeft (60));
+    ampGainEditor.setBounds (inputRow.removeFromLeft (60).withHeight (30).withTrimmedTop (1));
     inputRow.removeFromLeft (10);
     speakerLabel.setBounds (inputRow.removeFromLeft (260));
-    speakerEditor.setBounds (inputRow.removeFromLeft (60));
+    speakerEditor.setBounds (inputRow.removeFromLeft (60).withHeight (30).withTrimmedTop (1));
 }
 
 } // namespace eeq::ui

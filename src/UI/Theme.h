@@ -39,6 +39,8 @@ enum class ColourId
     ok,
     warn,
     danger,
+    onDanger,        // 赤警告バッジ（danger の面）の上の文字。ダーク/ライト共通で白（2026-12 仕様 5章）
+    averageTrace,    // 空間平均トレース。白背景のライトでも消えないように濃色にする（2026-12 仕様 5章）
     control,         // コンボ/スライダー等の背景
     controlOutline,
     buttonOn,
@@ -79,6 +81,8 @@ inline juce::Colour get (ColourId id) noexcept
             case ColourId::ok:                return juce::Colour (0xff4ade80);
             case ColourId::warn:              return juce::Colour (0xfffbbf24);
             case ColourId::danger:            return juce::Colour (0xfff87171);
+            case ColourId::onDanger:          return juce::Colour (0xffffffff);
+            case ColourId::averageTrace:      return juce::Colour (0xffe2e8f0);
             case ColourId::control:           return juce::Colour (0xff171c22);
             case ColourId::controlOutline:    return juce::Colour (0xff272e38);
             case ColourId::buttonOn:          return juce::Colour (0xff17323a);
@@ -113,6 +117,8 @@ inline juce::Colour get (ColourId id) noexcept
             case ColourId::ok:                return juce::Colour (0xff15803d);
             case ColourId::warn:              return juce::Colour (0xffa16207);
             case ColourId::danger:            return juce::Colour (0xffc62828);
+            case ColourId::onDanger:          return juce::Colour (0xffffffff);
+            case ColourId::averageTrace:      return juce::Colour (0xff1e293b);
             case ColourId::control:           return juce::Colour (0xfff5f7fa);
             case ColourId::controlOutline:    return juce::Colour (0xffd2d7df);
             case ColourId::buttonOn:          return juce::Colour (0xffd8f1ee);

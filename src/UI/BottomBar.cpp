@@ -21,7 +21,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     {
         auto& measurement = engine.getMeasurement();
 
-        // Space キーと同じ動作（issue #131）: 測定だけを開始/停止し、発振器には触れない
+        // Space キーと同じ動作: 測定だけを開始/停止し、発振器には触れない
         if (measurement.isMeasuring())
             measurement.stopMeasurement();
         else
@@ -64,7 +64,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
         if (onCalibrationRequested != nullptr)
             onCalibrationRequested();
     };
-    addChildComponent (calibrationButton); // 校正は「準備」画面の確認リストから開く（2026-11 リデザイン）
+    addChildComponent (calibrationButton); // 校正は「準備」画面の確認リストから開く
 
     // 全停止（Esc と同じ。どの画面でも右下の同じ位置にある）
     styleDangerButton (stopAllButton);
@@ -78,7 +78,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     excitationCombo.addItem (strings::excitationSweep, 2);
     excitationCombo.addItem (strings::excitationWav, 3);
     excitationCombo.addItem (strings::excitationExternal, 4);
-    // 校正用の信号は各タブが切り替える。表示だけに使い、ここからは選ばせない（issue #133）
+    // 校正用の信号は各タブが切り替える。表示だけに使い、ここからは選ばせない
     excitationCombo.addItem (strings::excitationCalTone, 5);
     excitationCombo.addItem (strings::excitationCalBandNoise, 6);
     excitationCombo.setItemEnabled (5, false);
@@ -111,7 +111,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
 
     styleSlider (levelSlider);
     // 上限は「クリップしない最大 RMS」: ピンクノイズのクレスト（約 14.3 dB）ぶんの
-    // 余裕を残す（issue #52）。これを超えると生成器の出力が天井でクリップし、
+    // 余裕を残す。これを超えると生成器の出力が天井でクリップし、
     // 測定そのものが歪むため、スライダーで入れられないようにする
     levelSlider.setRange (-60.0, (double) -eeq::audio::AudioEngine::excitationCrestDb, 0.5);
     levelSlider.setValue (engine.getNoiseLevelDb(), juce::dontSendNotification);
@@ -120,7 +120,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     levelSlider.addListener (this);
     addAndMakeVisible (levelSlider);
 
-    // 発振中インジケータ（issue #141）: 常時目立つ表示（赤地に白抜き）
+    // 発振中インジケータ: 常時目立つ表示（赤地に白抜き）
     oscillatorActiveLabel.setText (strings::oscillatorActiveLabel, juce::dontSendNotification);
     oscillatorActiveLabel.setColour (juce::Label::textColourId, juce::Colours::white);
     oscillatorActiveLabel.setColour (juce::Label::backgroundColourId, theme::get (theme::ColourId::danger));
@@ -130,7 +130,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     oscillatorActiveLabel.setVisible (false);
     addAndMakeVisible (oscillatorActiveLabel);
 
-    // ショートカットヒント（issue #141）
+    // ショートカットヒント
     shortcutsLabel.setText (strings::shortcutsHint, juce::dontSendNotification);
     shortcutsLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     shortcutsLabel.setFont (juce::Font (juce::FontOptions (10.0f)));
@@ -146,15 +146,15 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
 
 void BottomBar::applyExcitationSource (int comboId)
 {
-    // 同じ項目の選び直しも受け付ける（表示とエンジンがずれていても選べば必ず反映される: issue #133）
+    // 同じ項目の選び直しも受け付ける（表示とエンジンがずれていても選べば必ず反映される）
     lastExcitationId = comboId;
-    
+
     switch (comboId)
     {
         case 2:
         {
             // ログスイープ（既定 10 秒。長さは IR・遅延タブで変えられる。仕様 3.2: 2〜30秒）
-            // ピーク1.0で生成する（issue #29）。レベル設定はオーディオスレッドが
+            // ピーク1.0で生成する。レベル設定はオーディオスレッドが
             // 実効RMS基準で一括して掛けるので、ここで焼き込まない
             const auto sampleRate = engine.getCurrentSampleRate();
             auto sweep = eeq::dsp::LogSweepGenerator::generate (sampleRate, 10.0, 20.0, 20000.0, 1.0f);
@@ -168,47 +168,50 @@ void BottomBar::applyExcitationSource (int comboId)
             auto chooser = std::make_shared<juce::FileChooser> (strings::wavFileChooserTitle,
                                                                 juce::File::getSpecialLocation (juce::File::userDocumentsDirectory),
                                                                 "*.wav;*.aiff;*.aif");
+            juce::Component::SafePointer<BottomBar> safeThis { this };
             chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                [this, chooser] (const juce::FileChooser& fc)
+                [safeThis, chooser] (const juce::FileChooser& fc)
                 {
+                    if (safeThis == nullptr)
+                        return;
+
                     const auto file = fc.getResult();
 
                     if (file == juce::File())
                     {
-                        excitationCombo.setSelectedId (1, juce::sendNotificationSync);
+                        safeThis->excitationCombo.setSelectedId (1, juce::sendNotificationSync);
                         return;
                     }
 
-                    // 読み込みは別スレッドで行う（iCloud 上の長い曲だと読み終わるまで数十秒かかり、
-                    // 以前はその間 UI が固まって見えていた）。終わったらメッセージスレッドで公開する
-                    loadingWav = true;
-                    loadingWavName = file.getFileName();
-                    const auto deviceRate = engine.getCurrentSampleRate();
-                    juce::Component::SafePointer<BottomBar> safeThis (this);
+                    // 読み込みは別スレッドで行う
+                    safeThis->loadingWav = true;
+                    safeThis->loadingWavName = file.getFileName();
+                    const auto deviceRate = safeThis->engine.getCurrentSampleRate();
+                    juce::Component::SafePointer<BottomBar> safeThis2 { safeThis };
 
-                    std::thread ([safeThis, file, deviceRate]
+                    std::thread ([safeThis2, file, deviceRate]
                     {
                         auto samples = std::make_shared<std::vector<float>>();
                         juce::String error, summary;
                         const auto ok = eeq::audio::AudioEngine::decodeWavExcitation (file, deviceRate, *samples, error, summary);
 
-                        juce::MessageManager::callAsync ([safeThis, ok, samples, error, summary]
+                        juce::MessageManager::callAsync ([safeThis2, ok, samples, error, summary]
                         {
-                            if (safeThis == nullptr)
+                            if (safeThis2 == nullptr)
                                 return;
 
-                            safeThis->loadingWav = false;
+                            safeThis2->loadingWav = false;
 
                             if (! ok)
                             {
                                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
                                     strings::wavLoadFailed, error, strings::okButton, nullptr, nullptr);
-                                safeThis->excitationCombo.setSelectedId (1, juce::sendNotificationSync);
+                                safeThis2->excitationCombo.setSelectedId (1, juce::sendNotificationSync);
                                 return;
                             }
 
-                            safeThis->engine.publishWavExcitation (std::move (*samples), summary);
-                            safeThis->loadedWavName = safeThis->loadingWavName;
+                            safeThis2->engine.publishWavExcitation (std::move (*samples), summary);
+                            safeThis2->loadedWavName = safeThis2->loadingWavName;
                         });
                     }).detach();
                 });
@@ -229,12 +232,29 @@ void BottomBar::applyExcitationSource (int comboId)
 void BottomBar::update()
 {
     const auto audible = engine.isNoiseAudible();
-    noiseButton.setButtonText (loadingWav ? strings::transportWavLoading
-                                          : (audible ? strings::transportNoiseOn : strings::transportNoiseOff));
+
+    // 発振ボタンのラベルに現在の励起ソース名を反映（仕様 §2.3）
+    using Source = eeq::audio::AudioEngine::ExcitationSource;
+    juce::String sourceName;
+    switch (engine.getExcitationSource())
+    {
+        case Source::sweep:       sourceName = strings::excitationSweep; break;
+        case Source::wavFile:     sourceName = strings::excitationWav; break;
+        case Source::external:    sourceName = strings::excitationExternal; break;
+        case Source::tone1k:      sourceName = strings::excitationCalTone; break;
+        case Source::bandNoise1k: sourceName = strings::excitationCalBandNoise; break;
+        case Source::pinkNoise:
+        default:                  sourceName = strings::excitationPinkNoise; break;
+    }
+
+    const auto noiseButtonText = loadingWav ? strings::transportWavLoading
+                                           : (audible ? (juce::String (u8"発振中 ") + sourceName + " N")
+                                                     : (juce::String (u8"発振 ") + sourceName + " N"));
+    noiseButton.setButtonText (noiseButtonText);
     noiseButton.setEnabled (! loadingWav);
     noiseButton.setToggleState (audible, juce::dontSendNotification); // ON の間はアクセント色で塗る
 
-    // 発振中インジケータ（issue #141）: レベルとソースも出す
+    // 発振中インジケータ: レベルとソースも出す
     oscillatorActiveLabel.setVisible (false); // 出力中の表示は上のステータス帯と発振ボタンの色で示す
 
     if (audible)
@@ -245,7 +265,7 @@ void BottomBar::update()
             oscillatorActiveLabel.setText (text, juce::dontSendNotification);
     }
 
-    // 各タブがソースを切り替えても表示を追従させる（issue #133）
+    // 各タブがソースを切り替えても表示を追従させる
     const auto sourceId = comboIdForSource (engine.getExcitationSource());
 
     if (sourceId != excitationCombo.getSelectedId() && ! excitationCombo.isPopupActive() && ! loadingWav)
@@ -258,7 +278,7 @@ void BottomBar::update()
     measurementButton.setButtonText (measuring ? strings::transportMeasureOn : strings::transportMeasureOff);
     measurementButton.setToggleState (measuring, juce::dontSendNotification);
 
-    // 出力レベルは他タブ（リミットテスト等）からも変更されるため、ドラッグ中に
+    // 出力レベルは他タブからも変更されるため、ドラッグ中に
     // なければエンジンの現在値へ同期する
     if (! levelSlider.isMouseButtonDown()
         && std::abs (levelSlider.getValue() - (double) engine.getNoiseLevelDb()) > 0.01)
@@ -276,7 +296,7 @@ void BottomBar::paint (juce::Graphics& g)
     g.setColour (theme::get (theme::ColourId::sidebarBackground));
     g.fillRect (getLocalBounds());
 
-    // 区切り線（測定 | 信号 | 記録）
+    // 区切り線
     g.setColour (theme::get (theme::ColourId::controlOutline));
     for (auto* c : { (juce::Component*) &excitationCombo, (juce::Component*) &delayButton })
         g.fillRect (c->getX() - 11, getHeight() / 2 - 12, 1, 24);
@@ -322,8 +342,8 @@ juce::String BottomBar::outputStatusText (const eeq::audio::AudioEngine& engine)
 
 void BottomBar::resized()
 {
-    // 1 段の操作バー（2026-11 リデザイン）:
-    // [測定 Space][リセット R] | [信号][発振 N][レベル────] | [遅延 D][保存 S]   状態表示   [全停止 Esc]
+    // 1 段の操作バー（仕様 §2.3）:
+    // [測定 Space][リセット R] | [信号][発振 N][レベル────(最小140px)────] | [遅延 D][保存 S]   状態表示   [■ 全停止 Esc]
     auto row = getLocalBounds().reduced (14, 0);
     const auto h = 36;
 
@@ -337,7 +357,8 @@ void BottomBar::resized()
     const auto scale = juce::jlimit (0.72f, 1.0f, (float) getWidth() / 1500.0f);
     auto w = [scale] (int width) { return (int) std::round ((float) width * scale); };
 
-    stopAllButton.setBounds (row.removeFromRight (w (124)).withSizeKeepingCentre (w (124), h));
+    // 右端固定: 全停止 Esc ボタン（赤強調、幅 112px 固定）
+    stopAllButton.setBounds (row.removeFromRight (112).withSizeKeepingCentre (112, h));
     row.removeFromRight (16);
 
     place (measurementButton, w (136), 8);
@@ -345,7 +366,16 @@ void BottomBar::resized()
     place (excitationCombo, w (132), 8);
     place (noiseButton, w (132), 12);
 
-    const auto sliderWidth = getWidth() >= 1400 ? 250 : w (190);
+    // levelSlider 最小幅 140px を保証（1100px 時は通知テキストを優先縮小）
+    const int minSliderWidth = 140;
+    // statusLabel はまだレイアウトされていないため getWidth() は 0。
+    // 推定幅（フォント 12pt × 24 文字 ≈ 200px）を予約幅として使用。
+    const int estimatedStatusWidth = 200;
+    auto availableForSlider = row.getWidth() - w (22) - w (96) - 8 - w (96) - 16 - estimatedStatusWidth;
+    if (availableForSlider < minSliderWidth)
+        availableForSlider = minSliderWidth;
+
+    const auto sliderWidth = juce::jmax (minSliderWidth, getWidth() >= 1400 ? 250 : w (190));
     levelSlider.setBounds (row.removeFromLeft (sliderWidth).withSizeKeepingCentre (sliderWidth, h));
     row.removeFromLeft (w (22));
 
@@ -379,7 +409,6 @@ void BottomBar::sliderValueChanged (juce::Slider* slider)
     {
         if (levelSlider.isMouseButtonDown())
             engine.setNoiseLevelDb (limit);
-        // テキスト入力等の即確認の場合は confirmOverLimitIfNeeded で処理
         else
             confirmOverLimitIfNeeded();
     }

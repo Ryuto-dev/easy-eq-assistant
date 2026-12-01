@@ -13,6 +13,10 @@ namespace eeq::ui
 
 namespace
 {
+// RtaSplTab と同じ設定キー（本番モードで切り替えた Fast/Slow・A/C/Z を次回起動にも引き継ぐ）
+constexpr const char* settingsWeightingKey = "splWeightingId";
+constexpr const char* settingsTimeConstantKey = "splTimeConstantId2";
+
 // 経過時間を秒まで出す（本番中に「いま何分何秒」が分かるように）: 1:02:03 / 12:34
 juce::String formatElapsed (double seconds)
 {
@@ -57,7 +61,7 @@ void drawOctaveLabels (juce::Graphics& g, const std::vector<double>& centers, fl
 
     const auto barWidth = width / (float) centers.size();
     g.setColour (theme::get (theme::ColourId::gridText));
-    g.setFont (juce::Font (juce::FontOptions (11.0f)));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
 
     for (const auto target : { 31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0 })
     {
@@ -78,6 +82,40 @@ void drawOctaveLabels (juce::Graphics& g, const std::vector<double>& centers, fl
                                            : juce::String (target, target < 50.0 ? 1 : 0);
         const auto x = x0 + ((float) best + 0.5f) * barWidth;
         g.drawText (text, (int) x - 22, (int) y, 44, 14, juce::Justification::centred);
+    }
+}
+
+// ウォーターフォールの縦軸（対数周波数。下が低域）にオクターブごとの周波数を打つ。
+// 帯域は対数間隔で並ぶので、帯域インデックスへの等間隔マッピングがそのまま対数軸になる
+void drawOctaveLabelsAlongY (juce::Graphics& g, const std::vector<double>& centers, float yTop, float height, float xRight)
+{
+    if (centers.empty() || height < 30.0f)
+        return;
+
+    const auto rowHeight = height / (float) centers.size();
+    g.setColour (theme::get (theme::ColourId::gridText));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
+
+    for (const auto target : { 31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0 })
+    {
+        int best = -1;
+        double bestDistance = 1.0e9;
+
+        for (size_t i = 0; i < centers.size(); ++i)
+            if (centers[i] > 0.0)
+                if (const auto d = std::abs (std::log2 (centers[i] / target)); d < bestDistance)
+                {
+                    bestDistance = d;
+                    best = (int) i;
+                }
+
+        if (best < 0 || bestDistance > 0.2)
+            continue;
+
+        const auto text = target >= 1000.0 ? juce::String ((int) (target / 1000.0)) + "k"
+                                           : juce::String (target, target < 50.0 ? 1 : 0);
+        const auto y = yTop + height - ((float) best + 0.5f) * rowHeight;
+        g.drawText (text, (int) xRight - 34, (int) y - 7, 32, 14, juce::Justification::centredRight);
     }
 }
 } // namespace
@@ -147,11 +185,37 @@ LiveModeOverlay::LiveModeOverlay (eeq::audio::AudioEngine& engineIn)
     warnThresholdCombo.setSelectedId (greenThresholdDb, juce::dontSendNotification);
     limitThresholdCombo.setSelectedId (yellowThresholdDb, juce::dontSendNotification);
 
-    // 発振器の出力中バッジ（issue #141）: 本番モードでは下部バーが見えないため、ここにも出す
-    outputBadge.setColour (juce::Label::backgroundColourId, theme::get (theme::ColourId::danger));
-    outputBadge.setColour (juce::Label::textColourId, juce::Colours::white);
-    outputBadge.setFont (juce::Font (juce::FontOptions (14.0f, juce::Font::bold)));
-    outputBadge.setJustificationType (juce::Justification::centred);
+    // しきい値の誤操作防止（仕様 §4）: 既定はロック。トグルを押した時だけ編集できる
+    styleToggle (thresholdLockToggle);
+    thresholdLockToggle.setButtonText (juce::String (u8"しきい値変更"));
+    thresholdLockToggle.onClick = [this] { updateThresholdLockState(); };
+    addAndMakeVisible (thresholdLockToggle);
+    updateThresholdLockState();
+
+    // SPL の時定数（Fast/Slow）と重み付け（A/C/Z）をヘッダーから直接切り替える（仕様 §4）
+    timeConstantCombo.addItem (strings::splFast, 1);
+    timeConstantCombo.addItem (strings::splSlow, 2);
+    timeConstantCombo.addItem ("0.5 s", 3);
+    styleCombo (timeConstantCombo);
+    timeConstantCombo.onChange = [this] { applyTimeConstantFromCombo(); };
+    addAndMakeVisible (timeConstantCombo);
+
+    weightingCombo.addItem ("Z", 1);
+    weightingCombo.addItem ("C", 2);
+    weightingCombo.addItem ("A", 3);
+    styleCombo (weightingCombo);
+    weightingCombo.onChange = [this] { applyWeightingFromCombo(); };
+    addAndMakeVisible (weightingCombo);
+
+    syncAnalyzerControls();
+
+    // 発振器の出力中バッジ（issue #141 / 仕様 §4）: 本番モードでは下部バーが見えないため、ここにも出す。
+    // 最小幅 200px を最優先で確保し（1100px でも潰さない）、赤地＋白文字を直接保持する
+    // （restyleTree に触らせないのでテーマ再適用で黒にならない）。クリックで即時停止できる
+    outputBadge.setColour (juce::TextButton::buttonColourId, theme::get (theme::ColourId::danger));
+    outputBadge.setColour (juce::TextButton::textColourOffId, juce::Colours::white);
+    outputBadge.getProperties().set ("eeqRole", "status");
+    outputBadge.onClick = [this] { engine.stopExcitation(); };
     addChildComponent (outputBadge);
     hintLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     addAndMakeVisible (hintLabel);
@@ -188,6 +252,59 @@ void LiveModeOverlay::applyThresholdsFromCombos()
     repaint();
 }
 
+void LiveModeOverlay::applyTimeConstantFromCombo()
+{
+    const auto id = timeConstantCombo.getSelectedId();
+    engine.getSplAnalyzer().setTimeConstant (id == 1 ? eeq::dsp::RtaSplAnalyzer::TimeConstant::fast
+                                           : id == 2 ? eeq::dsp::RtaSplAnalyzer::TimeConstant::slow
+                                                     : eeq::dsp::RtaSplAnalyzer::TimeConstant::medium);
+
+    // RtaSplTab と同じキーへ保存し、次回起動時も同じ時定数で始まる
+    if (settings != nullptr)
+    {
+        settings->setValue (settingsTimeConstantKey, id);
+        settings->saveIfNeeded();
+    }
+}
+
+void LiveModeOverlay::applyWeightingFromCombo()
+{
+    const auto id = weightingCombo.getSelectedId();
+    engine.getSplAnalyzer().setWeighting (id == 1 ? eeq::dsp::RtaSplAnalyzer::Weighting::zWeighted
+                                        : id == 2 ? eeq::dsp::RtaSplAnalyzer::Weighting::cWeighted
+                                                  : eeq::dsp::RtaSplAnalyzer::Weighting::aWeighted);
+
+    if (settings != nullptr)
+    {
+        settings->setValue (settingsWeightingKey, id);
+        settings->saveIfNeeded();
+    }
+}
+
+void LiveModeOverlay::syncAnalyzerControls()
+{
+    const auto& analyzer = engine.getSplAnalyzer();
+    const auto weighting = analyzer.getWeighting();
+    weightingCombo.setSelectedId (weighting == eeq::dsp::RtaSplAnalyzer::Weighting::zWeighted ? 1
+                                : weighting == eeq::dsp::RtaSplAnalyzer::Weighting::cWeighted ? 2 : 3,
+                                  juce::dontSendNotification);
+
+    const auto timeConstant = analyzer.getTimeConstant();
+    timeConstantCombo.setSelectedId (timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::fast ? 1
+                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::slow ? 2 : 3,
+                                     juce::dontSendNotification);
+}
+
+void LiveModeOverlay::updateThresholdLockState()
+{
+    // ロック中（既定）はコンボを触れない。本番中の誤タッチで規制値を変えないようにする（仕様 §4）
+    const auto editable = thresholdLockToggle.getToggleState();
+    warnThresholdCombo.setEnabled (editable);
+    limitThresholdCombo.setEnabled (editable);
+    warnThresholdTitle.setEnabled (editable);
+    limitThresholdTitle.setEnabled (editable);
+}
+
 void LiveModeOverlay::beginLiveMode()
 {
     setVisible (true);
@@ -218,6 +335,9 @@ void LiveModeOverlay::beginLiveMode()
     lastWaterfallPush = lastLogTime;
     historySpl.clear();
 
+    // RTA タブなどで変えた重み付け・時定数をコンボへ反映しておく
+    syncAnalyzerControls();
+
     if (waterfallVisible)
         waterfall.clear();
 }
@@ -242,6 +362,9 @@ void LiveModeOverlay::timerTick()
     engine.getSplAnalyzer().copySpl (spl);
     latestSpl = spl;
 
+    // 未校正（オフセット 0）かどうか。相対 dBFS 表示への自動切替に使う（仕様 §4）
+    calibrated = std::abs (engine.getSplAnalyzer().getCalibrationOffsetDb()) > 1.0e-9;
+
     splLabel.setText (spl.hasSignal ? juce::String (spl.currentDb, 1) : "--",
                       juce::dontSendNotification);
     splLabel.setColour (juce::Label::textColourId,
@@ -263,7 +386,7 @@ void LiveModeOverlay::timerTick()
                         + (analyzer.getTimeConstant() == eeq::dsp::RtaSplAnalyzer::TimeConstant::slow   ? " Slow"
                          : analyzer.getTimeConstant() == eeq::dsp::RtaSplAnalyzer::TimeConstant::fast ? " Fast" : " 0.5s");
 
-        unitText = unit;
+        unitText = unit + (calibrated ? juce::String() : juce::String (u8"（相対 dBFS）"));
         peakLabel.setText (unit + "    " + strings::splPeakLabel + ": " + juce::String (spl.peakDb, 1) + " dB",
                            juce::dontSendNotification);
     }
@@ -273,7 +396,6 @@ void LiveModeOverlay::timerTick()
 
     // 校正済みなら「未校正」注記を出さない（issue #139）
     {
-        calibrated = std::abs (engine.getSplAnalyzer().getCalibrationOffsetDb()) > 1.0e-9;
         auto hint = strings::liveLongPressHint;
 
         if (! calibrated)
@@ -286,13 +408,13 @@ void LiveModeOverlay::timerTick()
             hintLabel.setText (hint, juce::dontSendNotification);
     }
 
-    // 出力中バッジ（issue #141）
+    // 出力中バッジ（issue #141 / 仕様 §4）
     {
         const auto audible = engine.isNoiseAudible();
         outputBadge.setVisible (audible);
 
         if (audible)
-            outputBadge.setText (BottomBar::outputStatusText (engine), juce::dontSendNotification);
+            outputBadge.setButtonText (BottomBar::outputStatusText (engine));
     }
 
     // 1秒ごとの履歴とCSV保存（仕様 5.4）。履歴はログの成否と切り離す（issue #149: ログが失敗しても止めない）
@@ -375,13 +497,34 @@ void LiveModeOverlay::timerTick()
 
 juce::Rectangle<float> LiveModeOverlay::graphArea() const
 {
-    // 見出し（上 26px）と周波数の目盛り（下 18px）を除いた中
+    // 見出し（上 26px）と時間ラベル（下 18px）を除いた中
     return historyArea.toFloat().reduced (12.0f, 0.0f).withTrimmedTop (28.0f).withTrimmedBottom (20.0f);
+}
+
+juce::Rectangle<float> LiveModeOverlay::historyPlotArea() const
+{
+    auto area = graphArea();
+
+    // ウォーターフォールと上下に分け、右端=現在の時間軸を揃える（仕様 5.4.1）
+    if (waterfallVisible)
+        area = area.removeFromTop ((int) ((float) area.getHeight() * 0.42f)).withTrimmedBottom (6.0f);
+
+    return area;
+}
+
+juce::Rectangle<float> LiveModeOverlay::waterfallPlotArea() const
+{
+    if (! waterfallVisible)
+        return {};
+
+    auto area = graphArea();
+    area = area.removeFromBottom ((int) ((float) area.getHeight() * 0.58f));
+    return area.withTrimmedLeft (34.0f); // 左側は縦軸（対数周波数）のラベル
 }
 
 void LiveModeOverlay::pushWaterfallColumn()
 {
-    const auto area = graphArea();
+    const auto area = waterfallPlotArea(); // 横軸=時間・縦軸=対数周波数
     const auto imgW = juce::jmax (2, (int) area.getWidth());
     const auto imgH = juce::jmax (2, (int) area.getHeight());
 
@@ -407,36 +550,36 @@ void LiveModeOverlay::pushWaterfallColumn()
     if (bands < 1 || rows < 1)
         return;
 
-    // 垂直ウォーターフォール: 時間は縦軸（下が新しい）、周波数は横軸（RTAと合わせる）
-    // 既存画像を1行分上へずらし、最新行を下端に描く
-    juce::Image shifted (juce::Image::ARGB, imgW, imgH, true);
+    // 0.5 秒ごとに全列を描き直す（最大 600 列 × 36 帯域。paint は画像を貼るだけなので
+    // 毎フレームの再描画コストは増えない: issue #24）
+    juce::Image rendered (juce::Image::ARGB, imgW, imgH, true);
     {
-        juce::Graphics gs (shifted);
-        const auto bands2 = waterfall.numBands();
-        const auto colW = (float) imgW / (float) juce::jmax (1, bands2); // 周波数=横
-        const auto rowH = (float) imgH / (float) juce::jmax (1, waterfallSeconds * 2); // 時間=縦
-        const auto shiftPy = (int) juce::jmax (1.0f, rowH);
-
-        // 既存を上へシフト
-        gs.drawImageAt (waterfallImage, 0, -shiftPy);
-
-        // 最新行（rows-1）を下端に描く
-        const auto& levels = waterfall.row (rows - 1);
+        juce::Graphics gs (rendered);
         const auto lo = (float) waterfall.getMinDb();
         const auto hi = (float) waterfall.getMaxDb();
+        const auto colW = (float) imgW / (float) juce::jmax (1, waterfallSeconds * 2); // 0.5 秒 = 1 列
+        const auto rowH = (float) imgH / (float) juce::jmax (1, bands);
 
-        for (int b = 0; b < bands2 && b < (int) levels.size(); ++b)
+        for (int r = 0; r < rows; ++r)
         {
-            if (levels[(size_t) b] < -200.0f)
-                continue;
+            const auto& levels = waterfall.row (r);
+            const auto x = (float) imgW - (float) (rows - r) * colW; // 右端が「今」
 
-            const auto normalized = juce::jlimit (0.0f, 1.0f, (levels[(size_t) b] - lo) / (hi - lo));
-            gs.setColour (waterfallColour (normalized));
-            gs.fillRect ((float) b * colW, (float) (imgH - shiftPy), juce::jmax (1.0f, colW), (float) juce::jmax (1, shiftPy));
+            for (int b = 0; b < bands && b < (int) levels.size(); ++b)
+            {
+                if (levels[(size_t) b] < -200.0f)
+                    continue;
+
+                const auto normalized = juce::jlimit (0.0f, 1.0f, (levels[(size_t) b] - lo) / (hi - lo));
+                gs.setColour (waterfallColour (normalized));
+                // 下が低域（対数周波数軸）。1px 未満の列/行は 1px に切り上げて途切れを防ぐ
+                gs.fillRect (x, (float) imgH - ((float) b + 1.0f) * rowH,
+                             juce::jmax (1.0f, colW), juce::jmax (1.0f, rowH));
+            }
         }
     }
 
-    waterfallImage = std::move (shifted);
+    waterfallImage = std::move (rendered);
 }
 
 void LiveModeOverlay::paint (juce::Graphics& g)
@@ -458,23 +601,52 @@ void LiveModeOverlay::paint (juce::Graphics& g)
         g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (3.0f), 12.0f, 4.0f);
     }
 
-    // ---- ヘッダー: 本番 / 時刻 / 記録 ----
+    // ---- ヘッダー: LIVE / 時刻。右側は出力バッジと操作部品（resized が配置する） ----
     {
         auto r = headerArea;
         g.setColour (theme::get (theme::ColourId::accent));
         g.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)).withExtraKerningFactor (0.08f));
-        g.drawText ("LIVE", r.removeFromLeft (64), juce::Justification::centredLeft);
+        g.drawText ("LIVE", r.removeFromLeft (48), juce::Justification::centredLeft);
         g.setColour (text);
         g.setFont (juce::Font (juce::FontOptions (22.0f)));
-        g.drawText (juce::Time::getCurrentTime().formatted ("%H:%M:%S"), r.removeFromLeft (120), juce::Justification::centredLeft);
+        g.drawText (juce::Time::getCurrentTime().formatted ("%H:%M:%S"), r.removeFromLeft (96), juce::Justification::centredLeft);
+    }
 
-        g.setFont (juce::Font (juce::FontOptions (13.0f)));
-        g.setColour (loggingActive ? theme::get (theme::ColourId::danger) : dim);
-        g.drawText (loggingActive ? juce::String (u8"● ") + strings::liveRecording : juce::String (strings::liveLogInactive),
-                    r.removeFromLeft (150), juce::Justification::centredLeft);
-        g.setColour (dim);
-        g.drawText (formatElapsed (spl.sessionSeconds) + strings::liveElapsedSuffix, r.removeFromLeft (130),
-                    juce::Justification::centredLeft);
+    // ---- 安全表示帯（仕様 §4）: 未校正バッジ / しきい値超過バッジ。色だけでなく文字で知らせる ----
+    {
+        auto r = noticeArea.toFloat();
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+
+        if (! calibrated)
+        {
+            const auto warn = theme::get (theme::ColourId::warn);
+            const auto badge = r.removeFromLeft (232).withHeight (20.0f);
+            g.setColour (warn.withAlpha (0.16f));
+            g.fillRoundedRectangle (badge, 6.0f);
+            g.setColour (warn.withAlpha (0.8f));
+            g.drawRoundedRectangle (badge.reduced (0.5f), 6.0f, 1.0f);
+            g.setColour (warn);
+            g.drawText (juce::String (u8"⚠ 未校正（相対 dBFS 表示）"), badge, juce::Justification::centred);
+        }
+
+        if (spl.hasSignal && spl.currentDb >= yellowThresholdDb)
+        {
+            const auto danger = theme::get (theme::ColourId::danger);
+            const auto badge = r.removeFromRight (120).withHeight (20.0f);
+            g.setColour (danger.withAlpha (0.22f));
+            g.fillRoundedRectangle (badge, 6.0f);
+            g.setColour (danger);
+            g.drawText (juce::String (u8"⚠ 上限超過"), badge, juce::Justification::centred);
+        }
+        else if (spl.hasSignal && spl.currentDb >= greenThresholdDb)
+        {
+            const auto warn = theme::get (theme::ColourId::warn);
+            const auto badge = r.removeFromRight (120).withHeight (20.0f);
+            g.setColour (warn.withAlpha (0.18f));
+            g.fillRoundedRectangle (badge, 6.0f);
+            g.setColour (warn);
+            g.drawText (juce::String (u8"⚠ 注意超過"), badge, juce::Justification::centred);
+        }
     }
 
     // ---- 大きな数字 ----
@@ -505,10 +677,15 @@ void LiveModeOverlay::paint (juce::Graphics& g)
                     juce::Justification::bottomLeft);
     }
 
-    // ---- 横のレベルバー（60〜120 dB、しきい値の目盛り付き）----
+    // ---- 横のレベルバー（未校正: -60〜0 dBFS / 校正済み: 60〜120 dB SPL へ自動切替。仕様 §4）----
     {
         const auto bar = meterArea.toFloat().withHeight (10.0f).withY ((float) meterArea.getY() + 4.0f);
-        const auto toX = [&bar] (double db) { return bar.getX() + (float) juce::jlimit (0.0, 1.0, (db - 60.0) / 60.0) * bar.getWidth(); };
+        const auto lo = calibrated ? 60.0 : -60.0;
+        const auto hi = calibrated ? 120.0 : 0.0;
+        const auto toX = [&bar, lo, hi] (double db)
+        {
+            return bar.getX() + (float) juce::jlimit (0.0, 1.0, (db - lo) / (hi - lo)) * bar.getWidth();
+        };
 
         g.setColour (theme::get (theme::ColourId::raised));
         g.fillRoundedRectangle (bar, 5.0f);
@@ -522,18 +699,21 @@ void LiveModeOverlay::paint (juce::Graphics& g)
         }
 
         g.setFont (juce::Font (juce::FontOptions (12.0f)));
-        for (const auto& [db, colour] : { std::pair<int, juce::Colour> { greenThresholdDb, theme::get (theme::ColourId::warn) },
-                                          std::pair<int, juce::Colour> { yellowThresholdDb, theme::get (theme::ColourId::danger) } })
-        {
-            const auto x = toX (db);
-            g.setColour (colour);
-            g.fillRect (x - 1.0f, bar.getY() - 5.0f, 2.0f, bar.getHeight() + 10.0f);
-            g.drawText (juce::String (db), (int) x - 20, (int) bar.getBottom() + 6, 40, 16, juce::Justification::centred);
-        }
+
+        // しきい値の目盛りは校正済み（dB SPL 基準）のときだけ意味を持つ
+        if (calibrated)
+            for (const auto& [db, colour] : { std::pair<int, juce::Colour> { greenThresholdDb, theme::get (theme::ColourId::warn) },
+                                              std::pair<int, juce::Colour> { yellowThresholdDb, theme::get (theme::ColourId::danger) } })
+            {
+                const auto x = toX (db);
+                g.setColour (colour);
+                g.fillRect (x - 1.0f, bar.getY() - 5.0f, 2.0f, bar.getHeight() + 10.0f);
+                g.drawText (juce::String (db), (int) x - 20, (int) bar.getBottom() + 6, 40, 16, juce::Justification::centred);
+            }
 
         g.setColour (dim);
-        for (int db = 60; db <= 120; db += 10)
-            if (db != greenThresholdDb && db != yellowThresholdDb)
+        for (int db = (int) lo; db <= (int) hi; db += 10)
+            if (! calibrated || (db != greenThresholdDb && db != yellowThresholdDb))
                 g.drawText (juce::String (db), (int) toX (db) - 20, (int) bar.getBottom() + 6, 40, 16, juce::Justification::centred);
     }
 
@@ -563,24 +743,49 @@ void LiveModeOverlay::paint (juce::Graphics& g)
         g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 10.0f, 1.0f);
     }
 
-    const auto graph = graphArea();
     if (waterfallVisible)
-        paintWaterfall (g, graph);
+    {
+        // 上: SPL 推移（60分） / 下: ウォーターフォール。右端=現在の時間軸を揃える（仕様 5.4.1）
+        paintHistory (g, historyPlotArea(), stateColour);
+        paintWaterfall (g, waterfallPlotArea());
+    }
     else
-        paintHistory (g, graph, stateColour);
+        paintHistory (g, historyPlotArea(), stateColour);
+
+    // 時間軸ラベル（推移・ウォーターフォール共通）
+    g.setColour (dim);
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
+    {
+        auto strip = historyArea.toFloat().reduced (12.0f, 0.0f).removeFromBottom (18.0f);
+        g.drawText (waterfallVisible ? juce::String (u8"← 5 分前") : juce::String (u8"← 60 分前"),
+                    strip.removeFromLeft (90), juce::Justification::centredLeft);
+        g.drawText (juce::String (u8"現在 →"), strip.removeFromRight (70), juce::Justification::centredRight);
+    }
 
     g.setColour (dim);
     g.setFont (juce::Font (juce::FontOptions (12.0f)));
-    g.drawText (waterfallVisible ? strings::liveWaterfallToggle + juce::String (u8"（下が現在）") : juce::String (strings::liveSplHistory),
+    g.drawText (waterfallVisible ? strings::liveWaterfallToggle + juce::String (u8"（横軸=時間・縦軸=周波数）")
+                                 : juce::String (strings::liveSplHistory),
                 historyArea.reduced (12, 6).removeFromTop (16), juce::Justification::centredLeft);
     g.drawText ("RTA", rtaArea.reduced (12, 6).removeFromTop (16), juce::Justification::centredLeft);
     paintRta (g, rtaArea.toFloat().reduced (12.0f, 6.0f).withTrimmedTop (22.0f));
 
-    // ---- フッター ----
-    g.setColour (dim);
-    g.setFont (juce::Font (juce::FontOptions (12.5f)));
-    g.drawText (strings::liveLongPressHint + (calibrated ? juce::String() : juce::String (u8"   ·   ") + strings::splUncalibrated),
-                footerArea, juce::Justification::centredLeft, true);
+    // ---- フッター: ヒント + 記録状態 + 経過時間（ヘッダーは出力バッジと操作に譲る） ----
+    {
+        auto r = footerArea;
+        g.setColour (dim);
+        g.setFont (juce::Font (juce::FontOptions (12.5f)));
+        g.drawText (strings::liveLongPressHint + (calibrated ? juce::String() : juce::String (u8"   ·   ") + strings::splUncalibrated),
+                    r.removeFromLeft ((int) ((float) r.getWidth() * 0.58f)), juce::Justification::centredLeft, true);
+
+        g.setColour (loggingActive ? theme::get (theme::ColourId::danger) : dim);
+        g.drawText (loggingActive ? juce::String (u8"● ") + strings::liveRecording : juce::String (strings::liveLogInactive),
+                    r.removeFromRight (160), juce::Justification::centredRight);
+        r.removeFromRight (14);
+        g.setColour (dim);
+        g.drawText (formatElapsed (latestSpl.sessionSeconds) + strings::liveElapsedSuffix,
+                    r.removeFromRight (110), juce::Justification::centredRight);
+    }
 }
 
 void LiveModeOverlay::paintTile (juce::Graphics& g, juce::Rectangle<int> area, const juce::String& title,
@@ -600,12 +805,36 @@ void LiveModeOverlay::paintTile (juce::Graphics& g, juce::Rectangle<int> area, c
 void LiveModeOverlay::paintHistory (juce::Graphics& g, const juce::Rectangle<float>& area,
                                     juce::Colour frameColour)
 {
-    // しきい値の線（注意 / 上限）
-    const auto yOf = [&area] (float db) { return area.getBottom() - (juce::jlimit (40.0f, 130.0f, db) - 40.0f) / 90.0f * area.getHeight(); };
-    g.setColour (theme::get (theme::ColourId::warn).withAlpha (0.6f));
-    g.drawHorizontalLine ((int) yOf ((float) greenThresholdDb), area.getX(), area.getRight());
-    g.setColour (theme::get (theme::ColourId::danger).withAlpha (0.7f));
-    g.drawHorizontalLine ((int) yOf ((float) yellowThresholdDb), area.getX(), area.getRight());
+    // 未校正時は dBFS（-60〜0）、校正済みなら dB SPL（40〜130）のレンジへ自動切替（仕様 §4）
+    const bool relative = ! calibrated;
+    const auto dbLo = relative ? -60.0f : 40.0f;
+    const auto dbHi = relative ? 0.0f : 130.0f;
+    const auto yOf = [&area, dbLo, dbHi] (float db)
+    {
+        return area.getBottom()
+             - (juce::jlimit (dbLo, dbHi, db) - dbLo) / (dbHi - dbLo) * area.getHeight();
+    };
+
+    // 目盛り（20 dB 刻みの水平グリッドと値）
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
+
+    for (int db = (int) dbLo; db <= (int) dbHi; db += 20)
+    {
+        const auto y = yOf ((float) db);
+        g.setColour (theme::get (theme::ColourId::grid).withAlpha (0.45f));
+        g.drawHorizontalLine ((int) y, area.getX(), area.getRight());
+        g.setColour (theme::get (theme::ColourId::gridText));
+        g.drawText (juce::String (db), (int) area.getX(), (int) y - 7, 34, 14, juce::Justification::centredLeft);
+    }
+
+    // しきい値の線（注意 / 上限）。相対表示（未校正）では SPL しきい値と比較できないので描かない
+    if (! relative)
+    {
+        g.setColour (theme::get (theme::ColourId::warn).withAlpha (0.6f));
+        g.drawHorizontalLine ((int) yOf ((float) greenThresholdDb), area.getX(), area.getRight());
+        g.setColour (theme::get (theme::ColourId::danger).withAlpha (0.7f));
+        g.drawHorizontalLine ((int) yOf ((float) yellowThresholdDb), area.getX(), area.getRight());
+    }
 
     if (! historySpl.empty())
     {
@@ -617,8 +846,8 @@ void LiveModeOverlay::paintHistory (juce::Graphics& g, const juce::Rectangle<flo
             // 右端が「今」。60分幅に対して履歴の位置を打つ
             const auto x = area.getX()
                          + (float) (historySeconds - n + i) / (float) (historySeconds - 1) * area.getWidth();
-            const auto db = juce::jlimit (40.0f, 130.0f, historySpl[(size_t) i]);
-            const auto y = area.getBottom() - (db - 40.0f) / 90.0f * area.getHeight();
+            const auto db = juce::jlimit (dbLo, dbHi, historySpl[(size_t) i]);
+            const auto y = yOf (db);
 
             if (i == 0)
                 path.startNewSubPath (x, y);
@@ -634,13 +863,12 @@ void LiveModeOverlay::paintHistory (juce::Graphics& g, const juce::Rectangle<flo
 
 void LiveModeOverlay::paintWaterfall (juce::Graphics& g, const juce::Rectangle<float>& area)
 {
-    // 垂直ウォーターフォール: 時間は縦軸（下が現在）、周波数は横軸（RTAと合わせる）
+    // 横軸=時間（右が現在）・縦軸=対数周波数（下が低域）。上の SPL 推移と時間軸を揃える（仕様 5.4.1）
     if (waterfallImage.isValid())
         g.drawImageAt (waterfallImage, (int) area.getX(), (int) area.getY());
 
-    // 周波数ラベル（RTAと合わせる）
-    drawOctaveLabels (g, rtaCenters, area.getX(), area.getWidth(), area.getBottom() + 3.0f);
-
+    // 縦軸の周波数ラベル（RTA と同じ系列の位置）
+    drawOctaveLabelsAlongY (g, rtaCenters, area.getY(), area.getHeight(), area.getX());
 }
 void LiveModeOverlay::paintRta (juce::Graphics& g, const juce::Rectangle<float>& area)
 {
@@ -688,7 +916,7 @@ void LiveModeOverlay::paintRta (juce::Graphics& g, const juce::Rectangle<float>&
     drawOctaveLabels (g, rtaCenters, plot.getX(), plot.getWidth(), plot.getBottom() + 1.0f);
 
     // dB目盛り（issue #27）: 20 dB 刻みの水平グリッドと値。範囲はピーク-60 dB
-    g.setFont (juce::Font (juce::FontOptions (9.0f)));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
 
     for (auto db = std::ceil (rangeBottom / 20.0f) * 20.0f; db <= rangeTop; db += 20.0f)
     {
@@ -701,7 +929,7 @@ void LiveModeOverlay::paintRta (juce::Graphics& g, const juce::Rectangle<float>&
         g.drawLine (plot.getX(), y, plot.getRight(), y);
 
         g.setColour (theme::get (theme::ColourId::gridText));
-        g.drawText (juce::String (juce::roundToInt (db)), (int) plot.getX() + 2, (int) y - 6, 40, 12,
+        g.drawText (juce::String (juce::roundToInt (db)), (int) plot.getX() + 2, (int) y - 8, 44, 16,
                     juce::Justification::centredLeft);
     }
 }
@@ -714,26 +942,37 @@ void LiveModeOverlay::resized()
 
     auto bounds = getLocalBounds().reduced (24, 16);
 
-    headerArea = bounds.removeFromTop (44);
+    // ヘッダー（仕様 §4: H=52px）。右から戻る・しきい値ロック・しきい値・A/C/Z・Fast/Slow・
+    // 出力中バッジ（最小幅 200px を最優先で確保。1100px でも潰れない）
+    headerArea = bounds.removeFromTop (52);
     {
         auto controls = headerArea;
-        exitButton.setBounds (controls.removeFromRight (150).withSizeKeepingCentre (150, 36));
+        exitButton.setBounds (controls.removeFromRight (132).withSizeKeepingCentre (132, 36));
+        controls.removeFromRight (8);
+        thresholdLockToggle.setBounds (controls.removeFromRight (108).withSizeKeepingCentre (108, 30));
+        controls.removeFromRight (8);
+        limitThresholdCombo.setBounds (controls.removeFromRight (78).withSizeKeepingCentre (78, 30));
+        limitThresholdTitle.setBounds (controls.removeFromRight (32).withSizeKeepingCentre (32, 24));
+        controls.removeFromRight (6);
+        warnThresholdCombo.setBounds (controls.removeFromRight (78).withSizeKeepingCentre (78, 30));
+        warnThresholdTitle.setBounds (controls.removeFromRight (32).withSizeKeepingCentre (32, 24));
         controls.removeFromRight (10);
-        waterfallButton.setBounds (controls.removeFromRight (150).withSizeKeepingCentre (150, 36));
-        controls.removeFromRight (18);
-        limitThresholdCombo.setBounds (controls.removeFromRight (92).withSizeKeepingCentre (92, 32));
-        limitThresholdTitle.setBounds (controls.removeFromRight (40));
-        controls.removeFromRight (10);
-        warnThresholdCombo.setBounds (controls.removeFromRight (92).withSizeKeepingCentre (92, 32));
-        warnThresholdTitle.setBounds (controls.removeFromRight (40));
-        controls.removeFromRight (18);
-        outputBadge.setBounds (controls.removeFromRight (juce::jmin (300, juce::jmax (0, controls.getWidth() - 430)))
-                                   .withSizeKeepingCentre (juce::jmin (300, juce::jmax (0, controls.getWidth() - 430)), 32));
+        weightingCombo.setBounds (controls.removeFromRight (58).withSizeKeepingCentre (58, 30));
+        controls.removeFromRight (6);
+        timeConstantCombo.setBounds (controls.removeFromRight (82).withSizeKeepingCentre (82, 30));
+        controls.removeFromRight (12);
+
+        // 出力中バッジ: 200〜300px を保証する（1100px でも幅 2px に潰れない。仕様 §4）
+        const auto badgeWidth = juce::jlimit (200, 300, juce::jmax (0, controls.getWidth() - 8));
+        outputBadge.setBounds (controls.removeFromRight (badgeWidth).withSizeKeepingCentre (badgeWidth, 32));
     }
 
+    // 安全表示帯（未校正 / しきい値超過の文字バッジ。paint が描く）
+    noticeArea = bounds.removeFromTop (20);
+    bounds.removeFromTop (6);
+
     footerArea = bounds.removeFromBottom (24);
-    bounds.removeFromTop (18);
-    bounds.removeFromBottom (10);
+    bounds.removeFromBottom (8);
 
     auto left = bounds.removeFromLeft ((int) (bounds.getWidth() * 0.54f));
     bounds.removeFromLeft (24);

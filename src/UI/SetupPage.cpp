@@ -11,8 +11,67 @@
 namespace eeq::ui
 {
 
+void ChecklistContent::paint (juce::Graphics& g)
+{
+    g.fillAll (theme::get (theme::ColourId::windowBackground));
+
+    // 確認リストのカード
+    const auto card = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (theme::get (theme::ColourId::raised));
+    g.fillRoundedRectangle (card, 10.0f);
+    g.setColour (theme::get (theme::ColourId::controlOutline));
+    g.drawRoundedRectangle (card, 10.0f, 1.0f);
+
+    auto rows = getLocalBounds().reduced (20, 0);
+    g.setColour (theme::get (theme::ColourId::text));
+    g.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)));
+    g.drawText (strings::setupChecklistTitle, rows.removeFromTop (40), juce::Justification::centredLeft);
+
+    const auto rowHeight = juce::jlimit (36, 52, rows.getHeight() / juce::jmax (1, (int) owner.checks.size()));
+
+    for (size_t i = 0; i < owner.checks.size(); ++i)
+    {
+        const auto& c = owner.checks[i];
+        auto r = rows.removeFromTop (rowHeight);
+
+        if (i > 0)
+        {
+            g.setColour (theme::get (theme::ColourId::controlOutline).withAlpha (0.6f));
+            g.fillRect (r.getX(), r.getY(), r.getWidth(), 1);
+        }
+
+        juce::Colour colour;
+        juce::String mark;
+        switch (c.state)
+        {
+            case SetupPage::State::ok:       colour = theme::get (theme::ColourId::ok);     mark = "OK"; break;
+            case SetupPage::State::warn:     colour = theme::get (theme::ColourId::warn);   mark = strings::checkMarkWarn; break;
+            case SetupPage::State::bad:      colour = theme::get (theme::ColourId::danger); mark = strings::checkMarkBad; break;
+            case SetupPage::State::optional: colour = theme::get (theme::ColourId::textDim); mark = strings::checkMarkOptional; break;
+            case SetupPage::State::info:
+            default:                         colour = theme::get (theme::ColourId::accent); mark = strings::checkMarkTodo; break;
+        }
+
+        auto badge = r.removeFromLeft (64).withSizeKeepingCentre (56, 22).toFloat();
+        g.setColour (colour.withAlpha (0.14f));
+        g.fillRoundedRectangle (badge, 11.0f);
+        g.setColour (colour);
+        g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+        g.drawText (mark, badge, juce::Justification::centred);
+
+        r.removeFromLeft (8);
+        r.removeFromRight (180);
+        g.setColour (theme::get (theme::ColourId::text));
+        g.setFont (juce::Font (juce::FontOptions (14.0f)));
+        g.drawText (c.title, r.removeFromLeft (170), juce::Justification::centredLeft, true);
+        g.setColour (theme::get (theme::ColourId::textDim));
+        g.setFont (juce::Font (juce::FontOptions (13.0f)));
+        g.drawText (c.detail, r, juce::Justification::centredLeft, true);
+    }
+}
+
 SetupPage::SetupPage (UiContext& context)
-    : ctx (context), devicePanel (context.engine)
+    : ctx (context), devicePanel (context.engine), checklistContent (*this)
 {
     devicePanel.onError = [this] (const juce::String& message) { if (onError) onError (message); };
     addAndMakeVisible (devicePanel);
@@ -21,6 +80,12 @@ SetupPage::SetupPage (UiContext& context)
     startButton.setButtonText (strings::setupGoMeasure);
     startButton.onClick = [this] { if (onNavigate) onNavigate (Destination::measure); };
     addAndMakeVisible (startButton);
+
+    // チェックリスト用 Viewport 設定
+    checklistViewport.setViewedComponent (&checklistContent, false);
+    checklistViewport.setScrollBarsShown (true, false);
+    checklistViewport.setScrollBarThickness (8);
+    addAndMakeVisible (checklistViewport);
 
     evaluate();
 }
@@ -188,7 +253,9 @@ void SetupPage::evaluate()
     if (! deviceOpen)
         inputVerified = false;
 
-    ready = inputVerified && deviceOpen && ! anyProblem;
+    // isReady() 判定から isNoiseAudible() 必須条件を外す:
+    // デバイス正常オープン & 入力確認（外部音楽ソース含む）で完了 ✓ にする
+    ready = deviceOpen && inputVerified && ! anyProblem;
     attention = anyProblem;
 
     if (sig != signature)
@@ -212,7 +279,7 @@ void SetupPage::evaluate()
                     else if (onNavigate)
                         onNavigate (destination);
                 };
-                addAndMakeVisible (button);
+                checklistContent.addAndMakeVisible (button);
             }
         }
 
@@ -223,7 +290,7 @@ void SetupPage::evaluate()
         }
 
         resized();
-        repaint();
+        checklistContent.repaint();
     }
 }
 
@@ -236,7 +303,7 @@ void SetupPage::restoreMicCalibration (UiContext& context)
     juce::String error;
     context.state.micCalibration = eeq::core::MicCalibration::parse (text, context.settings.getValue ("micCalibrationName"), error);
     eeq::log::write (context.state.micCalibration != nullptr ? "mic calibration restored: " + context.settings.getValue ("micCalibrationName")
-                                                             : "mic calibration restore FAILED: " + error);
+                                                              : "mic calibration restore FAILED: " + error);
 }
 
 void SetupPage::chooseMicCalibration()
@@ -303,8 +370,15 @@ void SetupPage::resized()
     startButton.setBounds (footer.removeFromRight (220).withSizeKeepingCentre (220, 36));
 
     checklistArea = area.withTrimmedBottom (10);
-    auto rows = checklistArea.reduced (20, 0).withTrimmedTop (40);
-    const auto rowHeight = juce::jlimit (36, 52, rows.getHeight() / juce::jmax (1, (int) checks.size()));
+    checklistViewport.setBounds (checklistArea);
+
+    // Viewport 内コンテンツの高さを計算
+    auto contentArea = checklistArea.reduced (20, 0);
+    const auto rowHeight = juce::jlimit (36, 52, contentArea.getHeight() / juce::jmax (1, (int) checks.size()));
+    const auto contentHeight = juce::jmax (checklistArea.getHeight(), 40 + (int) checks.size() * rowHeight + 20);
+    checklistContent.setSize (checklistArea.getWidth(), contentHeight);
+
+    auto rows = checklistContent.getLocalBounds().reduced (20, 0).withTrimmedTop (40);
 
     for (int i = 0; i < actionButtons.size(); ++i)
     {
@@ -326,59 +400,7 @@ void SetupPage::paint (juce::Graphics& g)
     g.setFont (juce::Font (juce::FontOptions (13.0f)));
     g.drawText (strings::setupLead, header, juce::Justification::centredLeft, true);
 
-    // 確認リストのカード
-    const auto card = checklistArea.toFloat().reduced (0.5f);
-    g.setColour (theme::get (theme::ColourId::raised));
-    g.fillRoundedRectangle (card, 10.0f);
-    g.setColour (theme::get (theme::ColourId::controlOutline));
-    g.drawRoundedRectangle (card, 10.0f, 1.0f);
-
-    auto rows = checklistArea.reduced (20, 0);
-    g.setColour (theme::get (theme::ColourId::text));
-    g.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)));
-    g.drawText (strings::setupChecklistTitle, rows.removeFromTop (40), juce::Justification::centredLeft);
-
-    const auto rowHeight = juce::jlimit (36, 52, rows.getHeight() / juce::jmax (1, (int) checks.size()));
-
-    for (size_t i = 0; i < checks.size(); ++i)
-    {
-        const auto& c = checks[i];
-        auto r = rows.removeFromTop (rowHeight);
-
-        if (i > 0)
-        {
-            g.setColour (theme::get (theme::ColourId::controlOutline).withAlpha (0.6f));
-            g.fillRect (r.getX(), r.getY(), r.getWidth(), 1);
-        }
-
-        juce::Colour colour;
-        juce::String mark;
-        switch (c.state)
-        {
-            case State::ok:       colour = theme::get (theme::ColourId::ok);     mark = "OK"; break;
-            case State::warn:     colour = theme::get (theme::ColourId::warn);   mark = strings::checkMarkWarn; break;
-            case State::bad:      colour = theme::get (theme::ColourId::danger); mark = strings::checkMarkBad; break;
-            case State::optional: colour = theme::get (theme::ColourId::textDim); mark = strings::checkMarkOptional; break;
-            case State::info:
-            default:              colour = theme::get (theme::ColourId::accent); mark = strings::checkMarkTodo; break;
-        }
-
-        auto badge = r.removeFromLeft (64).withSizeKeepingCentre (56, 22).toFloat();
-        g.setColour (colour.withAlpha (0.14f));
-        g.fillRoundedRectangle (badge, 11.0f);
-        g.setColour (colour);
-        g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
-        g.drawText (mark, badge, juce::Justification::centred);
-
-        r.removeFromLeft (8);
-        r.removeFromRight (180);
-        g.setColour (theme::get (theme::ColourId::text));
-        g.setFont (juce::Font (juce::FontOptions (14.0f)));
-        g.drawText (c.title, r.removeFromLeft (170), juce::Justification::centredLeft, true);
-        g.setColour (theme::get (theme::ColourId::textDim));
-        g.setFont (juce::Font (juce::FontOptions (13.0f)));
-        g.drawText (c.detail, r, juce::Justification::centredLeft, true);
-    }
+    // 確認リストのカードは Viewport 内のコンテンツ (ChecklistContent) に描画される
 }
 
 } // namespace eeq::ui

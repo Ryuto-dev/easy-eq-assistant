@@ -529,6 +529,8 @@ inline const juce::String averagesSuffix { u8" 回" };
 // ---- 2026-11 リデザイン: 作業ナビ ----
 inline const juce::String navFlowHeader { u8"作業の流れ" };
 inline const juce::String navToolsHeader { u8"道具" };
+inline const juce::String navToolsHeaderOpen { u8"▾ 補助ツール" };
+inline const juce::String navToolsHeaderClosed { u8"▸ 補助ツール" };
 inline const juce::String navShortcutsButton { u8"キー一覧" };
 inline const juce::String navSetup { u8"準備" };
 inline const juce::String navSetupSub { u8"機器・レベル・補正" };
@@ -563,6 +565,8 @@ inline const juce::String statusNone { u8"なし" };
 inline const juce::String statusCalibration { u8"SPL校正" };
 inline const juce::String statusDone { u8"済" };
 inline const juce::String statusNotYet { u8"未" };
+inline const juce::String statusCorrectionStale { u8"補正要再測" };
+inline const juce::String statusNotCalibrated { u8"SPL未校正" };
 inline const juce::String statusInput { u8"入力" };
 inline const juce::String statusNoVenue { u8"会場未設定" };
 inline const juce::String statusSystemPrefix { u8"系統: " };
@@ -656,6 +660,12 @@ inline const juce::String graphPhaseCaption { u8"位相 °" };
 inline const juce::String graphCohCaption { u8"コヒーレンス γ²" };
 
 inline const juce::String applyRecordedShort { u8"✓ 記録しました" };
+inline const juce::String applyReport { u8"レポート作成 (PDF/PNG)" };
+inline const juce::String applyRename { u8"名前変更" };
+inline const juce::String applyDelete { u8"削除" };
+inline const juce::String applyConfirmDeleteSystem { u8"この系統を削除しますか？" };
+inline const juce::String applyExportFailed { u8"書き出しに失敗しました: " };
+inline const juce::String applyExportErrorTitle { u8"書き出しエラー" };
 
 inline const juce::String liveRecording { u8"記録中" };
 inline const juce::String liveMinutesSuffix { u8" 分経過" };

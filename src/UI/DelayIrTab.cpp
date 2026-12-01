@@ -347,15 +347,34 @@ DelayIrTab::DelayIrTab (UiContext& context)
     };
     addAndMakeVisible (etcToggle);
 
+    // ---- 右カラムの入れ物（ループバック・系統・比較）----
+    // 1100×700 でも系統比較のラベルが高さ 0 に潰れないよう Viewport に入れて縦スクロールできる。
+    // 実体はメンバなので Viewport に破棄させない
+    rightViewport.setViewedComponent (&rightContent, false);
+    rightViewport.setScrollBarsShown (true, false);
+    addAndMakeVisible (rightViewport);
+
+    // 右カラムのカードは rightContent の座標で描く（左カラムのカードは DelayIrTab::paint が描く）
+    rightContent.paintCards = [this] (juce::Graphics& g)
+    {
+        for (const auto& card : rightCardRects)
+        {
+            g.setColour (theme::get (theme::ColourId::raised));
+            g.fillRoundedRectangle (card.toFloat(), 10.0f);
+            g.setColour (theme::get (theme::ColourId::controlOutline));
+            g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 10.0f, 1.0f);
+        }
+    };
+
     // ---- ループバック校正（仕様 6.1）----
     loopbackTitle.setText (strings::loopbackSection, juce::dontSendNotification);
     styleLabel (loopbackTitle, 13.0f, false);
-    addAndMakeVisible (loopbackTitle);
+    rightContent.addAndMakeVisible (loopbackTitle);
 
     styleAccentButton (loopbackMeasureButton);
     loopbackMeasureButton.setButtonText (strings::loopbackMeasureButton);
     loopbackMeasureButton.onClick = [this] { measureLoopback(); };
-    addAndMakeVisible (loopbackMeasureButton);
+    rightContent.addAndMakeVisible (loopbackMeasureButton);
 
     styleButton (loopbackClearButton);
     loopbackClearButton.setButtonText (strings::loopbackClearButton);
@@ -379,7 +398,7 @@ DelayIrTab::DelayIrTab (UiContext& context)
                 safeThis->updateLoopbackUi();
             }));
     };
-    addAndMakeVisible (loopbackClearButton);
+    rightContent.addAndMakeVisible (loopbackClearButton);
 
     loopbackEnableToggle.setButtonText (strings::loopbackEnableToggle);
     loopbackEnableToggle.setToggleState (true, juce::dontSendNotification);
@@ -388,19 +407,19 @@ DelayIrTab::DelayIrTab (UiContext& context)
         ctx.state.loopbackEnabled.store (loopbackEnableToggle.getToggleState());
     };
     styleToggle (loopbackEnableToggle);
-    addAndMakeVisible (loopbackEnableToggle);
+    rightContent.addAndMakeVisible (loopbackEnableToggle);
 
     loopbackStatusLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    addAndMakeVisible (loopbackStatusLabel);
+    rightContent.addAndMakeVisible (loopbackStatusLabel);
 
     // ---- 系統管理（仕様 3.3.4）----
     systemsTitle.setText (strings::systemsSection, juce::dontSendNotification);
     styleLabel (systemsTitle, 13.0f, false);
-    addAndMakeVisible (systemsTitle);
+    rightContent.addAndMakeVisible (systemsTitle);
 
     systemsHint.setText (strings::systemsMuteOthersHint, juce::dontSendNotification);
-    styleLabel (systemsHint, 11.0f);
-    addAndMakeVisible (systemsHint);
+    styleLabel (systemsHint, 12.0f);
+    rightContent.addAndMakeVisible (systemsHint);
 
     styleButton (systemsAddButton);
     systemsAddButton.setButtonText (strings::systemsAddButton);
@@ -431,7 +450,7 @@ DelayIrTab::DelayIrTab (UiContext& context)
         systemList.selectRow ((int) systems.size() - 1);
         refreshSystemEditors();
     };
-    addAndMakeVisible (systemsAddButton);
+    rightContent.addAndMakeVisible (systemsAddButton);
 
     styleButton (systemsRemoveButton);
     systemsRemoveButton.setButtonText (strings::systemsRemoveButton);
@@ -473,12 +492,12 @@ DelayIrTab::DelayIrTab (UiContext& context)
                 }));
         }
     };
-    addAndMakeVisible (systemsRemoveButton);
+    rightContent.addAndMakeVisible (systemsRemoveButton);
 
     styleButton (systemsAllButton);
     systemsAllButton.setButtonText (strings::systemsAll);
     systemsAllButton.onClick = [this] { setExciteTarget (-1); };
-    addAndMakeVisible (systemsAllButton);
+    rightContent.addAndMakeVisible (systemsAllButton);
 
     // 選択中の系統を測定対象にする（ダブルクリックと同じ。見つけやすいようボタンも置く: issue #149）
     styleAccentButton (systemsTargetButton);
@@ -491,13 +510,13 @@ DelayIrTab::DelayIrTab (UiContext& context)
         if (selected >= 0 && selected < (int) ctx.project.currentVenue().systems.size())
             setExciteTarget (selected);
     };
-    addAndMakeVisible (systemsTargetButton);
+    rightContent.addAndMakeVisible (systemsTargetButton);
 
     systemListModel = std::make_unique<SystemListModel> (*this);
     systemList.setModel (systemListModel.get());
     systemList.setColour (juce::ListBox::backgroundColourId, theme::get (theme::ColourId::panelBackground));
     systemList.setRowHeight (22);
-    addAndMakeVisible (systemList);
+    rightContent.addAndMakeVisible (systemList);
 
     // ---- 系統の編集（名前・出力ch。issue #15）----
     styleTextEditor (systemNameEditor);
@@ -520,7 +539,7 @@ DelayIrTab::DelayIrTab (UiContext& context)
             }
         }
     };
-    addAndMakeVisible (systemNameEditor);
+    rightContent.addAndMakeVisible (systemNameEditor);
 
     styleCombo (systemChannelCombo);
     systemChannelCombo.onChange = [this]
@@ -541,49 +560,83 @@ DelayIrTab::DelayIrTab (UiContext& context)
                 ctx.engine.setOutputRoutingMask ((uint64_t) 1 << channel);
         }
     };
-    addAndMakeVisible (systemChannelCombo);
+    rightContent.addAndMakeVisible (systemChannelCombo);
     refreshChannelComboChoices();
 
     // ---- 系統比較（3.3.1 / 3.3.3 / 3.3.5）----
     compareTitle.setText (strings::compareSection, juce::dontSendNotification);
     styleLabel (compareTitle, 13.0f, false);
-    addAndMakeVisible (compareTitle);
+    rightContent.addAndMakeVisible (compareTitle);
 
     compareARowLabel.setText (strings::compareSelectA, juce::dontSendNotification);
     compareBRowLabel.setText (strings::compareSelectB, juce::dontSendNotification);
     styleLabel (compareARowLabel);
     styleLabel (compareBRowLabel);
-    addAndMakeVisible (compareARowLabel);
-    addAndMakeVisible (compareBRowLabel);
+    rightContent.addAndMakeVisible (compareARowLabel);
+    rightContent.addAndMakeVisible (compareBRowLabel);
 
     for (auto* combo : { &compareComboA, &compareComboB })
     {
         styleCombo (*combo);
         combo->onChange = [this] { updateCompare(); };
-        addAndMakeVisible (*combo);
+        rightContent.addAndMakeVisible (*combo);
     }
 
-    compareResultLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::text));
-    addAndMakeVisible (compareResultLabel);
+    styleLabel (compareResultLabel, 12.0f, false);
+    compareResultLabel.setJustificationType (juce::Justification::topLeft);
+    rightContent.addAndMakeVisible (compareResultLabel);
 
-    styleLabelWithColour (compareTowerLabel, theme::ColourId::accent, 20.0f, true);
-    addAndMakeVisible (compareTowerLabel);
+    // 強調の1行表示（用途別の文言。22pt Bold）
+    styleLabelWithColour (compareTowerLabel, theme::ColourId::accent, 22.0f, true);
+    rightContent.addAndMakeVisible (compareTowerLabel);
 
-    comparePolarityLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::text));
-    addAndMakeVisible (comparePolarityLabel);
+    styleLabel (comparePolarityLabel, 12.0f, false);
+    rightContent.addAndMakeVisible (comparePolarityLabel);
 
-    compareCrossoverLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    addAndMakeVisible (compareCrossoverLabel);
+    styleLabel (compareCrossoverLabel, 12.0f, true);
+    rightContent.addAndMakeVisible (compareCrossoverLabel);
+
+    // 用途（強調1行表示の文言を切替する。測定と提案の内容は共通）
+    compareUseLabel.setText (juce::String (u8"用途"), juce::dontSendNotification);
+    styleLabel (compareUseLabel);
+    rightContent.addAndMakeVisible (compareUseLabel);
+
+    compareUseCombo.addItem (juce::String (u8"サブ×メイン（位相合わせ）"), 1);
+    compareUseCombo.addItem (juce::String (u8"ディレイタワー"), 2);
+    compareUseCombo.addItem (juce::String (u8"ステージ中音"), 3);
+    compareUseCombo.setSelectedId (1, juce::dontSendNotification);
+    compareUseCombo.setTooltip (juce::String (u8"強調1行表示の用途。選ぶと文言が切り替わります（測定と提案の内容は共通です）"));
+    compareUseCombo.onChange = [this] { updateCompare(); };
+    styleCombo (compareUseCombo);
+    rightContent.addAndMakeVisible (compareUseCombo);
+
+    // クロスオーバー周波数の入力欄（venue.subCrossoverHz と双方向同期。会場タブへ往復しなくてよい）
+    compareCrossoverEditorLabel.setText (juce::String (u8"クロスオーバー (Hz)"), juce::dontSendNotification);
+    styleLabel (compareCrossoverEditorLabel);
+    rightContent.addAndMakeVisible (compareCrossoverEditorLabel);
+
+    styleTextEditor (compareCrossoverEditor);
+    compareCrossoverEditor.setInputRestrictions (6, "0123456789");
+    compareCrossoverEditor.setTextToShowWhenEmpty (juce::String (u8"未入力"), theme::get (theme::ColourId::textDim));
+    compareCrossoverEditor.setTooltip (juce::String (u8"空欄なら測定カーブの交差から自動推定します。入力すると会場メモの値として保存されます"));
+    compareCrossoverEditor.onTextChange = [this]
+    {
+        // 0 = 未入力（測定カーブの交差から自動推定）
+        ctx.project.currentVenue().subCrossoverHz = compareCrossoverEditor.getText().trim().getDoubleValue();
+        saveSystemsToVenue(); // 会場データの変更フラグ（実保存はプロジェクト保存時）
+        updateCompare();
+    };
+    rightContent.addAndMakeVisible (compareCrossoverEditor);
 
     compareFineLabel.setText (strings::compareFineAdjust, juce::dontSendNotification);
     styleLabel (compareFineLabel);
-    addAndMakeVisible (compareFineLabel);
+    rightContent.addAndMakeVisible (compareFineLabel);
 
     styleSlider (compareFineSlider);
     compareFineSlider.setRange (-20.0, 20.0, 0.1);
     compareFineSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 20);
     compareFineSlider.onValueChange = [this] { updateCompare(); };
-    addAndMakeVisible (compareFineSlider);
+    rightContent.addAndMakeVisible (compareFineSlider);
 
     styleButton (compareRecordButton, {}, "accent");
     compareRecordButton.setButtonText (strings::applyRecordDelay);
@@ -594,18 +647,24 @@ DelayIrTab::DelayIrTab (UiContext& context)
             return;
 
         applyvalues::recordDelay (ctx, proposalDelaySystem, proposalDelayMs, proposalNote);
+
+        // 基準 A 側も遅らせる割当（B を A より早くできないとき）は両側を記録する
+        if (proposalDelay2Valid)
+            applyvalues::recordDelay (ctx, proposalDelaySystem2, proposalDelayMs2, proposalNote);
+
         if (proposalPolarityValid)
             applyvalues::recordPolarity (ctx, proposalPolaritySystem, proposalInvert);
 
         compareRecordButton.setButtonText (strings::applyRecordedShort);
     };
     compareRecordButton.setEnabled (false);
-    addAndMakeVisible (compareRecordButton);
+    rightContent.addAndMakeVisible (compareRecordButton);
 
     // 気温（仕様 3.3.2: 既定 20 ℃。UIからの変更はすべての換算に反映する）
     updateDelayReadout();
     updateLoopbackUi();
     rebuildSystemList();
+    syncCrossoverEditorFromVenue(); // 会場メモのクロスオーバーを入力欄へ反映（プロジェクト復元後）
 
     // IR再構築ワーカーを開始（issue #65）
     irWorker.start();
@@ -751,6 +810,9 @@ void DelayIrTab::timerTick()
         updateCompare();
     }
 
+    // クロスオーバー入力欄を会場メモの値へ同期（会場タブで編集された場合。入力中は触らない）
+    syncCrossoverEditorFromVenue();
+
     // ループバック校正の鮮度（仕様 6.1: 接続・レート・ゲインが変わったら促す）
     if (ctx.correction.isActive())
     {
@@ -769,7 +831,8 @@ void DelayIrTab::paint (juce::Graphics& g)
 {
     g.fillAll (theme::get (theme::ColourId::windowBackground));
 
-    // セクションのカード（2026-11 リデザイン）
+    // 左カラムのカード（2026-12 リデザイン）。右カラムのカードは rightContent が
+    // rightCardRects をもとに描く（Viewport の中にスクロールで入っているため）
     for (const auto& card : cardRects)
     {
         g.setColour (theme::get (theme::ColourId::raised));
@@ -1191,6 +1254,20 @@ void DelayIrTab::refreshDistanceFromManualDelay()
 
 void DelayIrTab::measureLoopback()
 {
+    // 進行中は無視（ボタンは「測定中…」になり無効化されている）
+    if (loopbackRanging)
+        return;
+
+    // 安全確認（2026-12 リデザイン）: 直結していないまま測ると、部屋の音を
+    // 誤ったシステム補正として保存してしまい、以降の測定がすべて狂う
+    confirmThen (this, strings::loopbackSection,
+                 juce::String (u8"出力→入力をケーブルで直結していますか？\n\n直結していない状態で測定すると、部屋の音がシステム補正として誤って保存され、以降の測定がすべて狂います。"),
+                 strings::okButton, strings::cancelButton,
+                 [this] { startLoopbackMeasurement(); });
+}
+
+void DelayIrTab::startLoopbackMeasurement()
+{
     // 出力→入力のループバック測定（仕様 6.1）。1回のクリックで
     // 「励起開始 → 測定開始 → 平均が溜まるまで待つ → 検証して保存 → 停止」を自動で行う
     //（issue #17: 押しても何も起きないをなくす。issue #31: 誤った保存を防ぐ）
@@ -1490,7 +1567,10 @@ void DelayIrTab::updateCompare()
     {
         compareResultLabel.setText (strings::compareNoSnapshots, juce::dontSendNotification);
         proposalValid = false;
+        proposalPolarityValid = false;
+        proposalDelay2Valid = false;
         compareRecordButton.setEnabled (false);
+        compareRecordButton.setButtonText (strings::applyRecordDelay); // H-5: 比較が変わったら文言を戻す
         compareTowerLabel.setText ({}, juce::dontSendNotification);
         comparePolarityLabel.setText ({}, juce::dontSendNotification);
         compareCrossoverLabel.setText ({}, juce::dontSendNotification);
@@ -1499,6 +1579,7 @@ void DelayIrTab::updateCompare()
 
     const auto& snapshotA = snapshots[(size_t) indexA]; // 基準（メイン）
     const auto& snapshotB = snapshots[(size_t) indexB]; // 比較（サブ/ディレイ/モニター）
+    auto& venue = ctx.project.currentVenue();
 
     // IR はスナップショットが変わったときだけ作る（issue #138: 微調整スライダーを動かすたびに
     // 最大 65536 点の IFFT を UI スレッドで2回実行していた）
@@ -1514,156 +1595,249 @@ void DelayIrTab::updateCompare()
         compareIrIdB = snapshotB.id;
     }
 
+    // 参考の到達時間差（IR ピーク。B − A）。提案そのものではなく、位相合わせの検索中心に使う
     const auto& irA = *compareIrA;
     const auto& irB = *compareIrB;
     const auto sampleRate = snapshotA.frame.sampleRate;
-
-    // 到達時間差（Aから見てBが遅れる量。ms）
     const auto arrivalDiffMs = irB.peakTimeMs() - irA.peakTimeMs();
     const auto arrivalDiffSamples = arrivalDiffMs * sampleRate / 1000.0;
     const auto temperature = ctx.state.airTemperatureC.load();
     const auto arrivalDiffMetres = eeq::acoustics::distanceMetresForDelay (arrivalDiffMs, temperature);
 
-    // 微調整（既定 +0 ms。仕様 3.3.1）は「遅らせる側に追加で足す量」。
-    // 以前は arrivalDiff + fine の絶対値を出していたため、B が早い（diff < 0）ときに +fine で提案値が減っていた（issue #138）
-    const auto fineMs = compareFineSlider.getValue();
-    const auto proposedMs = juce::jmax (0.0, std::abs (arrivalDiffMs) + fineMs);
-
-    // 提案（どちらに遅延を入れるか）
-    // 到達を揃えるには「早い側」を遅らせる（遅い側に足すと差が拡大する）。仕様 3.3.1
-    juce::String direction;
-
-    if (arrivalDiffSamples > 0.5)        // B が遅い → A を遅らせる
-        direction = snapshotA.name;
-    else if (arrivalDiffSamples < -0.5)  // B が早い → B を遅らせる
-        direction = snapshotB.name;
-    else
-        direction = juce::String (u8"（一致しています）");
-
-    compareResultLabel.setText (strings::compareArrivalDifference + ": "
-                                    + juce::String (arrivalDiffMs, 2) + " ms / "
-                                    + juce::String (arrivalDiffSamples, 1) + " samples / "
-                                    + juce::String (arrivalDiffMetres, 2) + " m / "
-                                    + juce::String (arrivalDiffMetres * 3.28084, 1) + " ft\n"
-                                    + strings::compareSuggestedDelay + ": " + direction + juce::String (u8" に +")
-                                    + juce::String (proposedMs, 2) + " ms"
-                                    + (std::abs (fineMs) > 0.05 ? juce::String (u8"（微調整 +") + juce::String (fineMs, 1) + juce::String (u8"ms）") : "")
-                                    + "\n" + strings::compareMicPointNote,
-                                juce::dontSendNotification);
-
-    // 記録ボタン用に提案を残す。系統名はスナップショットに付いた系統（無ければスナップショット名）
-    {
-        auto systemOf = [] (const eeq::core::Snapshot& snap) { return snap.systemName.isNotEmpty() ? snap.systemName : snap.name; };
-        proposalDelaySystem = arrivalDiffSamples < -0.5 ? systemOf (snapshotB) : systemOf (snapshotA);
-        proposalDelayMs = std::abs (arrivalDiffSamples) > 0.5 ? proposedMs : 0.0;
-        proposalPolaritySystem = systemOf (snapshotB);
-        proposalPolarityValid = false;
-        proposalNote = systemOf (snapshotA) + juce::String (u8" と ") + systemOf (snapshotB) + juce::String (u8" の到達差 ")
-                     + juce::String (arrivalDiffMs, 2) + " ms" + (snapshotA.micPoint.isNotEmpty() && snapshotA.micPoint != "-"
-                                                                   ? juce::String (u8"（") + snapshotA.micPoint + juce::String (u8"）")
-                                                                   : juce::String());
-        proposalValid = true;
-
-        if (! compareRecordButton.isEnabled())
-            compareRecordButton.setButtonText (strings::applyRecordDelay);
-        compareRecordButton.setEnabled (true);
-    }
-
-    // ディレイタワー用の大きな1行表示（仕様 3.3.1）
-    compareTowerLabel.setText (juce::String (u8"ディレイタワー：") + direction
-                                   + juce::String (u8" に +") + juce::String (proposedMs, 1)
-                                   + juce::String (u8" ms delay をかけてください"),
-                               juce::dontSendNotification);
-
-    // ---- 極性の提案（仕様 3.3.3）----
-    // クロスオーバー付近で複素加算し、「そのまま」と「反転」で振幅が持ち上がる方を推奨
-    auto& venue = ctx.project.currentVenue();
+    // ---- クロスオーバー周波数: 会場メモ（入力欄と双方向同期）を優先、未入力なら測定カーブの交差から自動推定 ----
     double crossoverHz = venue.subCrossoverHz;
+    const bool crossoverFromVenue = crossoverHz > 0.0;
 
-    // 未入力のときは、メインとサブのレベル差が6 dB以内の帯域から交差を推定（仕様 3.3.3）
-    if (crossoverHz <= 0.0)
-    {
-        const auto halfBins = (int) std::min (snapshotA.frame.magnitudeDb.size(), snapshotB.frame.magnitudeDb.size());
-        const auto binWidth = sampleRate / (double) snapshotA.frame.fftSize;
-        double bestDiff = 1.0e9;
-        int bestBin = -1;
-
-        for (int k = 1; k < halfBins; ++k)
-        {
-            const auto freq = (double) k * binWidth;
-
-            if (freq < 40.0 || freq > 500.0)
-                continue;
-
-            const auto diff = std::abs (snapshotA.frame.magnitudeDb[(size_t) k]
-                                      - snapshotB.frame.magnitudeDb[(size_t) k]);
-
-            if (diff < 6.0 && diff < bestDiff)
-            {
-                bestDiff = diff;
-                bestBin = k;
-            }
-        }
-
-        if (bestBin > 0)
-        {
-            crossoverHz = (double) bestBin * binWidth;
-            compareCrossoverLabel.setText (strings::compareCrossover + juce::String (u8": 約 ")
-                                               + juce::String (juce::roundToInt (crossoverHz)) + juce::String (u8" Hz（測定カーブの交差から推定。会場メモに入力するとそちらを優先）"),
-                                           juce::dontSendNotification);
-        }
-        else
-        {
-            compareCrossoverLabel.setText (strings::compareCrossover + ": " + juce::String (u8"推定できませんでした"), juce::dontSendNotification);
-        }
-    }
-    else
-    {
-        compareCrossoverLabel.setText (strings::compareCrossover + ": " + juce::String (juce::roundToInt (crossoverHz)) + juce::String (u8" Hz（会場メモの設定値）"),
-                                       juce::dontSendNotification);
-    }
+    if (! crossoverFromVenue)
+        crossoverHz = dsp::align::estimateCrossover (dsp::align::makePair (snapshotA.frame, snapshotB.frame, 30.0, 600.0));
 
     if (crossoverHz > 0.0)
     {
-        // 提案した遅延を入れた後の極性を、測定用 Ref 遅延を戻して比較する。
-        const auto pair = dsp::align::makePair (snapshotA.frame, snapshotB.frame,
-                                                crossoverHz / std::sqrt (2.0), crossoverHz * std::sqrt (2.0));
-        dsp::align::SumParams params;
-        params.relDelayMs = arrivalDiffSamples < -0.5 ? proposalDelayMs : -proposalDelayMs;
-        const auto normal = dsp::align::evaluateSum (pair, params, crossoverHz, 0.5);
-        params.invertB = true;
-        const auto inverted = dsp::align::evaluateSum (pair, params, crossoverHz, 0.5);
-
-        if (! snapshotA.frame.hasReliableCoherence() || ! snapshotB.frame.hasReliableCoherence()
-            || ! normal.valid || normal.lowCoherence || ! inverted.valid)
-        {
-            comparePolarityLabel.setText (strings::comparePolarity + ": " + juce::String (u8"データ不足で推定できません"),
-                                          juce::dontSendNotification);
-            return;
-        }
-
-        const auto recommendInvert = inverted.efficiency > normal.efficiency * 1.15;
-        proposalPolarityValid = true;
-        proposalInvert = recommendInvert;
-        comparePolarityLabel.setText (juce::String (strings::comparePolarity) + ": "
-                                          + (recommendInvert ? strings::comparePolarityInvert
-                                                             : strings::comparePolarityKeep),
-                                      juce::dontSendNotification);
+        compareCrossoverLabel.setText (strings::compareCrossover + ": 約 "
+                                           + juce::String (juce::roundToInt (crossoverHz)) + juce::String (u8" Hz")
+                                           + (crossoverFromVenue ? juce::String (u8"（会場メモの設定値）")
+                                                                 : juce::String (u8"（測定カーブの交差から推定。入力欄に入れるとそちらを優先）")),
+                                       juce::dontSendNotification);
     }
     else
-        comparePolarityLabel.setText ({}, juce::dontSendNotification);
+    {
+        compareCrossoverLabel.setText (strings::compareCrossover + ": "
+                                           + juce::String (u8"推定できませんでした（入力欄に Hz を入れてください）"),
+                                       juce::dontSendNotification);
+    }
+
+    // ---- 系統合わせ（SystemAlignment 直結）----
+    // クロスオーバー付近（±1.5 オクターブ）の実時間応答で、合成が最も良くなる
+    // 追加遅延（B − A）と極性を直接推定する。旧実装の「未平滑・同一 bin 比較」は廃止
+    const auto fineMs = compareFineSlider.getValue(); // 微調整: 遅らせる側に追加で足す量（仕様 3.3.1）
+    bool alignmentValid = false;
+    bool lowCoherence = false;
+    bool dipKnown = false;
+    double relDelayMs = 0.0; // B − A（微調整を含む）
+    bool invertB = false;
+    double efficiency = 0.0;
+    double worstDipDb = 0.0, worstDipHz = 0.0;
+
+    if (crossoverHz > 0.0)
+    {
+        const auto pair = dsp::align::makePair (snapshotA.frame, snapshotB.frame,
+                                                crossoverHz / 2.8, crossoverHz * 2.8);
+        const auto result = dsp::align::alignByPhase (pair, crossoverHz, arrivalDiffMs);
+        lowCoherence = result.lowCoherence;
+
+        if (result.valid)
+        {
+            alignmentValid = true;
+            relDelayMs = result.relDelayMs + fineMs;
+            invertB = result.invertB;
+
+            const dsp::align::SumParams params { relDelayMs, invertB };
+            const auto quality = dsp::align::evaluateSum (pair, params, crossoverHz);
+
+            if (quality.valid)
+            {
+                dipKnown = true;
+                efficiency = quality.efficiency;
+                worstDipDb = quality.worstDipDb; // コムフィルタ谷の目安（大きい方の単体より下がる dB。負の値）
+                worstDipHz = quality.worstDipHz;
+            }
+        }
+    }
+
+    // ---- 提案（「入れる値」への記録用）----
+    // 基準 A にすでに記録した遅延を保ったまま B − A = relDelayMs を作る。
+    // B を A より早くしなければならないときは A の側も遅らせる（assignDelays）
+    auto systemOf = [] (const eeq::core::Snapshot& snap) { return snap.systemName.isNotEmpty() ? snap.systemName : snap.name; };
+    const auto systemA = systemOf (snapshotA);
+    const auto systemB = systemOf (snapshotB);
+
+    double baseAMs = 0.0;
+
+    for (const auto& system : venue.systems)
+    {
+        if (system.name == systemA && system.delaySet)
+        {
+            baseAMs = system.delayMs;
+            break;
+        }
+    }
+
+    proposalDelaySystem = systemB;
+    proposalDelayMs = 0.0;
+    proposalDelaySystem2 = systemA;
+    proposalDelayMs2 = 0.0;
+    proposalDelay2Valid = false;
+    proposalPolaritySystem = systemB;
+    proposalPolarityValid = false;
+    proposalInvert = invertB;
+
+    if (alignmentValid)
+    {
+        const auto assign = dsp::align::assignDelays (baseAMs, relDelayMs);
+        proposalDelayMs = assign.delayBMs;
+        proposalDelay2Valid = assign.changesA;
+        proposalDelayMs2 = assign.delayAMs;
+        proposalPolarityValid = true;
+        proposalInvert = invertB;
+    }
+
+    proposalValid = alignmentValid;
+
+    juce::String noteMic;
+
+    if (snapshotA.micPoint.isNotEmpty() && snapshotA.micPoint != "-")
+        noteMic = juce::String (u8"（") + snapshotA.micPoint + juce::String (u8"）");
+
+    proposalNote = systemA + juce::String (u8" と ") + systemB + juce::String (u8" の位相合わせ")
+                 + (crossoverHz > 0.0 ? juce::String (u8"（クロスオーバー ")
+                                            + juce::String (juce::roundToInt (crossoverHz)) + juce::String (u8" Hz）")
+                                      : juce::String())
+                 + juce::String (u8" 到達差 ") + juce::String (arrivalDiffMs, 2) + juce::String (u8" ms") + noteMic;
+
+    // H-5: 新しい比較結果が出たら、文言を必ず元のラベルへ戻す（前回の「✓ 記録しました」を残さない）
+    compareRecordButton.setButtonText (strings::applyRecordDelay);
+    compareRecordButton.setEnabled (proposalValid);
+
+    // ---- 詳細の表示 ----
+    auto resultText = strings::compareArrivalDifference + ": "
+                    + juce::String (arrivalDiffMs, 2) + " ms / "
+                    + juce::String (arrivalDiffSamples, 1) + " samples / "
+                    + juce::String (arrivalDiffMetres, 2) + " m / "
+                    + juce::String (arrivalDiffMetres * 3.28084, 1) + " ft\n";
+
+    if (alignmentValid)
+    {
+        resultText += strings::compareSuggestedDelay + ": " + juce::String (u8"「") + proposalDelaySystem
+                    + juce::String (u8"」に +") + juce::String (proposalDelayMs, 1) + juce::String (u8" ms");
+
+        if (proposalDelay2Valid)
+            resultText += juce::String (u8" ／ 「") + proposalDelaySystem2 + juce::String (u8"」に +")
+                        + juce::String (proposalDelayMs2, 1) + juce::String (u8" ms");
+
+        resultText += juce::String (u8"（極性: ")
+                    + (proposalInvert ? strings::comparePolarityInvert : strings::comparePolarityKeep)
+                    + juce::String (u8"）");
+
+        if (std::abs (fineMs) > 0.05)
+            resultText += juce::String (u8"（微調整 +") + juce::String (fineMs, 1) + juce::String (u8"ms 含む）");
+
+        resultText += "\n";
+
+        if (dipKnown)
+        {
+            resultText += strings::compareSumPrediction + ": "
+                        + juce::String (juce::roundToInt (crossoverHz)) + juce::String (u8" Hz 付近 ")
+                        + juce::String (juce::roundToInt (efficiency * 100.0)) + juce::String (u8"% そろう / 最悪の打ち消し ")
+                        + juce::String (worstDipDb, 1) + juce::String (u8" dB @ ")
+                        + juce::String (juce::roundToInt (worstDipHz)) + juce::String (u8" Hz（コムフィルタ谷の目安）\n");
+        }
+
+        if (lowCoherence)
+            resultText += juce::String (u8"（コヒーレンスが低めです。平均を増やして測り直すと信頼できます）\n");
+    }
+    else
+    {
+        resultText += strings::compareSuggestedDelay + ": " + juce::String (u8"推定できませんでした")
+                    + (crossoverHz > 0.0 ? juce::String (u8"（クロスオーバー付近の平均が足りません。測定を続けて平均を増やしてください）\n")
+                                         : juce::String (u8"（クロスオーバーを推定できませんでした。入力欄に Hz を入れてください）\n"));
+    }
+
+    resultText += strings::compareMicPointNote;
+    compareResultLabel.setText (resultText, juce::dontSendNotification);
+
+    // ---- 極性の表示（仕様 3.3.3。alignByPhase が両極性を評価して決める）----
+    comparePolarityLabel.setText (alignmentValid
+                                      ? strings::comparePolarity + ": "
+                                            + (proposalInvert ? strings::comparePolarityInvert : strings::comparePolarityKeep)
+                                      : strings::comparePolarity + ": " + juce::String (u8"データ不足で推定できません"),
+                                  juce::dontSendNotification);
+
+    // ---- 強調の1行表示（用途別の文言。22pt Bold。仕様 3.3.1 / 3.3.3 / 3.3.5）----
+    juce::String useName;
+
+    switch (compareUseCombo.getSelectedId())
+    {
+        case 2:
+            useName = juce::String (u8"ディレイタワー");
+            break;
+
+        case 3:
+            useName = juce::String (u8"ステージ中音");
+            break;
+
+        case 1:
+        default:
+            useName = juce::String (u8"サブ×メイン");
+            break;
+    }
+
+    if (alignmentValid)
+    {
+        auto valuesText = juce::String (u8"「") + proposalDelaySystem + juce::String (u8"」 +")
+                        + juce::String (proposalDelayMs, 1) + juce::String (u8" ms");
+
+        if (proposalDelay2Valid)
+            valuesText = juce::String (u8"「") + proposalDelaySystem2 + juce::String (u8"」 +")
+                       + juce::String (proposalDelayMs2, 1) + juce::String (u8" ms ／ ") + valuesText;
+
+        compareTowerLabel.setText (useName + juce::String (u8"：") + valuesText
+                                       + juce::String (u8"／極性 ") + (proposalInvert ? juce::String (u8"反転")
+                                                                                      : juce::String (u8"そのまま")),
+                                   juce::dontSendNotification);
+    }
+    else
+    {
+        compareTowerLabel.setText (useName + juce::String (u8"：データ不足で推定できません"), juce::dontSendNotification);
+    }
+}
+
+void DelayIrTab::syncCrossoverEditorFromVenue()
+{
+    // 会場メモ（会場タブ側）のクロスオーバーを入力欄へ反映する（双方向同期の venue → UI 向き）。
+    // この入力欄を編集中は書き換えない（打ち合い防止）。UI → venue 向きは onTextChange 側
+    if (compareCrossoverEditor.hasKeyboardFocus (true))
+        return;
+
+    const auto venueHz = ctx.project.currentVenue().subCrossoverHz;
+    const auto expected = venueHz > 0.0 ? juce::String (juce::roundToInt (venueHz)) : juce::String();
+
+    if (compareCrossoverEditor.getText().trim() != expected)
+        compareCrossoverEditor.setText (expected, juce::dontSendNotification);
 }
 
 void DelayIrTab::resized()
 {
-    // 2026-11 リデザイン: セクションごとにカードへ分ける
+    // 2026-12 リデザイン: セクションごとにカードへ分ける
     //   左: [インパルス応答] / [遅延（検出・適用・手動）]   右: [ループバック補正] / [系統] / [系統比較]
+    // 右カラムは Viewport の中に高さ固定で上から並べる。1100×700 でも系統比較のラベルが
+    // 高さ 0 に潰れず、入りきらない分は縦スクロールで見られる（安全確認ボタンも常に押せる）
     auto bounds = getLocalBounds().reduced (16);
     cardRects.clear();
+    rightCardRects.clear();
 
     auto left = bounds.removeFromLeft ((bounds.getWidth() - 16) * 55 / 100);
     bounds.removeFromLeft (16);
-    auto right = bounds;
+    const auto rightArea = bounds;
 
     // ---- 左上: IR ----
     irGraphHeight = juce::jlimit (200, 380, left.getHeight() * 46 / 100);
@@ -1733,87 +1907,124 @@ void DelayIrTab::resized()
     distanceCheckLabel.setBounds (delayPanel.removeFromTop (44));
     delayProposalLabel.setBounds (delayPanel);
 
+    // ---- 右カラム: Viewport の中に上から固定高で並べる ----
+    rightViewport.setBounds (rightArea);
+    // 縦スクロールバー（8px）ぶんだけ内容の幅を狭める
+    const auto contentWidth = juce::jmax (260, rightArea.getWidth() - 12);
+    constexpr int cardGap = 14;
+    int y = 0;
+
+    // カードを rightContent の座標に置く（描画は rightContent.paintCards。paint() は左カラムのみ）
+    auto placeCard = [&] (int height)
+    {
+        const juce::Rectangle<int> card (0, y, contentWidth, height);
+        rightCardRects.push_back (card);
+        y += height + cardGap;
+        return card;
+    };
+
     // ---- 右上: ループバック補正 ----
-    auto loopbackCard = right.removeFromTop (150);
-    cardRects.push_back (loopbackCard);
-    right.removeFromTop (14);
-    auto loopback = loopbackCard.reduced (14, 10);
-    loopbackTitle.setBounds (loopback.removeFromTop (22));
-    loopback.removeFromTop (4);
-    auto loopbackRow = loopback.removeFromTop (30);
-    loopbackClearButton.setBounds (loopbackRow.removeFromRight (juce::jmin (110, loopbackRow.getWidth() / 3)));
-    loopbackRow.removeFromRight (8);
-    loopbackMeasureButton.setBounds (loopbackRow);
-    loopback.removeFromTop (6);
-    loopbackEnableToggle.setBounds (loopback.removeFromTop (24).removeFromLeft (160));
-    loopbackStatusLabel.setBounds (loopback);
+    {
+        auto loopbackCard = placeCard (150);
+        auto loopback = loopbackCard.reduced (14, 10);
+        loopbackTitle.setBounds (loopback.removeFromTop (22));
+        loopback.removeFromTop (4);
+        auto loopbackRow = loopback.removeFromTop (30);
+        loopbackClearButton.setBounds (loopbackRow.removeFromRight (juce::jmin (110, loopbackRow.getWidth() / 3)));
+        loopbackRow.removeFromRight (8);
+        loopbackMeasureButton.setBounds (loopbackRow);
+        loopback.removeFromTop (6);
+        loopbackEnableToggle.setBounds (loopback.removeFromTop (24).removeFromLeft (160));
+        loopbackStatusLabel.setBounds (loopback);
+    }
 
     // ---- 右中: 系統 ----
-    auto systemsCard = right.removeFromTop (juce::jlimit (200, 250, right.getHeight() - 230));
-    cardRects.push_back (systemsCard);
-    right.removeFromTop (14);
-    auto systems = systemsCard.reduced (14, 10);
-    systemsTitle.setBounds (systems.removeFromTop (22));
-    systemsHint.setBounds (systems.removeFromTop (16));
-    systems.removeFromTop (4);
-    // ボタンは幅が足りなければ 2 段に分ける（最小ウィンドウで潰れないように）
     {
-        const bool twoRows = systems.getWidth() < 420;
-        auto rowA = systems.removeFromTop (28);
-        auto rowB = twoRows ? (systems.removeFromTop (6), systems.removeFromTop (28)) : rowA;
-        const auto half = (rowA.getWidth() - 6) / 2;
+        auto systemsCard = placeCard (220);
+        auto systems = systemsCard.reduced (14, 10);
+        systemsTitle.setBounds (systems.removeFromTop (22));
+        systemsHint.setBounds (systems.removeFromTop (16));
+        systems.removeFromTop (4);
+        // ボタンは幅が足りなければ 2 段に分ける（最小ウィンドウで潰れないように）
+        {
+            const bool twoRows = systems.getWidth() < 420;
+            auto rowA = systems.removeFromTop (28);
+            auto rowB = twoRows ? (systems.removeFromTop (6), systems.removeFromTop (28)) : rowA;
+            const auto half = (rowA.getWidth() - 6) / 2;
 
-        if (twoRows)
-        {
-            systemsTargetButton.setBounds (rowA.removeFromLeft (half));
-            rowA.removeFromLeft (6);
-            systemsAllButton.setBounds (rowA);
-            systemsAddButton.setBounds (rowB.removeFromLeft (half));
-            rowB.removeFromLeft (6);
-            systemsRemoveButton.setBounds (rowB);
+            if (twoRows)
+            {
+                systemsTargetButton.setBounds (rowA.removeFromLeft (half));
+                rowA.removeFromLeft (6);
+                systemsAllButton.setBounds (rowA);
+                systemsAddButton.setBounds (rowB.removeFromLeft (half));
+                rowB.removeFromLeft (6);
+                systemsRemoveButton.setBounds (rowB);
+            }
+            else
+            {
+                const auto w = (rowA.getWidth() - 18) / 4;
+                systemsTargetButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
+                systemsAllButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
+                systemsAddButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
+                systemsRemoveButton.setBounds (rowA);
+            }
         }
-        else
-        {
-            const auto w = (rowA.getWidth() - 18) / 4;
-            systemsTargetButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
-            systemsAllButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
-            systemsAddButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
-            systemsRemoveButton.setBounds (rowA);
-        }
+        systems.removeFromTop (6);
+        auto systemEditRow = systems.removeFromTop (28);
+        systemChannelCombo.setBounds (systemEditRow.removeFromRight (96));
+        systemEditRow.removeFromRight (6);
+        systemNameEditor.setBounds (systemEditRow);
+        systems.removeFromTop (4);
+        systemList.setBounds (systems);
     }
-    systems.removeFromTop (6);
-    auto systemEditRow = systems.removeFromTop (28);
-    systemChannelCombo.setBounds (systemEditRow.removeFromRight (96));
-    systemEditRow.removeFromRight (6);
-    systemNameEditor.setBounds (systemEditRow);
-    systems.removeFromTop (4);
-    systemList.setBounds (systems);
 
     // ---- 右下: 系統比較 ----
-    auto compareCard = right;
-    cardRects.push_back (compareCard);
-    auto compare = compareCard.reduced (14, 10);
-    compareTitle.setBounds (compare.removeFromTop (22));
-    compare.removeFromTop (4);
-    auto compareRowA = compare.removeFromTop (28);
-    compareARowLabel.setBounds (compareRowA.removeFromLeft (120));
-    compareComboA.setBounds (compareRowA);
-    compare.removeFromTop (6);
-    auto compareRowB = compare.removeFromTop (28);
-    compareBRowLabel.setBounds (compareRowB.removeFromLeft (120));
-    compareComboB.setBounds (compareRowB);
-    compare.removeFromTop (6);
-    auto fineRow = compare.removeFromBottom (30);
-    const auto recordWidth = juce::jmin (160, fineRow.getWidth() / 3);
-    compareRecordButton.setBounds (fineRow.removeFromRight (recordWidth).withSizeKeepingCentre (recordWidth, 30));
-    fineRow.removeFromRight (10);
-    compareFineLabel.setBounds (fineRow.removeFromLeft (70));
-    compareFineSlider.setBounds (fineRow);
-    compare.removeFromBottom (6);
-    compareCrossoverLabel.setBounds (compare.removeFromBottom (20));
-    comparePolarityLabel.setBounds (compare.removeFromBottom (22));
-    compareTowerLabel.setBounds (compare.removeFromTop (juce::jmin (32, compare.getHeight() / 3)));
-    compareResultLabel.setBounds (compare);
+    {
+        auto compareCard = placeCard (392);
+        auto compare = compareCard.reduced (14, 10);
+        compareTitle.setBounds (compare.removeFromTop (22));
+        compare.removeFromTop (4);
+        auto compareRowA = compare.removeFromTop (28);
+        compareARowLabel.setBounds (compareRowA.removeFromLeft (120));
+        compareComboA.setBounds (compareRowA);
+        compare.removeFromTop (6);
+        auto compareRowB = compare.removeFromTop (28);
+        compareBRowLabel.setBounds (compareRowB.removeFromLeft (120));
+        compareComboB.setBounds (compareRowB);
+        compare.removeFromTop (6);
+
+        // 用途（強調1行表示の文言を切替）とクロスオーバー入力欄（会場メモと双方向同期）は
+        // 系統比較カード内に直接置く（会場タブへ往復しなくてよい）
+        auto useRow = compare.removeFromTop (28);
+        compareUseLabel.setBounds (useRow.removeFromLeft (70));
+        compareUseCombo.setBounds (useRow);
+        compare.removeFromTop (6);
+        auto crossoverRow = compare.removeFromTop (28);
+        compareCrossoverEditor.setBounds (crossoverRow.removeFromRight (90));
+        crossoverRow.removeFromRight (8);
+        compareCrossoverEditorLabel.setBounds (crossoverRow);
+        compare.removeFromTop (4);
+        compareCrossoverLabel.setBounds (compare.removeFromTop (18));
+        compare.removeFromTop (6);
+
+        compareResultLabel.setBounds (compare.removeFromTop (88)); // 最大5行（12pt）
+        compare.removeFromTop (4);
+        compareTowerLabel.setBounds (compare.removeFromTop (34));  // 22pt Bold の強調1行
+        compare.removeFromTop (4);
+        comparePolarityLabel.setBounds (compare.removeFromTop (20));
+        compare.removeFromTop (6);
+
+        auto fineRow = compare.removeFromBottom (30);
+        const auto recordWidth = juce::jmin (160, fineRow.getWidth() / 3);
+        compareRecordButton.setBounds (fineRow.removeFromRight (recordWidth).withSizeKeepingCentre (recordWidth, 30));
+        fineRow.removeFromRight (10);
+        compareFineLabel.setBounds (fineRow.removeFromLeft (70));
+        compareFineSlider.setBounds (fineRow);
+    }
+
+    // Viewport の中身の大きさを確定させる（高さが足りなければ縦スクロールが出る）
+    rightContent.setBounds (0, 0, contentWidth, y - cardGap);
 }
 
 } // namespace eeq::ui

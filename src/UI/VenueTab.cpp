@@ -21,9 +21,10 @@ public:
 
     int getNumRows() override { return owner.getNumMicPoints(); }
 
-    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool) override
+    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected) override
     {
-        g.fillAll (theme::get (theme::ColourId::panelBackground));
+        g.fillAll (rowIsSelected ? theme::get (theme::ColourId::control)
+                                 : theme::get (theme::ColourId::panelBackground));
         g.setColour (theme::get (theme::ColourId::text));
         g.setFont (juce::Font (juce::FontOptions (12.0f)));
         g.drawText (owner.getMicPointText (rowNumber), 6, 0, width - 10, height, juce::Justification::centredLeft);
@@ -42,9 +43,10 @@ public:
 
     int getNumRows() override { return owner.getNumSessions(); }
 
-    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool) override
+    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected) override
     {
-        g.fillAll (theme::get (theme::ColourId::panelBackground));
+        g.fillAll (rowIsSelected ? theme::get (theme::ColourId::control)
+                                 : theme::get (theme::ColourId::panelBackground));
         g.setColour (theme::get (theme::ColourId::text));
         g.setFont (juce::Font (juce::FontOptions (12.0f)));
         g.drawText (owner.getSessionText (rowNumber), 6, 0, width - 10, height, juce::Justification::centredLeft);
@@ -258,6 +260,23 @@ VenueTab::VenueTab (UiContext& context)
     sessionList.setColour (juce::ListBox::backgroundColourId, theme::get (theme::ColourId::panelBackground));
     sessionList.setRowHeight (20);
     addAndMakeVisible (sessionList);
+
+    // 「＋ 新規セッション」ボタン（ProjectStore連動準備）
+    styleButton (newSessionButton);
+    newSessionButton.setButtonText (juce::String (u8"＋ 新規セッション"));
+    newSessionButton.onClick = [this]
+    {
+        auto& venue = ctx.project.currentVenue();
+        eeq::core::Session session;
+        session.name = juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H:%M");
+        session.startedAt = juce::Time::getCurrentTime();
+        venue.sessions.push_back (session);
+        ctx.state.snapshotVersion.fetch_add (1);
+        sessionList.updateContent();
+        // 新規セッションを選択
+        sessionList.selectRow ((int) venue.sessions.size() - 1, true);
+    };
+    addAndMakeVisible (newSessionButton);
 
     // ---- プロジェクト入出力 ----
     styleButton (saveProjectButton);
@@ -774,18 +793,24 @@ void VenueTab::resized()
     sessionsTitle.setBounds (right.removeFromTop (18));
     sessionList.setBounds (right.removeFromTop (110));
 
-    right.removeFromTop (8);
-    auto saveRow = right.removeFromTop (26);
-    saveProjectButton.setBounds (saveRow.removeFromLeft (170));
-    saveRow.removeFromLeft (6);
-    loadProjectButton.setBounds (saveRow.removeFromLeft (150));
-    saveRow.removeFromLeft (6);
-    clearProjectButton.setBounds (saveRow.removeFromLeft (130));
+    right.removeFromTop (4);
+    // 新規セッションボタンを独立行に配置
+    newSessionButton.setBounds (right.removeFromTop (26).removeFromLeft (180));
+    right.removeFromTop (4);
+
+    // saveRow を2行に分割して折り返し対応（1100pxで「プロジェクトをクリア」が消えないようにする）
+    auto saveRow1 = right.removeFromTop (28);
+    saveProjectButton.setBounds (saveRow1.removeFromLeft (juce::jmin (170, saveRow1.getWidth())));
+    saveRow1.removeFromLeft (6);
+    loadProjectButton.setBounds (saveRow1.removeFromLeft (juce::jmin (150, saveRow1.getWidth())));
+    saveRow1.removeFromLeft (6);
+    clearProjectButton.setBounds (saveRow1.removeFromLeft (juce::jmin (130, saveRow1.getWidth())));
+
     right.removeFromTop (4);
     // レポートボタンは独立行にする（同じ行だと右カラム幅に収まらず潰れる）
-    reportButton.setBounds (right.removeFromTop (26).removeFromLeft (180));
+    reportButton.setBounds (right.removeFromTop (26).removeFromLeft (juce::jmin (180, right.getWidth())));
     right.removeFromTop (4);
-    reportHtmlButton.setBounds (right.removeFromTop (26).removeFromLeft (180));
+    reportHtmlButton.setBounds (right.removeFromTop (26).removeFromLeft (juce::jmin (180, right.getWidth())));
     statusLabel.setBounds (right.removeFromTop (18));
 }
 

@@ -40,6 +40,7 @@ private:
     void exportText();
     void loadTargetCsv();
     void updateEqGraph(); // Issue #149: グラフ更新
+    void refreshTargetTraceCombo(); // 対象トレース選択コンボの更新
 
     UiContext& ctx;
 
@@ -52,11 +53,17 @@ private:
     juce::TextButton targetCsvButton, createButton, exportCsvButton, exportTextButton, recordButton;
     std::vector<juce::Rectangle<int>> cardRects; // セクションのカード（2026-11 リデザイン）
 
+    // 対象トレース選択（測定停止後や空間平均後でも EQ 案を作成可能にする）
+    juce::ComboBox targetTraceCombo;
+    juce::Label targetTraceLabel;
+
     // Issue #149: EQ専用グラフ
     FrequencyGraphView eqGraph;
     juce::Label levelAlignLabel;
 
     // 帯域一覧と手動調整
+    juce::Viewport bandViewport; // 1100px 見切れ対策: ビューポートでスクロール
+    juce::Component bandContent;
     juce::ListBox bandList { {}, this };
     juce::Label bandTitle, selectedLabel;
     juce::ComboBox bandTypeCombo;

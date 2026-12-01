@@ -7,9 +7,10 @@
       "description": "コード生成・バグ修正・テスト実行",
       "models": [
         "opencode/deepseek-v4.1-flash-free",
-        "nvidia/z-ai/glm-5.3-flash",
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
         "sakura/preview/GLM-5.3-Flash",
-        "sakura/preview/DeepSeek-V4.1-Flash-1017"
+        "sakura/preview/DeepSeek-V4.1-Flash-1017",
+        "nvidia/z-ai/glm-5.3-flash"
       ],
       "constraints": [
         "OpenCode Zen (-free) は必ず OpenCode 本体経由で呼び出す（直接API叩きは403）",

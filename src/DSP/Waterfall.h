@@ -15,7 +15,9 @@ class Waterfall
 public:
     void configure (int bandsPerOctave, double lengthSeconds, double minDb, double maxDb)
     {
-        bandsPerOctave = juce::jlimit (6, 24, bandsPerOctave);
+        // 1/1〜1/24 oct を許容する（本番モードの LiveModeOverlay は RTA と同じ 1/3 oct を
+        // 積むため 3 を渡す。従来の jlimit(6, 24, ...) だと黙って 6 に丸められていた）
+        bandsPerOctave = juce::jlimit (1, 24, bandsPerOctave);
         this->lengthSeconds = juce::jlimit (10.0, 600.0, lengthSeconds);
         this->minDb = minDb;
         this->maxDb = juce::jmax (minDb + 10.0, maxDb);

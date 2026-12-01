@@ -105,10 +105,9 @@ public:
             setUsingNativeTitleBar (true);
             setContentOwned (new MainComponent(), true);
             setResizable (true, false);
-            // 各タブのレイアウトは 1100x700 を前提に組まれているため、それ未満に
-            // 縮めると操作部品が潰れたり画面外に出たりする
+            // 最小 1100x700、既定 1360x820（仕様 2026-12 §2）
             setResizeLimits (1100, 700, 8192, 8192);
-            centreWithSize (1100, 700);
+            centreWithSize (1360, 820);
             setVisible (true);
         }
 

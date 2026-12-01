@@ -10,11 +10,17 @@ namespace eeq::ui
 
 namespace
 {
+// テーマ対応のマーカー色（ライト/ダーク両方で視認可能）
 juce::Colour markerColour (int index)
 {
-    static const juce::uint32 colours[] = { 0xffff5d5d, 0xff5dd36b, 0xff4fc3f7, 0xffffd54f,
-                                            0xffce93d8, 0xffffa040, 0xffb0bec5, 0xff80deea };
-    return juce::Colour (colours[index % 8]);
+    // ダークテーマ用の明るい色、ライトテーマ用の濃い色
+    static const juce::uint32 darkColours[] = { 0xffff5d5d, 0xff5dd36b, 0xff4fc3f7, 0xffffd54f,
+                                                0xffce93d8, 0xffffa040, 0xffb0bec5, 0xff80deea };
+    static const juce::uint32 lightColours[] = { 0xffc62828, 0xff2e7d32, 0xff1565c0, 0xfff57f17,
+                                                 0xff6a1b9a, 0xffef6c00, 0xff37474f, 0xff00838f };
+
+    const bool isLight = (theme::mode() == theme::Mode::light);
+    return juce::Colour (isLight ? lightColours[index % 8] : darkColours[index % 8]);
 }
 
 float ampDbOf (std::complex<float> h)
@@ -620,14 +626,14 @@ void FrequencyGraphView::paint (juce::Graphics& g)
     if (! cohRect.isEmpty())
         g.drawHorizontalLine ((int) (phaseRect.getBottom() + 10.0f), plot.getX(), plot.getRight());
 
-    // 段の名前（左上、控えめに）
+    // 段の名前（左上、控えめに） - 最小フォント 12.0f
     {
-        g.setFont (juce::Font (juce::FontOptions (10.5f)));
+        g.setFont (juce::Font (juce::FontOptions (12.0f)));
         g.setColour (gridText.withAlpha (0.75f));
         auto caption = [&] (const juce::Rectangle<float>& r, const juce::String& text)
         {
             if (! r.isEmpty())
-                g.drawText (text, r.withHeight (14.0f).translated (6.0f, 2.0f).toNearestInt(), juce::Justification::centredLeft);
+                g.drawText (text, r.withHeight (16.0f).translated (6.0f, 2.0f).toNearestInt(), juce::Justification::centredLeft);
         };
         caption (ampArea, strings::graphAmpCaption);
         caption (phaseRect, strings::graphPhaseCaption);
@@ -639,7 +645,7 @@ void FrequencyGraphView::paint (juce::Graphics& g)
     { return ampArea.getY() + (top - db) / span * ampArea.getHeight(); };
 
     const auto dbStep = ampSpan > 150.0f ? 20 : ampSpan > 60.0f ? 10 : ampSpan > 24.0f ? 6 : 3;
-    g.setFont (juce::Font (juce::FontOptions (10.5f)));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
 
     for (int db = -240; db <= 120; db += dbStep)
     {
@@ -1021,8 +1027,8 @@ void FrequencyGraphView::drawMarkers (juce::Graphics& g, const juce::Rectangle<f
             const auto x = axis.freqToX (marker.freq, plot);
             g.setColour (marker.colour.withAlpha (0.85f));
             g.drawLine (x, plot.getY(), x, plot.getBottom(), 1.2f);
-            g.setFont (juce::Font (juce::FontOptions (10.0f, juce::Font::bold)));
-            g.drawText ("M" + juce::String ((int) m + 1), (int) x + 2, (int) plot.getBottom() - 14, 30, 12,
+            g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+            g.drawText ("M" + juce::String ((int) m + 1), (int) x + 2, (int) plot.getBottom() - 16, 34, 14,
                         juce::Justification::centredLeft);
         }
 
@@ -1056,14 +1062,14 @@ void FrequencyGraphView::drawMarkers (juce::Graphics& g, const juce::Rectangle<f
         lines.add (line);
     }
 
-    const juce::Font font (juce::FontOptions (11.0f));
+    const juce::Font font (juce::FontOptions (11.5f));
     float width = 0.0f;
 
     for (const auto& line : lines)
         width = juce::jmax (width, juce::GlyphArrangement::getStringWidth (font, line));
 
     width = juce::jmin (width + 16.0f, ampArea.getWidth() - 8.0f);
-    const auto height = (float) lines.size() * 15.0f + 6.0f;
+    const auto height = (float) lines.size() * 16.0f + 6.0f;
     const juce::Rectangle<float> box (ampArea.getX() + 6.0f, ampArea.getBottom() - height - 4.0f, width, height);
 
     g.setColour (overlayBoxColour (0.85f));
@@ -1073,7 +1079,7 @@ void FrequencyGraphView::drawMarkers (juce::Graphics& g, const juce::Rectangle<f
     for (int i = 0; i < lines.size(); ++i)
     {
         g.setColour (markers[(size_t) i].colour.interpolatedWith (theme::get (theme::ColourId::text), 0.35f));
-        g.drawText (lines[i], box.withTrimmedLeft (8.0f).withY (box.getY() + 3.0f + (float) i * 15.0f).withHeight (15.0f),
+        g.drawText (lines[i], box.withTrimmedLeft (8.0f).withY (box.getY() + 3.0f + (float) i * 16.0f).withHeight (16.0f),
                     juce::Justification::centredLeft);
     }
 }

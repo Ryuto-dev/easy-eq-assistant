@@ -26,6 +26,36 @@ std::vector<double> makeEqGrid (double fMin, double fMax)
 
     return grid;
 }
+
+// 対数周波数スケールでの線形補間（ターゲット CSV 用）
+double interpolateLogFreq (double freq, const std::vector<std::pair<double, double>>& points)
+{
+    if (points.empty())
+        return 0.0;
+
+    // 端値クランプ: 範囲外は最近傍の値を使用
+    if (freq <= points.front().first)
+        return points.front().second;
+    if (freq >= points.back().first)
+        return points.back().second;
+
+    // 対数周波数で線形補間
+    for (size_t i = 1; i < points.size(); ++i)
+    {
+        if (freq <= points[i].first)
+        {
+            const auto& a = points[i - 1];
+            const auto& b = points[i];
+            const auto logFa = std::log (a.first);
+            const auto logFb = std::log (b.first);
+            const auto logF = std::log (freq);
+            const auto t = (logF - logFa) / std::max (1.0e-9, logFb - logFa);
+            return a.second + (b.second - a.second) * t;
+        }
+    }
+
+    return points.back().second;
+}
 } // namespace
 
 namespace
@@ -132,6 +162,18 @@ EQTab::EQTab (UiContext& context)
     createButton.setTooltip (strings::eqTooltipCreate);
     addAndMakeVisible (createButton);
 
+    // 対象トレース選択コンボ（測定停止後や空間平均後でも EQ 案を作成可能にする）
+    targetTraceLabel.setText (u8"対象トレース", juce::dontSendNotification);
+    styleLabel (targetTraceLabel);
+    targetTraceLabel.setTooltip (u8"EQ案を作成する対象のトレースを選択");
+    addAndMakeVisible (targetTraceLabel);
+
+    styleCombo (targetTraceCombo);
+    targetTraceCombo.setTooltip (u8"EQ案を作成する対象のトレースを選択");
+    targetTraceCombo.onChange = [this] { buildTargetPoints(); updateEqGraph(); };
+    addAndMakeVisible (targetTraceCombo);
+    refreshTargetTraceCombo();
+
     // Issue #149: EQ専用グラフ
     addAndMakeVisible (eqGraph);
 
@@ -144,14 +186,20 @@ EQTab::EQTab (UiContext& context)
     styleLabel (bandTitle, 12.0f, false);
     addAndMakeVisible (bandTitle);
 
+    // ビューポートで 1100px 見切れ対策
+    bandViewport.setViewedComponent (&bandContent, false);
+    bandViewport.setScrollBarsShown (true, false);
+    bandViewport.setScrollBarThickness (8);
+    addAndMakeVisible (bandViewport);
+
     bandList.setColour (juce::ListBox::backgroundColourId, theme::get (theme::ColourId::panelBackground));
     bandList.setRowHeight (22);
-    addAndMakeVisible (bandList);
+    bandContent.addAndMakeVisible (bandList);
 
     selectedLabel.setText ({}, juce::dontSendNotification);
     selectedLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     selectedLabel.setFont (juce::Font (juce::FontOptions (11.0f)));
-    addAndMakeVisible (selectedLabel);
+    bandContent.addAndMakeVisible (selectedLabel);
 
     bandTypeCombo.addItem (strings::eqBell, 1);
     bandTypeCombo.addItem (strings::eqLowShelf, 2);
@@ -170,12 +218,12 @@ EQTab::EQTab (UiContext& context)
             updatePrediction();
         }
     };
-    addAndMakeVisible (bandTypeCombo);
+    bandContent.addAndMakeVisible (bandTypeCombo);
 
     for (auto* editor : { &bandFreqEditor, &bandGainEditor, &bandQEditor })
     {
         styleTextEditor (*editor);
-        addAndMakeVisible (*editor);
+        bandContent.addAndMakeVisible (*editor);
     }
 
     // 単位が分かるよう、空欄のときに単位を出し、ツールチップでも示す（issue #140）
@@ -264,21 +312,21 @@ EQTab::EQTab (UiContext& context)
             updatePrediction();
         }
     };
-    addAndMakeVisible (bandEnableToggle);
+    bandContent.addAndMakeVisible (bandEnableToggle);
 
     convergenceLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    addAndMakeVisible (convergenceLabel);
+    bandContent.addAndMakeVisible (convergenceLabel);
 
     styleButton (exportCsvButton);
     exportCsvButton.setButtonText (strings::eqExportCsv);
     exportCsvButton.onClick = [this] { exportCsv(); };
-    addAndMakeVisible (exportCsvButton);
+    bandContent.addAndMakeVisible (exportCsvButton);
     exportCsvButton.setEnabled (! ctx.state.proposedBands.empty());
 
     styleButton (exportTextButton);
     exportTextButton.setButtonText (strings::eqExportText);
     exportTextButton.onClick = [this] { exportText(); };
-    addAndMakeVisible (exportTextButton);
+    bandContent.addAndMakeVisible (exportTextButton);
     exportTextButton.setEnabled (! ctx.state.proposedBands.empty());
 
     // 「入れる値」へ記録（2026-11 リデザイン）: 測定中の系統の EQ として残す
@@ -290,10 +338,44 @@ EQTab::EQTab (UiContext& context)
         applyvalues::recordEq (ctx, ctx.state.currentSystemName, ctx.state.proposedBands);
         recordButton.setButtonText (strings::applyRecordedShort);
     };
-    addAndMakeVisible (recordButton);
+    bandContent.addAndMakeVisible (recordButton);
     recordButton.setEnabled (! ctx.state.proposedBands.empty());
 
     buildTargetPoints();
+}
+
+void EQTab::refreshTargetTraceCombo()
+{
+    targetTraceCombo.clear (juce::dontSendNotification);
+
+    // 現在のライブ測定
+    targetTraceCombo.addItem (u8"現在のライブ測定", 1);
+
+    // スナップショット
+    auto& snapshots = ctx.project.snapshots();
+    for (size_t i = 0; i < snapshots.size(); ++i)
+    {
+        targetTraceCombo.addItem (snapshots[i].name, (int) i + 2);
+    }
+
+    // 空間平均トレース（表示中のスナップショットから作成）
+    // 既に平均トレースがスナップショットとして保存されている場合はそちらが使われる
+    int avgId = (int) snapshots.size() + 2;
+    bool hasAverage = false;
+    for (const auto& s : snapshots)
+    {
+        if (s.name.contains ("平均"))
+        {
+            hasAverage = true;
+            break;
+        }
+    }
+    if (!hasAverage && snapshots.size() >= 2)
+    {
+        targetTraceCombo.addItem ("空間平均（表示中のスナップショット）", avgId);
+    }
+
+    targetTraceCombo.setSelectedId (1, juce::dontSendNotification);
 }
 
 void EQTab::timerTick()
@@ -314,35 +396,33 @@ void EQTab::buildTargetPoints()
     ctx.state.targetPoints.clear();
     const auto targetId = targetCombo.getSelectedId();
 
-    if (targetId == 3 && ! csvTargetPoints.empty())
+    if (targetId == 3)
     {
-        // CSVの点をグリッドへ線形補間
-        for (const auto freq : makeEqGrid (fMin, fMax))
+        if (! csvTargetPoints.empty())
         {
-            double db = 0.0;
-            bool found = false;
-
-            for (size_t i = 1; i < csvTargetPoints.size(); ++i)
+            // CSVの点をグリッドへ対数周波数補間＆端値クランプ
+            for (const auto freq : makeEqGrid (fMin, fMax))
             {
-                if (freq <= csvTargetPoints[i].first)
-                {
-                    const auto& a = csvTargetPoints[(size_t) (i - 1)];
-                    const auto& b = csvTargetPoints[i];
-                    const auto t = (freq - a.first) / std::max (1.0e-9, b.first - a.first);
-                    db = a.second + (b.second - a.second) * t;
-                    found = true;
-                    break;
-                }
+                const auto db = interpolateLogFreq (freq, csvTargetPoints);
+
+                eeq::dsp::GridPoint point;
+                point.freq = freq;
+                point.h = std::complex<double> (std::pow (10.0, db / 20.0), 0.0);
+                point.coherence = 1.0f;
+                ctx.state.targetPoints.push_back (point);
             }
-
-            if (! found)
-                db = csvTargetPoints.back().second;
-
-            eeq::dsp::GridPoint point;
-            point.freq = freq;
-            point.h = std::complex<double> (std::pow (10.0, db / 20.0), 0.0);
-            point.coherence = 1.0f;
-            ctx.state.targetPoints.push_back (point);
+        }
+        else
+        {
+            // CSV ターゲット選択中だがデータが空 → 明示的にフラット（0 dB）へフォールバック
+            for (const auto freq : makeEqGrid (fMin, fMax))
+            {
+                eeq::dsp::GridPoint point;
+                point.freq = freq;
+                point.h = { 1.0, 0.0 };
+                point.coherence = 1.0f;
+                ctx.state.targetPoints.push_back (point);
+            }
         }
     }
     else if (targetId == 2)
@@ -381,9 +461,84 @@ void EQTab::runProposal()
     // 補正範囲を変えたあとでもターゲットが必ず現在の範囲で作られるようにする
     buildTargetPoints();
 
+    // 対象トレース選択に基づくフレーム取得
     eeq::dsp::SpectrumFrame frame;
-    if (const auto latest = ctx.latestDisplayFrame()) // 画面と同じ結果（MTW なら MTW）に対して作る
-        frame = *latest;
+    const auto traceId = targetTraceCombo.getSelectedId();
+
+    if (traceId == 1)
+    {
+        // 現在のライブ測定
+        if (const auto latest = ctx.latestDisplayFrame())
+            frame = *latest;
+    }
+    else
+    {
+        // スナップショットまたは空間平均
+        auto& snapshots = ctx.project.snapshots();
+        const auto snapshotIndex = traceId - 2;
+
+        if (snapshotIndex >= 0 && snapshotIndex < (int) snapshots.size())
+        {
+            frame = snapshots[(size_t) snapshotIndex].frame;
+        }
+        else if (traceId == (int) snapshots.size() + 2)
+        {
+            // 空間平均トレースを作成
+            std::vector<const eeq::core::Snapshot*> sources;
+            for (const auto& snapshot : snapshots)
+                if (snapshot.visible)
+                    sources.push_back (&snapshot);
+
+            if (sources.size() >= 2)
+            {
+                const auto& first = sources.front()->frame;
+
+                for (const auto* s : sources)
+                    if (s->frame.fftSize != first.fftSize || std::abs (s->frame.sampleRate - first.sampleRate) > 0.5
+                        || s->frame.transfer.size() != first.transfer.size())
+                    {
+                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, strings::eqSection,
+                                                                u8"FFTサイズかサンプルレートが異なるスナップショットは平均できません。", strings::okButton, this, nullptr);
+                        return;
+                    }
+
+                frame = first;
+                const auto bins = first.transfer.size();
+                const auto n = (double) sources.size();
+
+                for (size_t k = 0; k < bins; ++k)
+                {
+                    double power = 0.0, coherence = 0.0, refPower = 0.0, measPower = 0.0;
+                    std::complex<double> unit;
+
+                    for (const auto* s : sources)
+                    {
+                        const std::complex<double> h (s->frame.transfer[k].real(), s->frame.transfer[k].imag());
+                        power += std::norm (h);
+                        const auto magnitude = std::abs (h);
+
+                        if (magnitude > 0.0)
+                            unit += h / magnitude;
+
+                        coherence += s->frame.coherence[k];
+                        refPower += std::pow (10.0, s->frame.refPowerDb[k] / 10.0);
+                        measPower += std::pow (10.0, s->frame.measPowerDb[k] / 10.0);
+                    }
+
+                    const auto magnitude = std::sqrt (power / n);
+                    const auto phase = std::abs (unit) > 0.0 ? std::arg (unit) : 0.0;
+                    const auto h = std::polar (magnitude, phase);
+                    frame.transfer[k] = { (float) h.real(), (float) h.imag() };
+                    frame.magnitudeDb[k] = (float) (20.0 * std::log10 (std::max (magnitude, 1.0e-9)));
+                    frame.phaseDeg[k] = (float) (phase * 180.0 / juce::MathConstants<double>::pi);
+                    frame.coherence[k] = (float) (coherence / n);
+                    frame.refPowerDb[k] = (float) (10.0 * std::log10 (std::max (refPower / n, 1.0e-30)));
+                    frame.measPowerDb[k] = (float) (10.0 * std::log10 (std::max (measPower / n, 1.0e-30)));
+                }
+                frame.averages = (int) n;
+            }
+        }
+    }
 
     if (frame.averages < 2)
     {
@@ -440,30 +595,22 @@ void EQTab::runProposal()
     }
     else
     {
-        // 対数周波数で線形補間
+        // 対数周波数で線形補間（端値クランプ付き）
         for (size_t i = 0; i < gridFrequencies.size(); ++i)
         {
             const auto freq = gridFrequencies[i];
             double db = 0.0;
-            bool found = false;
 
-            for (size_t t = 1; t < ctx.state.targetPoints.size(); ++t)
+            if (! ctx.state.targetPoints.empty())
             {
-                if (freq <= ctx.state.targetPoints[t].freq)
-                {
-                    const auto& a = ctx.state.targetPoints[(size_t) (t - 1)];
-                    const auto& b = ctx.state.targetPoints[t];
-                    const auto ratio = (freq - a.freq) / std::max (1.0e-9, b.freq - a.freq);
-                    db = 20.0 * std::log10 (std::max (std::abs (a.h), 1e-9))
-                       + ratio * (20.0 * std::log10 (std::max (std::abs (b.h), 1e-9))
-                                - 20.0 * std::log10 (std::max (std::abs (a.h), 1e-9)));
-                    found = true;
-                    break;
-                }
-            }
+                // targetPoints をペアのベクターに変換して補間関数を使用
+                std::vector<std::pair<double, double>> targetPairs;
+                targetPairs.reserve (ctx.state.targetPoints.size());
+                for (const auto& tp : ctx.state.targetPoints)
+                    targetPairs.push_back ({ tp.freq, 20.0 * std::log10 (std::max (std::abs (tp.h), 1e-9)) });
 
-            if (! found && ! ctx.state.targetPoints.empty())
-                db = 20.0 * std::log10 (std::max (std::abs (ctx.state.targetPoints.back().h), 1e-9));
+                db = interpolateLogFreq (freq, targetPairs);
+            }
 
             targetDb[i] = db;
         }
@@ -519,8 +666,7 @@ void EQTab::runProposal()
     const auto canExport = ! ctx.state.proposedBands.empty();
     exportCsvButton.setEnabled (canExport);
     exportTextButton.setEnabled (canExport);
-    if (recordButton.isEnabled() != canExport)
-        recordButton.setButtonText (strings::applyRecordEq);
+    recordButton.setButtonText (strings::applyRecordEq); // 新しい EQ 案生成時にラベルを元に戻す (H-5 解消)
     recordButton.setEnabled (canExport);
     updateEqGraph();
 }
@@ -557,6 +703,7 @@ void EQTab::updatePrediction()
 void EQTab::refreshBandTable()
 {
     bandList.updateContent();
+    bandContent.setSize (bandContent.getWidth(), bandList.getRowHeight() * getNumRows() + 200);
 }
 
 int EQTab::getNumRows()
@@ -783,16 +930,23 @@ void EQTab::resized()
     convergenceLabel.setBounds (row (20));
     levelAlignLabel.setBounds (row (36));
 
+    // 対象トレース選択
+    targetTraceLabel.setBounds (row (20));
+    targetTraceCombo.setBounds (row (30));
+
     // 右上: グラフ
     auto graphCard = bounds.removeFromTop (bounds.getHeight() * 52 / 100);
     bounds.removeFromTop (14);
     cardRects.push_back (graphCard);
     eqGraph.setBounds (graphCard.reduced (10, 8));
 
-    // 右下: 帯域
+    // 右下: 帯域（Viewport で 1100px 見切れ対策）
     auto bandCard = bounds;
     cardRects.push_back (bandCard);
-    auto right = bandCard.reduced (16, 12);
+    bandViewport.setBounds (bandCard.reduced (16, 12));
+
+    auto right = bandContent.getLocalBounds();
+    right.removeFromTop (4); // 上部マージン
 
     auto exportRow = right.removeFromBottom (32);
     recordButton.setBounds (exportRow.removeFromRight (juce::jmin (170, exportRow.getWidth() / 3)));
@@ -819,6 +973,9 @@ void EQTab::resized()
     bandTitle.setBounds (right.removeFromTop (22));
     right.removeFromTop (4);
     bandList.setBounds (right);
+
+    // ビューポートのコンテンツサイズ更新
+    bandContent.setSize (bandViewport.getViewWidth(), bandList.getRowHeight() * juce::jmax (1, getNumRows()) + 200);
 }
 
 // EQ専用グラフ（issue #149）: EQ案の計算に使った測定カーブ・ターゲット・予測を同じ周波数軸で重ねる

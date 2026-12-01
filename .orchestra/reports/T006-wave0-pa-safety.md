@@ -3,6 +3,7 @@
 - 状態: `done`
 - 担当ワーカー: `implementer`
 - ブランチ / worktree: `main`（現ワークスペース）
+- 実装後に再検証ランを実施し、両ターゲットのビルド成功と全テスト PASS（181/184、実機スキップ 3 件除く）を再確認済み（2026-12-01）
 
 ## 1. 結果の要約と変更ファイル一覧
 - 要約（1〜3行）:
@@ -30,6 +31,24 @@
 - **S-8**: `setOutputChannel` に 0..63 ガード、コールバックのチャンネルシフトを `ch<64` に制限、`setOutputCeilingDb`/`restoreSavedAssignment` に `isfinite`＋[-60,0] クランプ、コールバック内 `ceilingGain` の有限・正値ガード、`restoreSavedAssignment` 末尾で `Ref==Meas` を内部参照へフォールバック。
 
 ## 2. 実行したテスト・確認コマンドと結果抜粋
+
+### 再検証（2026-12-01、最終確認ラン）
+```text
+$ cmake --build build --target EasyEQTests
+[6/7] Linking CXX executable EasyEQTests   （エラーなし）
+
+$ cmake --build build --target EasyEQAssistant
+[2/3] Linking CXX executable EasyEQAssistant_artefacts/Release/EasyEQAssistant.app/Contents/MacOS/EasyEQAssistant
+cmake_exit=0   （エラーなし。初回リンク時に並行ビルド起因の一時的なオブジェクト欠落で
+                失敗したが、再実行で解消）
+
+$ ./build/EasyEQTests --gtest_brief=1
+[==========] 184 tests from 31 test suites ran. (613331 ms total)
+[  PASSED  ] 181 tests.
+[  SKIPPED ] 3 tests.   # 実機ハードウェアテスト（EEQ_HARDWARE_TESTS=1 で有効）
+```
+
+### 初回実装時のラン
 ```text
 $ cmake --build build --target EasyEQTests
 [0/2] Re-checking globbed directories...

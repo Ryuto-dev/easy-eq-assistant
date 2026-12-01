@@ -11,11 +11,10 @@
 namespace eeq::ui
 {
 
-// 上部の常時ステータス帯（ロードマップ 3.2 / 2026-11 リデザイン）。
-// 「いまの測定を信じてよいか」を一目で判断できる項目だけを並べ、異常なものは色で知らせる:
-//   会場・系統 | 入出力（レート/バッファ）| クロック（同一 / ドリフト補正中）| 出力（ON/OFF・レベル）|
-//   遅延（適用中/未設定）| 平均（n/N）| 補正（ループバック）| 校正（SPL）| Ref/Meas メーター | 本番
-// 項目をクリックすると、その設定がある画面へ移動する（onNavigate）。
+// 上部の常時ステータス帯（仕様 2026-12 §2.1）。
+// 高さ 56px 想定。「いまの測定を信じてよいか」を一目で判断できる項目だけを並べ、
+// 安全状態（CLIP、● 出力 ON、補正失効、SPL未校正）は幅不足でも絶対に非表示にしない。
+// 左側の会場・系統表示をクリック可能にし、系統セレクタ/コールバックを追加。
 class StatusStrip : public juce::Component
 {
 public:
@@ -28,13 +27,17 @@ public:
 
     std::function<void()> onLiveModeRequested;
     std::function<void (Target)> onNavigate;
+    /** 会場・系統クリック時のコールバック（系統セレクタ表示等に使用） */
+    std::function<void()> onSystemSwitchRequested;
+    /** 系統選択コールバック（ComboBox 等から呼ばれる） */
+    std::function<void (const juce::String& newSystemName)> onSystemSelected;
 
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
 
-    static constexpr int preferredHeight = 52;
+    static constexpr int preferredHeight = 56;
 
 private:
     enum class Tone { neutral, ok, warn, danger, accent };
@@ -45,7 +48,8 @@ private:
         Tone tone = Tone::neutral;
         Target target = Target::none;
         juce::Rectangle<int> bounds;
-        int priority = 0; // 幅が足りないときは大きい順に隠す
+        int priority = 0; // 幅が足りないときは大きい順に隠す（Tier 1 は -1 で絶対に消さない）
+        bool isTier1 = false; // Tier 1: 幅不足でも絶対非表示にしない
     };
 
     juce::Colour toneColour (Tone tone) const;

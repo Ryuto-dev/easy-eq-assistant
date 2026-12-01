@@ -8,9 +8,11 @@
 namespace eeq::ui
 {
 
-// 左の作業ナビ（2026-11 リデザイン）。
-// 上半分は「作業の流れ」: 1 準備 → 2 測定 → 3 遅延・位相 → 4 EQ → 5 入れる値。番号と完了マークで
-// 「いまどこにいて、次に何をするか」を示す。下半分は流れに乗らない「道具」（RTA・SPL、上限測定、計算、会場）。
+// 左の作業ナビ（2026-12 リデザイン §2.2）。
+// 上半分は「作業の流れ」: 1 準備 → 2 チューニング → 3 卓シート。番号と完了マークで
+// 「いまどこにいて、次に何をするか」を示す。
+// 下半分は stepNumber == 0 の「道具」群を折りたたみ可能な「▸ 補助ツール / ▾ 補助ツール」ドロワーにまとめる。
+// 既定は折りたたみ (toolsExpanded = false)、ヘッダクリックで開閉、選択中ページが道具なら自動展開。
 class SideNav : public juce::Component, public juce::SettableTooltipClient
 {
 public:
@@ -19,7 +21,7 @@ public:
         int pageId = 0;
         juce::String title;
         juce::String subtitle; // 作業の流れだけ（道具は空）
-        int stepNumber = 0;    // 0 = 道具
+        int stepNumber = 0;    // 0 = 道具（折りたたみドロワーへ入る）
         bool done = false;     // 作業の流れの完了マーク
         bool attention = false; // 要対応（警告色の点）
     };
@@ -43,7 +45,8 @@ public:
     void mouseExit (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
 
-    static constexpr int preferredWidth = 184;
+    // 仕様 §2.2: preferredWidth = 192（<1240px では呼び出し側が 164 を渡しても綺麗に表示）
+    static constexpr int preferredWidth = 192;
 
 private:
     int itemAt (juce::Point<int> position) const;
@@ -54,6 +57,7 @@ private:
     juce::Rectangle<int> toolsHeader, flowHeader;
     int selectedPage = -1;
     int hoveredIndex = -1;
+    bool toolsExpanded = false; // 補助ツールドロワーの展開状態
     juce::TextButton themeButton, helpButton;
 };
 

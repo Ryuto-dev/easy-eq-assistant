@@ -7,10 +7,11 @@
 namespace eeq::ui
 {
 
-// 下部バー（仕様 5.1 下部バー）: Start/Stop、平均リセット、スナップショット保存、遅延測定、
-// 校正、励起信号（ピンクノイズ/スイープ/WAV/外部）の開始/停止、出力レベル、状態表示。
-// 出力レベルが −20 dBFS（engine.outputLevelLimitDb）を超えるときは確認ダイアログを出す（仕様 3.2）。
-// 発振器アクティブ表示とショートカットヒントを常時表示（issue #141）。
+// 下部バー（仕様 2026-12 §2.3 / 5.1）。
+// levelSlider の最小幅 140px を 1100px 幅でも保証（通知テキストを優先縮小）。
+// 発振ボタンのラベルに現在の励起ソース名（ピンクノイズ N / 1kHzトーン N / スイープ N）を反映。
+// 全停止 Esc ボタンを右端固定・赤強調。
+// overLimitConfirmed を外部からリセットできる resetOverLimitConfirmation() を公開（デバイス・ソース切替・Esc 時に T012 から呼ぶ）。
 class BottomBar : public juce::Component, private juce::Slider::Listener
 {
 public:
@@ -20,7 +21,7 @@ public:
     void update();
     void setStatusText (const juce::String& text);
 
-    /** 「● 出力中 −24.0 dBFS ピンクノイズ」の表示文字列（本番モードの表示とも共通: issue #141） */
+    /** 「● 出力中 −24.0 dBFS ピンクノイズ」の表示文字列（本番モードの表示とも共通） */
     static juce::String outputStatusText (const eeq::audio::AudioEngine& engine);
     static int comboIdForSource (eeq::audio::AudioEngine::ExcitationSource source) noexcept;
 
@@ -30,6 +31,9 @@ public:
     std::function<void()> onDelayMeasureRequested;
     /** 校正（RTA・SPLタブへ移動） */
     std::function<void()> onCalibrationRequested;
+
+    /** 過大レベル確認フラグをリセット（デバイス切替・ソース切替・Esc 時に呼ぶ） */
+    void resetOverLimitConfirmation() noexcept { overLimitConfirmed = false; }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -46,8 +50,8 @@ private:
     juce::TextButton snapshotButton, delayButton, calibrationButton, stopAllButton;
     juce::ComboBox excitationCombo;
     juce::Label levelTitle, statusLabel;
-    juce::Label oscillatorActiveLabel;      // 発振中インジケータ（issue #141）
-    juce::Label shortcutsLabel;              // ショートカットヒント（issue #141）
+    juce::Label oscillatorActiveLabel;      // 発振中インジケータ
+    juce::Label shortcutsLabel;              // ショートカットヒント
     juce::Slider levelSlider;
 
     bool loadingWav = false;

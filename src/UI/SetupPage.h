@@ -11,10 +11,24 @@
 namespace eeq::ui
 {
 
-// 「1 準備」画面（2026-11 リデザイン / ロードマップ 3.5 プリフライトチェック）。
-// 上: 機器とチャンネル割当、レベルメーター（旧・上部バー）
-// 下: 測る前の確認リスト。各項目は合否（色の点と文字）と、直す場所へ移動するボタンを持つ。
-//   必須: 機器 / 入力レベル / Ref / クロック     任意: ループバック補正 / SPL 校正
+class SetupPage; // 前方宣言
+
+// Viewport 内のチェックリスト描画用コンポーネント（SetupPage の friend）
+class ChecklistContent : public juce::Component
+{
+public:
+    explicit ChecklistContent (SetupPage& page) : owner (page) {}
+
+    void paint (juce::Graphics& g) override;
+
+private:
+    SetupPage& owner;
+};
+
+// 「1 準備」画面（仕様 2026-12 §3.1）。
+// チェックリスト・I/O 設定全体を juce::Viewport 内に収め、1100×700 でも下 3 行が溢れたり
+// 「測定へ進む →」ボタンと重ならないようにする。
+// 完了判定から isNoiseAudible() 必須条件を外し、デバイス正常オープン＆入力確認（外部音楽ソース含む）で完了 ✓ になる。
 class SetupPage : public juce::Component
 {
 public:
@@ -35,6 +49,9 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+
+    // ChecklistContent が paint() でアクセスするために必要
+    friend class ChecklistContent;
 
 private:
     enum class State { ok, warn, bad, info, optional };
@@ -60,6 +77,8 @@ private:
     TopBar devicePanel;
     std::vector<Check> checks;
     juce::OwnedArray<juce::TextButton> actionButtons;
+    juce::Viewport checklistViewport;       // 縦スクロール用
+    ChecklistContent checklistContent;      // Viewport 内のコンテンツ
     juce::Rectangle<int> checklistArea;
     juce::TextButton startButton;
     juce::String signature;

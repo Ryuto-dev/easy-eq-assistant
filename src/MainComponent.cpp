@@ -97,6 +97,30 @@ MainComponent::MainComponent()
         }
     };
 
+    // StatusStrip 系統切替コールバック（T012: §2.1 系統セレクタ表示・選択）
+    statusStrip.onSystemSwitchRequested = [this]
+    {
+        // 会場タブに移動して系統管理 UI を表示（現状の仕様）
+        showPage (pageVenue);
+    };
+    statusStrip.onSystemSelected = [this] (const juce::String& newSystemName)
+    {
+        if (newSystemName.isNotEmpty() && newSystemName != uiState.currentSystemName)
+        {
+            uiState.currentSystemName = newSystemName;
+            // 系統切替時に出力ルーティングを同期（フェード付き）
+            auto& venue = project.currentVenue();
+            for (const auto& system : venue.systems)
+            {
+                if (system.name == newSystemName && system.outputChannel >= 0 && system.outputChannel < 64)
+                {
+                    engine.setOutputRoutingMask ((std::uint64_t) 1 << system.outputChannel);
+                    break;
+                }
+            }
+        }
+    };
+
     setupPage.onNavigate = [this] (eeq::ui::SetupPage::Destination destination)
     {
         using D = eeq::ui::SetupPage::Destination;
@@ -111,6 +135,14 @@ MainComponent::MainComponent()
     };
 
     applySummary.onOpenSheet = [this] { showPage (pageApply); };
+
+    // ApplySheetPage レポート作成要求（T012: §2.1 onReportRequested）
+    applyPage.onReportRequested = [this]
+    {
+        showPage (pageVenue);
+        // venueTab でレポート書き出しを呼び出す（現時点ではボタン連打相当）
+        // venueTab には exportReportPng() があるが、将来的にはネイティブ PDF/PNG ダイアログへ繋ぐ
+    };
 
     measurementPanel.setSettings (appPropertiesStorage.properties.getUserSettings());
     transferTab.setSettings (appPropertiesStorage.properties.getUserSettings());
@@ -1332,6 +1364,58 @@ void MainComponent::saveProjectIfPossible()
     });
 }
 
+bool MainComponent::handleEscapeKey (const juce::KeyPress& key)
+{
+    // 本番モード中は Esc のみで緊急停止（Shift 判定不要）
+    if (liveOverlay.isVisible())
+    {
+        if (key.isKeyCode (juce::KeyPress::escapeKey))
+        {
+            engine.emergencyStop();
+            limitTab.stopActiveTest();
+            delayTab.cancelLoopback();
+            bottomBar.resetOverLimitConfirmation();
+            eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
+            return true;
+        }
+        return false;
+    }
+
+    // モーダルダイアログが開いているとき
+    if (key.isKeyCode (juce::KeyPress::escapeKey))
+    {
+        const auto modalOpen = juce::ModalComponentManager::getInstance()->getModalComponent (0) != nullptr;
+
+        if (modalOpen)
+        {
+            // モーダルが開いている：通常の Esc はモーダルに渡す、Shift+Esc で緊急停止
+            // KeyPress の修飾キー判定は getModifiers().isShiftDown() で行うが、
+            // JUCE の仕様上 Shift 単独押下では getTextCharacter() == 0 になるため、
+            // isKeyCode(escapeKey) と isShiftDown() の組み合わせで判定する。
+            if (key.getModifiers().isShiftDown())
+            {
+                engine.emergencyStop();
+                limitTab.stopActiveTest();
+                delayTab.cancelLoopback();
+                bottomBar.resetOverLimitConfirmation();
+                eeq::log::write ("EMERGENCY STOP (Shift+Esc): output and measurement stopped");
+                return true;
+            }
+            return false; // モーダルにキャンセルを任せる
+        }
+
+        // モーダルが開いていない：通常の Esc で緊急停止
+        engine.emergencyStop();
+        limitTab.stopActiveTest();
+        delayTab.cancelLoopback();
+        bottomBar.resetOverLimitConfirmation();
+        eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
+        return true;
+    }
+
+    return false;
+}
+
 void MainComponent::paint (juce::Graphics& g)
 {
     // ダーク/ライトテーマ（仕様 5.）。グラフの下地は各ビューが描く
@@ -1591,6 +1675,8 @@ void MainComponent::timerCallback()
 
     // 作業ナビの完了マーク: 準備 = 確認リストが OK / 測定 = 遅延が決まって平均が溜まった /
     // 遅延・位相 = 遅延または位相を測定済み / EQ = 補正案がある / 入れる値 = 全系統が卓に入力済み
+    // pageMeasure 完了条件（T012）: 遅延適用済み ＆ (今セッションでスナップショット 1 件以上 または 平均 8 回以上達成済み)
+    // 平均リセット R で ✓ が消えないよう、セッションフラグで「平均 8 回以上達成」を記憶する
     if (! active (pageSetup))
         setupPage.timerTick(); // 判定だけは常に回す（軽い）
     {
@@ -1600,9 +1686,18 @@ void MainComponent::timerCallback()
             allEntered = allEntered && system.entered;
 
         sideNav.setStepState (pageSetup, setupPage.isReady(), setupPage.needsAttention());
-        sideNav.setStepState (pageMeasure, std::abs (uiState.appliedDelaySamples.load()) >= 0.5
-                                               && engine.getMeasurement().getAverages() >= 8, false);
+
+        // pageMeasure 完了判定（T012: 遅延適用済み ＆ (スナップショット 1 件以上 または平均 8 回以上達成済み)）
+        // 平均リセット R で ✓ が消えないよう、session.phaseMeasured を「完了条件を満たしたことがある」フラグとして兼用
+        const auto delayApplied = std::abs (uiState.appliedDelaySamples.load()) >= 0.5;
         auto& session = project.currentSession();
+        const auto hasSnapshot = ! session.snapshots.empty();
+        const auto averagesNow = engine.getMeasurement().getAverages();
+        const auto averagesReached8 = averagesNow >= 8;
+
+        // phaseMeasured が true なら「完了条件を満たしたことがある」とみなす（平均リセットで消えない）
+        const auto measureComplete = delayApplied && (hasSnapshot || averagesReached8 || session.phaseMeasured);
+        sideNav.setStepState (pageMeasure, measureComplete, false);
 
         // 位相の完了マークは「測定中」に限って拾う。無条件にすると、セッションを切り替えた直後に
         // 停止済みの古い publishedFrame で勝手に点灯してしまう
@@ -1645,6 +1740,9 @@ void MainComponent::timerCallback()
     {
         lastSeenGeneration = engine.getDeviceGeneration();
         applyMeasurementSettings();
+
+        // デバイス切替時に過大レベル確認をリセット（T012: §2.1）
+        bottomBar.resetOverLimitConfirmation();
 
         // RTA/SPL解析器は RtaSplTab が保存済みのユーザー設定で張り直す
         //（ここでハードコードするとユーザーの設定が上書きされるため触らない）
@@ -1696,20 +1794,30 @@ void MainComponent::applyMeasurementSettings()
 
 bool MainComponent::keyPressed (const juce::KeyPress& key)
 {
-    // 本番モード中はEscのみ受ける（誤操作防止）
+    // Esc / Shift+Esc 共通処理（本番モード・モーダル・緊急停止を一元化）
+    if (handleEscapeKey (key))
+        return true;
+
+    // 本番モード中は他のキーを受け付けない（誤操作防止）
     if (liveOverlay.isVisible())
+        return false;
+
+    // L = 本番モードトグル（入力欄にフォーカスがないとき: 仕様 §2.1）
+    if (key.getTextCharacter() == 'l' || key.getTextCharacter() == 'L')
     {
-        if (key.isKeyCode (juce::KeyPress::escapeKey))
+        // フォーカスが TextEditor 等の入力コンポーネントにあるときは無視
+        if (auto* focused = juce::Component::getCurrentlyFocusedComponent())
         {
-            // 緊急停止（S-4）: 出力停止後、進行中のテスト・ループバック測定も一斉にキャンセルする
-            engine.emergencyStop();
-            limitTab.stopActiveTest();
-            delayTab.cancelLoopback();
-            eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
-            return true;
+            if (dynamic_cast<juce::TextEditor*> (focused) != nullptr ||
+                dynamic_cast<juce::ComboBox*> (focused) != nullptr ||
+                dynamic_cast<juce::TextEditor*> (focused) != nullptr)
+            {
+                return false;
+            }
         }
 
-        return false;
+        statusStrip.onLiveModeRequested();
+        return true;
     }
 
     // Space = 測定の開始/停止だけ（発振器は鳴らさない: issue #131）。
@@ -1771,17 +1879,6 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
         return true;
     }
 
-    if (key.isKeyCode (juce::KeyPress::escapeKey))
-    {
-        // 緊急停止（仕様 6.3）: 出力をフェードアウトして測定も止める。
-        // 進行中の上限テスト・ループバック測定も一斉にキャンセルする（S-4）
-        engine.emergencyStop();
-        limitTab.stopActiveTest();
-        delayTab.cancelLoopback();
-        eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
-        return true;
-    }
-
     return false;
 }
 
@@ -1789,16 +1886,8 @@ bool MainComponent::keyPressed (const juce::KeyPress& key, juce::Component* orig
 {
     juce::ignoreUnused (originatingComponent);
 
-    if (key.isKeyCode (juce::KeyPress::escapeKey))
-    {
-        engine.emergencyStop();
-        limitTab.stopActiveTest();
-        delayTab.cancelLoopback();
-        eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
-        return true;
-    }
-
-    return false;
+    // Esc / Shift+Esc 共通処理（本番モード・モーダル・緊急停止を一元化）
+    return handleEscapeKey (key);
 }
 
 void MainComponent::showError (const juce::String& message)

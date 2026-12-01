@@ -7,6 +7,7 @@
 #include "UiContext.h"
 #include "../DSP/DelayTracker.h"
 
+#include <functional>
 #include <memory>
 
 namespace eeq::ui
@@ -134,7 +135,8 @@ private:
     void checkIrRebuildResult();
 
     // ---- ループバック校正 ----
-    void measureLoopback();
+    void measureLoopback();          // 直結の安全確認（AlertWindow）をしてから開始する
+    void startLoopbackMeasurement(); // 確認 OK のあとの本体（コールバックから呼ぶ）
     void finishLoopbackMeasurement();
     void processLoopbackRanging();
     void updateLoopbackUi();
@@ -146,8 +148,22 @@ private:
 
     // ---- 系統比較 ----
     void updateCompare();
+    void syncCrossoverEditorFromVenue(); // venue.subCrossoverHz → 入力欄（入力中は触らない）
 
     UiContext& ctx;
+
+    // 右カラム（ループバック・系統・比較）の入れ物。1100×700 でも系統比較のラベルが
+    // 高さ 0 に潰れないよう Viewport に入れて縦スクロールできる（2026-12 リデザイン）。
+    // この宣言は、中に入れる子（メンバ）より先に行う（破棄順: 子 → コンテナ）
+    class RightColumnContent : public juce::Component
+    {
+    public:
+        std::function<void (juce::Graphics&)> paintCards;
+        void paint (juce::Graphics& g) override { if (paintCards != nullptr) paintCards (g); }
+    };
+
+    juce::Viewport rightViewport;
+    RightColumnContent rightContent;
 
     // 遅延の状態
     eeq::dsp::DelayEstimate lastEstimate;
@@ -235,14 +251,22 @@ private:
     juce::Label compareTitle, compareARowLabel, compareBRowLabel;
     juce::ComboBox compareComboA, compareComboB;
     juce::Label compareResultLabel, compareTowerLabel, comparePolarityLabel, compareCrossoverLabel;
+    juce::Label compareUseLabel;             // 用途（強調1行表示の文言を切替）
+    juce::ComboBox compareUseCombo;          // サブ×メイン / ディレイタワー / ステージ中音
+    juce::Label compareCrossoverEditorLabel; // クロスオーバー周波数の入力欄
+    juce::TextEditor compareCrossoverEditor; // venue.subCrossoverHz と双方向同期
     juce::Label compareFineLabel;
     juce::TextButton compareRecordButton;
-    std::vector<juce::Rectangle<int>> cardRects; // セクションのカード（paint が描く）
+    std::vector<juce::Rectangle<int>> cardRects;      // 左カラムのカード（paint が描く）
+    std::vector<juce::Rectangle<int>> rightCardRects; // 右カラムのカード（rightContent が描く）
     juce::Rectangle<int> irPlotArea;
     const void* lastIrFramePointer = nullptr; // 最後に IR を作った結果（新しい結果が出たら作り直す） // 提案を「入れる値」へ記録（2026-11 リデザイン）
     // 直近の提案（記録ボタン用）
     juce::String proposalDelaySystem, proposalPolaritySystem, proposalNote;
     double proposalDelayMs = 0.0;
+    juce::String proposalDelaySystem2; // 基準 A 側も遅らせる割当（assignDelays が changesA を返したとき）
+    double proposalDelayMs2 = 0.0;
+    bool proposalDelay2Valid = false;
     bool proposalValid = false, proposalPolarityValid = false, proposalInvert = false;
     juce::Slider compareFineSlider;
 

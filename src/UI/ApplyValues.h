@@ -59,6 +59,7 @@ public:
 
     std::function<void()> onGoToDelay;
     std::function<void()> onGoToEq;
+    std::function<void()> onReportRequested; // レポート作成 (PDF/PNG) ボタン押下時
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -73,7 +74,7 @@ private:
     juce::Viewport viewport;
     juce::Component content;
     std::vector<std::unique_ptr<SystemCard>> cards;
-    juce::TextButton addSystemButton, exportButton, copyButton;
+    juce::TextButton addSystemButton, exportButton, copyButton, reportButton;
     juce::String lastSignature;
 };
 

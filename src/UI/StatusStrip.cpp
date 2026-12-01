@@ -7,6 +7,7 @@
 #include "Theme.h"
 
 #include "../Core/Acoustics.h"
+#include "../Core/SystemCorrection.h"
 
 #include <cmath>
 #include <limits>
@@ -64,57 +65,43 @@ void StatusStrip::update()
     const auto rate = engine.getCurrentSampleRate();
     const auto deviceOpen = rate > 0.0 && engine.getSelectedInputDeviceName().isNotEmpty();
 
-    // 入出力
+    // クリップ（起きたときだけ出す） - Tier 1: 絶対に消さない
+    if (engine.getRefMeter().clip.load() || engine.getMeasMeter().clip.load())
     {
-        Pill p { strings::statusIo, {}, Tone::neutral, Target::setup };
-        if (! deviceOpen)
-        {
-            p.value = strings::noDeviceInfo;
-            p.tone = Tone::danger;
-        }
-        else
-        {
-            p.value = juce::String (rate / 1000.0, rate == std::floor (rate / 1000.0) * 1000.0 ? 0 : 1) + " kHz · "
-                    + juce::String (engine.getCurrentBufferSize());
-        }
-        p.priority = 3;
-        next.push_back (p);
+        Pill p { strings::statusInput, strings::inputMeterClipLabel, Tone::danger, Target::setup };
+        p.priority = -1;
+        p.isTier1 = true;
+        next.insert (next.begin(), p);
     }
 
-    // クロック（入出力が別デバイスなら、ドリフトを補正しているか）
-    {
-        Pill p { strings::statusClock, {}, Tone::ok, Target::setup };
-        const auto sameDevice = engine.getSelectedInputDeviceName() == engine.getSelectedOutputDeviceName();
-        const auto compensating = measurement.getCompensatedDriftPpm();
-
-        if (sameDevice)
-            p.value = strings::statusClockSame;
-        else if (compensating != 0.0f)
-        {
-            p.value = strings::statusClockCompensating + (compensating > 0 ? "+" : "")
-                    + juce::String (juce::roundToInt (compensating)) + " ppm";
-            p.tone = Tone::accent;
-        }
-        else
-        {
-            p.value = strings::statusClockSeparate;
-            p.tone = Tone::neutral;
-        }
-        p.priority = 5;
-        next.push_back (p);
-    }
-
-    // 出力
+    // 出力 ON - Tier 1: 絶対に消さない（ソース名＋dBFS＋ch、onDanger 文字）
     {
         Pill p { strings::statusOutput, {}, Tone::neutral, Target::measure };
         if (engine.isNoiseAudible())
         {
-            p.value = juce::String (u8"● ON  ") + juce::String (engine.getNoiseLevelDb(), 1) + " dBFS";
-            p.tone = Tone::danger;
+            using Source = eeq::audio::AudioEngine::ExcitationSource;
+            juce::String name;
+            switch (engine.getExcitationSource())
+            {
+                case Source::sweep:       name = strings::excitationSweep; break;
+                case Source::wavFile:     name = strings::excitationWav; break;
+                case Source::external:    name = strings::excitationExternal; break;
+                case Source::tone1k:      name = strings::excitationCalTone; break;
+                case Source::bandNoise1k: name = strings::excitationCalBandNoise; break;
+                case Source::pinkNoise:
+                default:                  name = strings::excitationPinkNoise; break;
+            }
+            // ch 情報を追加（出力チャンネルは AudioEngine から取得）
+            const auto outCh = engine.getOutputChannel(); // 実装に合わせて調整
+            p.value = juce::String (u8"● ON  ") + juce::String (engine.getNoiseLevelDb(), 1) + " dBFS  " + name
+                    + (outCh >= 0 ? " ch" + juce::String (outCh + 1) : juce::String());
+            p.tone = Tone::danger; // 赤背景
+            p.isTier1 = true;
         }
         else
         {
             p.value = "OFF";
+            p.tone = Tone::neutral;
         }
         p.priority = 0;
         next.push_back (p);
@@ -157,17 +144,36 @@ void StatusStrip::update()
         next.push_back (p);
     }
 
-    // ループバック補正
+    // ループバック補正 - ctx.correction.matches(latestFrame) を確認し、失効時は「⚠ 補正要再測」
     {
         Pill p { strings::statusCorrection, {}, Tone::neutral, Target::setup };
         const auto on = ctx.correction.isActive() && ctx.state.loopbackEnabled.load();
-        p.value = on ? strings::statusOn : strings::statusNone;
-        p.tone = on ? Tone::ok : Tone::neutral;
+
+        // 最新フレームとの整合性チェック
+        const auto latestFrame = ctx.latestDisplayFrame();
+        const bool matches = latestFrame != nullptr && ctx.correction.matches (*latestFrame);
+
+        if (on && matches)
+        {
+            p.value = strings::statusOn;
+            p.tone = Tone::ok;
+        }
+        else if (on && ! matches)
+        {
+            p.value = juce::String (u8"⚠ ") + strings::statusCorrectionStale; // "補正要再測"
+            p.tone = Tone::warn;
+            p.isTier1 = true; // 失効時は Tier 1 扱い
+        }
+        else
+        {
+            p.value = strings::statusNone;
+            p.tone = Tone::neutral;
+        }
         p.priority = 6;
         next.push_back (p);
     }
 
-    // マイク補正（読み込んでいるファイルを常に見せる: ロードマップ B-5）
+    // マイク補正
     {
         Pill p { strings::statusMic, {}, Tone::neutral, Target::setup };
         if (ctx.state.micCalibration != nullptr)
@@ -185,22 +191,63 @@ void StatusStrip::update()
         next.push_back (p);
     }
 
-    // SPL 校正
+    // SPL 校正 - 未校正時は「⚠ SPL未校正」と文字明記
     {
         Pill p { strings::statusCalibration, {}, Tone::neutral, Target::setup };
         const auto calibrated = std::abs (ctx.settings.getDoubleValue ("splCalibrationOffsetDb", 0.0)) > 1.0e-6;
-        p.value = calibrated ? strings::statusDone : strings::statusNotYet;
-        p.tone = calibrated ? Tone::ok : Tone::neutral;
+        if (calibrated)
+        {
+            p.value = strings::statusDone;
+            p.tone = Tone::ok;
+        }
+        else
+        {
+            p.value = juce::String (u8"⚠ ") + strings::statusNotCalibrated; // "SPL未校正"
+            p.tone = Tone::warn;
+            p.isTier1 = true; // 未校正は Tier 1 扱い
+        }
         p.priority = 7;
         next.push_back (p);
     }
 
-    // クリップ（起きたときだけ出す）
-    if (engine.getRefMeter().clip.load() || engine.getMeasMeter().clip.load())
+    // 入出力
     {
-        Pill p { strings::statusInput, strings::inputMeterClipLabel, Tone::danger, Target::setup };
-        p.priority = -1;
-        next.insert (next.begin(), p);
+        Pill p { strings::statusIo, {}, Tone::neutral, Target::setup };
+        if (! deviceOpen)
+        {
+            p.value = strings::noDeviceInfo;
+            p.tone = Tone::danger;
+        }
+        else
+        {
+            p.value = juce::String (rate / 1000.0, rate == std::floor (rate / 1000.0) * 1000.0 ? 0 : 1) + " kHz · "
+                    + juce::String (engine.getCurrentBufferSize());
+        }
+        p.priority = 3;
+        next.push_back (p);
+    }
+
+    // クロック
+    {
+        Pill p { strings::statusClock, {}, Tone::ok, Target::setup };
+        const auto sameDevice = engine.getSelectedInputDeviceName() == engine.getSelectedOutputDeviceName();
+        const auto compensating = measurement.getCompensatedDriftPpm();
+
+        if (sameDevice)
+            p.value = strings::statusClockSame;
+        else if (compensating != 0.0f)
+        {
+            p.value = strings::statusClockCompensating + (compensating > 0 ? "+" : "")
+                    + juce::String (juce::roundToInt (compensating)) + " ppm";
+            p.tone = Tone::accent;
+        }
+        else
+        {
+            p.value = strings::statusClockSeparate;
+            p.tone = Tone::neutral;
+        }
+        p.priority = 5;
+        next.push_back (p);
     }
 
     auto& venue = ctx.project.currentVenue();
@@ -210,7 +257,7 @@ void StatusStrip::update()
 
     juce::String signature = newVenue + "|" + newSystem;
     for (const auto& p : next)
-        signature << "|" << p.value << (int) p.tone;
+        signature << "|" << p.value << (int) p.tone << (p.isTier1 ? 1 : 0);
 
     if (signature != lastSignature)
     {
@@ -237,7 +284,7 @@ void StatusStrip::resized()
     refMeter.setBounds (area.removeFromRight (meterWidth).withSizeKeepingCentre (meterWidth, 26));
     area.removeFromRight (14);
 
-    contextArea = area.removeFromLeft (juce::jlimit (140, 260, area.getWidth() / 4));
+    contextArea = area.removeFromLeft (juce::jlimit (160, 300, area.getWidth() / 4));
     area.removeFromLeft (10);
     pillArea = area;
     layoutPills();
@@ -245,14 +292,14 @@ void StatusStrip::resized()
 
 void StatusStrip::layoutPills()
 {
-    // 幅に収まるまで優先度の低い項目から隠す
-    const juce::Font titleFont (juce::FontOptions (10.5f));
-    const juce::Font valueFont (juce::FontOptions (13.0f));
+    // 幅に収まるまで優先度の低い項目から隠す（Tier 1 は絶対に隠さない）
+    const juce::Font titleFont (juce::FontOptions (11.0f));
+    const juce::Font valueFont (juce::FontOptions (13.5f));
 
     auto widthOf = [&] (const Pill& p)
     {
         return (int) std::ceil (juce::jmax (juce::GlyphArrangement::getStringWidth (titleFont, p.title),
-                                            juce::GlyphArrangement::getStringWidth (valueFont, p.value))) + 20;
+                                            juce::GlyphArrangement::getStringWidth (valueFont, p.value))) + 24;
     };
 
     std::vector<int> visible;
@@ -269,8 +316,19 @@ void StatusStrip::layoutPills()
 
     while (! visible.empty() && totalWidth() > pillArea.getWidth())
     {
+        // Tier 1 (isTier1) は除外して最も優先度の低いものを探す
         auto worst = std::max_element (visible.begin(), visible.end(), [&] (int a, int b)
-                                       { return pills[(size_t) a].priority < pills[(size_t) b].priority; });
+        {
+            const auto& pa = pills[(size_t) a];
+            const auto& pb = pills[(size_t) b];
+            if (pa.isTier1 != pb.isTier1)
+                return pa.isTier1; // Tier 1 でない方が「より悪い（消せる）」
+            return pa.priority < pb.priority;
+        });
+
+        if (worst == visible.end() || pills[(size_t) *worst].isTier1)
+            break; // すべて Tier 1 ならこれ以上削れない
+
         visible.erase (worst);
     }
 
@@ -282,7 +340,7 @@ void StatusStrip::layoutPills()
     {
         auto& p = pills[(size_t) i];
         const auto w = widthOf (p);
-        p.bounds = { x, pillArea.getCentreY() - 18, w, 36 };
+        p.bounds = { x, pillArea.getCentreY() - 20, w, 40 };
         x += w + 6;
     }
 }
@@ -298,16 +356,31 @@ void StatusStrip::paint (juce::Graphics& g)
     g.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)).withExtraKerningFactor (0.08f));
     g.drawText ("EASY EQ", brandArea, juce::Justification::centredLeft);
 
-    // 会場 › 系統
+    // 会場 › 系統（クリック可能）
     {
         auto r = contextArea;
+        // contextArea 高さ 56px に 2 行収めるためフォントサイズを少し下げ、
+        // singleLine=true であふれをクリッピングする
+        const float venueFontSize = 10.5f;
+        const float systemFontSize = 12.5f;
+        const int topPadding = 4;
+        const int bottomPadding = 4;
+        const int lineGap = 2;
+
+        auto topHalf = r.removeFromTop (r.getHeight() / 2);
+        auto bottomHalf = r;
+
         g.setColour (theme::get (theme::ColourId::textDim));
-        g.setFont (juce::Font (juce::FontOptions (10.5f)));
+        g.setFont (juce::Font (juce::FontOptions (venueFontSize)));
         g.drawText (venueName.isNotEmpty() ? venueName : juce::String (strings::statusNoVenue),
-                    r.removeFromTop (getHeight() / 2).withTrimmedTop (6), juce::Justification::bottomLeft, true);
+                    topHalf.withTrimmedTop (topPadding).withTrimmedBottom (lineGap),
+                    juce::Justification::bottomLeft, true); // singleLine = true
+
         g.setColour (theme::get (theme::ColourId::text));
-        g.setFont (juce::Font (juce::FontOptions (13.5f, juce::Font::bold)));
-        g.drawText (strings::statusSystemPrefix + systemName, r.withTrimmedBottom (6), juce::Justification::topLeft, true);
+        g.setFont (juce::Font (juce::FontOptions (systemFontSize, juce::Font::bold)));
+        g.drawText (strings::statusSystemPrefix + systemName,
+                    bottomHalf.withTrimmedBottom (bottomPadding).withTrimmedTop (lineGap),
+                    juce::Justification::topLeft, true); // singleLine = true
     }
 
     for (const auto& p : pills)
@@ -326,12 +399,21 @@ void StatusStrip::paint (juce::Graphics& g)
             g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f);
         }
 
-        auto inner = p.bounds.reduced (10, 3);
+        auto inner = p.bounds.reduced (12, 3);
         g.setColour (theme::get (theme::ColourId::textDim));
-        g.setFont (juce::Font (juce::FontOptions (10.5f)));
-        g.drawText (p.title, inner.removeFromTop (14), juce::Justification::bottomLeft);
-        g.setColour (p.tone == Tone::neutral ? theme::get (theme::ColourId::text) : colour);
-        g.setFont (juce::Font (juce::FontOptions (13.0f)));
+        g.setFont (juce::Font (juce::FontOptions (11.0f)));
+        g.drawText (p.title, inner.removeFromTop (16), juce::Justification::bottomLeft);
+
+        // 出力 ON のときは onDanger 色（白）で文字を描く
+        if (p.tone == Tone::danger && p.title == strings::statusOutput)
+        {
+            g.setColour (theme::get (theme::ColourId::onDanger));
+        }
+        else
+        {
+            g.setColour (p.tone == Tone::neutral ? theme::get (theme::ColourId::text) : colour);
+        }
+        g.setFont (juce::Font (juce::FontOptions (13.5f)));
         g.drawText (p.value, inner, juce::Justification::centredLeft);
     }
 }
@@ -339,17 +421,27 @@ void StatusStrip::paint (juce::Graphics& g)
 void StatusStrip::mouseMove (const juce::MouseEvent& event)
 {
     bool overPill = false;
+    bool overContext = contextArea.contains (event.getPosition());
+
     for (const auto& p : pills)
         if (p.bounds.contains (event.getPosition()) && p.target != Target::none)
             overPill = true;
 
-    setMouseCursor (overPill ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    setMouseCursor ((overPill || overContext) ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
 }
 
 void StatusStrip::mouseUp (const juce::MouseEvent& event)
 {
     if (event.mouseWasDraggedSinceMouseDown())
         return;
+
+    // 会場・系統エリアクリック
+    if (contextArea.contains (event.getPosition()))
+    {
+        if (onSystemSwitchRequested)
+            onSystemSwitchRequested();
+        return;
+    }
 
     for (const auto& p : pills)
         if (p.bounds.contains (event.getPosition()) && p.target != Target::none && onNavigate)

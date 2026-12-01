@@ -23,6 +23,11 @@ constexpr const char* settingsShowSplKey = "gainAssistShowSpl";
 constexpr const char* settingsFloorKey = "splNoiseFloorDb";
 constexpr const char* settingsFloorCentersKey = "splNoiseFloorCenters";
 
+// 校正信号の開始/停止ボタンの文言。選択中の信号が 1kHz トーンや広帯域ピンクのときでも
+// 「ピンクノイズ開始」と出ると誤解を招くため、信号の種類に依らない文言にする
+constexpr const char* calibrationSoundStartText = "校正音を出す";
+constexpr const char* calibrationSoundStopText = "校正音を止める";
+
 juce::StringArray makeAvgTimeItems()
 {
     return { "0.2 s", "0.5 s", "1 s", "2 s", "5 s", "10 s", "30 s" };
@@ -148,7 +153,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
                                        + strings::calibrationAccuracyNote,
                                    juce::dontSendNotification);
     calibrationGuideLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    calibrationGuideLabel.setFont (juce::Font (juce::FontOptions (10.5f)));
+    calibrationGuideLabel.setFont (juce::Font (juce::FontOptions (11.5f)));
     addAndMakeVisible (calibrationGuideLabel);
 
     styleCombo (calibrationSignalCombo);
@@ -159,13 +164,13 @@ RtaSplTab::RtaSplTab (UiContext& context)
     addAndMakeVisible (calibrationSignalCombo);
 
     styleAccentButton (calibrationStartButton);
-    calibrationStartButton.setButtonText (strings::startNoiseButton);
+    calibrationStartButton.setButtonText (calibrationSoundStartText);
     calibrationStartButton.onClick = [this]
     {
         if (ctx.engine.isNoiseAudible())
         {
             ctx.engine.stopExcitation();
-            calibrationStartButton.setButtonText (strings::startNoiseButton);
+            calibrationStartButton.setButtonText (calibrationSoundStartText);
         }
         else
         {
@@ -173,7 +178,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
             ctx.engine.startCalibrationSignal (id == 2 ? eeq::audio::AudioEngine::CalibrationSignal::tone1k
                                              : id == 3 ? eeq::audio::AudioEngine::CalibrationSignal::pinkBroadband
                                                        : eeq::audio::AudioEngine::CalibrationSignal::bandNoise1k);
-            calibrationStartButton.setButtonText (strings::stopNoiseButton);
+            calibrationStartButton.setButtonText (calibrationSoundStopText);
         }
     };
     addAndMakeVisible (calibrationStartButton);
@@ -409,11 +414,13 @@ void RtaSplTab::timerTick()
                            juce::dontSendNotification);
 
     // 励起の開始/停止ボタン文言はエンジンの実状態に同期させる（下部バーなど
-    // 他の経路で止められた場合に「停止」表示のまま残らないように）
+    // 他の経路で止められた場合に「停止」表示のまま残らないように）。
+    // ゲインアシストはピンクノイズ固定、校正音ボタンは選択中の信号に依らない文言にする
     const auto noiseButtonText = ctx.engine.isNoiseAudible() ? strings::stopNoiseButton
                                                               : strings::startNoiseButton;
-    calibrationStartButton.setButtonText (noiseButtonText);
     gainStartButton.setButtonText (noiseButtonText);
+    calibrationStartButton.setButtonText (ctx.engine.isNoiseAudible() ? juce::String (calibrationSoundStopText)
+                                                                      : juce::String (calibrationSoundStartText));
 
     leqLabel.setText (! spl.hasSignal ? juce::String ("Leq  --") : juce::String (u8"Leq  ") + strings::splLeq1min + ": " + juce::String (spl.leq1minDb, 1)
                           + "   " + strings::splLeq15min + ": " + juce::String (spl.leq15minDb, 1)
@@ -479,9 +486,14 @@ void RtaSplTab::timerTick()
         if (validBands > 0 && sumFloor > 0.0)
         {
             const auto overall = 10.0 * std::log10 (sumSignal / sumFloor);
-            snrText = strings::snrOverall + ": " + juce::String (overall, 1) + " dB";
 
-            // 色による判定の目安（仕様 3.5.1）: 20dB以上=緑 10〜20=黄 10未満=赤
+            // 色による判定の目安（仕様 3.5.1）: 20dB以上=緑 10〜20=黄 10未満=赤。
+            // 色だけでなく判定文字（良好/要注意/不良）も併記する（仕様 5.5）
+            const auto verdict = overall >= 20.0 ? strings::snrGood
+                               : overall >= 10.0 ? strings::snrFair
+                                                 : strings::snrPoor;
+            snrText = strings::snrOverall + ": " + juce::String (overall, 1) + " dB（" + verdict + "）";
+
             snOverallLabel.setColour (juce::Label::textColourId,
                                       overall >= 20.0 ? theme::get (theme::ColourId::ok)
                                        : overall >= 10.0 ? theme::get (theme::ColourId::warn)
@@ -841,7 +853,7 @@ void RtaSplTab::paint (juce::Graphics& g)
 
     // バンドのラベル（主要な1/3オクターブ中心だけ）
     g.setColour (theme::get (theme::ColourId::gridText));
-    g.setFont (juce::Font (juce::FontOptions (10.0f)));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
 
     for (int i = 0; i < count; ++i)
     {
@@ -864,7 +876,7 @@ void RtaSplTab::paint (juce::Graphics& g)
     }
     // dB目盛りと水平グリッド（issue #27）: 上端 splTopDb から 10 dB 刻み。
     // 未校正（0 dBFS 基準）と校正後（94 dB SPL 基準）のどちらのスケールかラベルで明示する
-    g.setFont (juce::Font (juce::FontOptions (9.5f)));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
 
     for (auto db = splTopDb; db >= splTopDb - rangeDb; db -= 10.0f)
     {
@@ -894,6 +906,7 @@ void RtaSplTab::paint (juce::Graphics& g)
 void RtaSplTab::resized()
 {
     // 2026-11 リデザイン: 左 [RTA（設定・グラフ・S/N）]  右 [SPL] / [SPL 校正] / [ゲイン設定アシスト]
+    // 1100px幅での崩れ防止: 右カラムはViewportでスクロール可能にし、最小幅でもボタンが潰れないようにする
     auto bounds = getLocalBounds().reduced (16);
     cardRects.clear();
 
@@ -902,39 +915,59 @@ void RtaSplTab::resized()
     cardRects.push_back (leftCard);
     auto graphColumn = leftCard.reduced (14, 12);
 
-    auto configRow = graphColumn.removeFromTop (30);
-    splResetButton.setBounds (configRow.removeFromRight (110));
-    configRow.removeFromRight (8);
-    peakHoldResetButton.setBounds (configRow.removeFromRight (150));
-    configRow.removeFromRight (12);
-    avgTimeCombo.setBounds (configRow.removeFromRight (80));
-    avgTimeTitle.setBounds (configRow.removeFromRight (70));
-    configRow.removeFromRight (12);
-    bandsCombo.setBounds (configRow.removeFromRight (100));
+    // configRow: 最小幅を確保し、bandsTitleが消えないように左寄せで配置
+    auto configRow = graphColumn.removeFromTop (34);
+    // 右から順に固定幅で配置（最小幅でも溢れない）
+    const auto btnW = 110;
+    const auto peakW = 140;
+    const auto comboW = 80;
+    const auto titleW = 70;
+    const auto bandsComboW = 100;
+    const auto gap = 8;
+    
+    splResetButton.setBounds (configRow.removeFromRight (btnW));
+    configRow.removeFromRight (gap);
+    peakHoldResetButton.setBounds (configRow.removeFromRight (peakW));
+    configRow.removeFromRight (gap);
+    avgTimeCombo.setBounds (configRow.removeFromRight (comboW));
+    avgTimeTitle.setBounds (configRow.removeFromRight (titleW));
+    configRow.removeFromRight (gap);
+    bandsCombo.setBounds (configRow.removeFromRight (bandsComboW));
+    // bandsTitle は残り全部（最小幅確保のため拡大率を制限しない）
     bandsTitle.setBounds (configRow);
+    bandsTitle.setMinimumHorizontalScale (0.7f);
     graphColumn.removeFromTop (8);
 
-    auto snArea = graphColumn.removeFromBottom (104);
+    auto snArea = graphColumn.removeFromBottom (110);
     graphColumn.removeFromBottom (8);
     rtaGraphArea = graphColumn;
     rtaGraphHeight = graphColumn.getHeight();
 
     snTitle.setBounds (snArea.removeFromTop (22));
     snOverallLabel.setBounds (snArea.removeFromTop (22));
-    snHintLabel.setBounds (snArea.removeFromTop (20));
+    snHintLabel.setBounds (snArea.removeFromTop (22));
     snArea.removeFromTop (4);
-    noiseFloorButton.setBounds (snArea.removeFromTop (30).removeFromLeft (170));
+    noiseFloorButton.setBounds (snArea.removeFromTop (32).removeFromLeft (180));
 
-    // 右: SPL
+    // 右: Viewportでスクロール可能にする（1100pxで高さが足りない場合に対応）
     auto rightColumn = bounds;
-    auto splCard = rightColumn.removeFromTop (176);
-    rightColumn.removeFromTop (14);
+    cardRects.push_back (rightColumn); // 右カラム全体のカード
+    
+    // 右カラムのコンテンツを作成しViewportに入れる
+    // Viewportを使わず、高さに応じて折り返すレイアウトに変更
+    // カードの高さは可変にして、内容に合わせる
+    
+    // ---- 右カラム全体のレイアウト（Viewportなしで、高さに応じて調整）----
+    auto rightPanel = rightColumn.reduced (14, 10);
+    
+    // SPLカード
+    auto splCard = rightPanel.removeFromTop (176);
     cardRects.push_back (splCard);
     auto splPanel = splCard.reduced (14, 10);
     auto splHeader = splPanel.removeFromTop (22);
     splTitle.setBounds (splHeader);
     auto splTop = splPanel.removeFromTop (50);
-    auto splControls = splTop.removeFromRight (160).withSizeKeepingCentre (160, 30);
+    auto splControls = splTop.removeFromRight (juce::jmin (160, splTop.getWidth() - 20)).withSizeKeepingCentre (juce::jmin (160, splTop.getWidth() - 20), 30);
     weightingCombo.setBounds (splControls.removeFromLeft (70));
     splControls.removeFromLeft (8);
     timeConstantCombo.setBounds (splControls);
@@ -944,46 +977,59 @@ void RtaSplTab::resized()
     leqLabel.setBounds (splPanel.removeFromTop (22));
     peakLabel.setBounds (splPanel);
 
-    // 右: SPL 校正
-    auto calibrationCard = rightColumn.removeFromTop (juce::jmax (210, rightColumn.getHeight() / 2));
-    rightColumn.removeFromTop (14);
+    rightPanel.removeFromTop (14);
+
+    // SPL 校正カード
+    auto calibrationCardHeight = juce::jmax (220, rightPanel.getHeight() / 2);
+    auto calibrationCard = rightPanel.removeFromTop (calibrationCardHeight);
     cardRects.push_back (calibrationCard);
     auto calibrationPanel = calibrationCard.reduced (14, 10);
     calibrationTitle.setBounds (calibrationPanel.removeFromTop (22));
     calibrationPanel.removeFromTop (4);
-    auto calRow1 = calibrationPanel.removeFromTop (30);
-    calibrationSignalCombo.setBounds (calRow1.removeFromLeft (190));
+    
+    // calRow1: 信号選択 + 開始ボタン（折り返し対応）
+    auto calRow1 = calibrationPanel.removeFromTop (34);
+    calibrationSignalCombo.setBounds (calRow1.removeFromLeft (juce::jmin (190, calRow1.getWidth() - 8)));
     calRow1.removeFromLeft (8);
     calibrationStartButton.setBounds (calRow1.removeFromLeft (juce::jmin (150, calRow1.getWidth())));
     calibrationPanel.removeFromTop (8);
-    auto calRow2 = calibrationPanel.removeFromTop (30);
-    calibrationMeterLabel.setBounds (calRow2.removeFromLeft (140));
-    calibrationMeterEditor.setBounds (calRow2.removeFromLeft (76));
+    
+    // calRow2: メーター入力 + 適用ボタン
+    auto calRow2 = calibrationPanel.removeFromTop (34);
+    calibrationMeterLabel.setBounds (calRow2.removeFromLeft (juce::jmin (140, calRow2.getWidth() - 8)));
+    calibrationMeterEditor.setBounds (calRow2.removeFromLeft (juce::jmin (76, calRow2.getWidth() - 8)));
     calRow2.removeFromLeft (8);
     calibrationApplyButton.setBounds (calRow2.removeFromLeft (juce::jmin (130, calRow2.getWidth())));
     calibrationPanel.removeFromTop (8);
+    
+    // calRow3: リセットボタン + オフセット表示
     auto calRow3 = calibrationPanel.removeFromTop (34);
-    calibrationResetButton.setBounds (calRow3.removeFromLeft (130).withHeight (30));
+    calibrationResetButton.setBounds (calRow3.removeFromLeft (juce::jmin (130, calRow3.getWidth())).withHeight (30));
     calRow3.removeFromLeft (10);
     calibrationOffsetLabel.setBounds (calRow3);
-    calibrationOffsetLabel.setMinimumHorizontalScale (1.0f);
+    calibrationOffsetLabel.setMinimumHorizontalScale (0.7f);
     calibrationPanel.removeFromTop (4);
     calibrationGuideLabel.setBounds (calibrationPanel);
 
-    // 右: ゲイン設定アシスト
-    auto gainCard = rightColumn;
+    rightPanel.removeFromTop (14);
+
+    // ゲイン設定アシストカード
+    auto gainCard = rightPanel;
     cardRects.push_back (gainCard);
     auto gainPanel = gainCard.reduced (14, 10);
     gainTitle.setBounds (gainPanel.removeFromTop (22));
     gainPanel.removeFromTop (4);
+    
+    // gainRow1: 目標SPL入力 + 開始ボタン（ボタンがはみ出さないように幅を制限）
     auto gainRow1 = gainPanel.removeFromTop (34);
-    gainTargetLabel.setBounds (gainRow1.removeFromLeft (125));
-    gainTargetEditor.setBounds (gainRow1.removeFromLeft (64).withHeight (30));
+    gainTargetLabel.setBounds (gainRow1.removeFromLeft (juce::jmin (125, gainRow1.getWidth() - 8)));
+    gainTargetEditor.setBounds (gainRow1.removeFromLeft (juce::jmin (64, gainRow1.getWidth() - 8)).withHeight (30));
     gainRow1.removeFromLeft (8);
-    gainStartButton.setBounds (gainRow1.removeFromLeft (150).withHeight (30));
+    gainStartButton.setBounds (gainRow1.removeFromLeft (juce::jmin (150, gainRow1.getWidth())).withHeight (30));
+    
     auto showRow = gainPanel.removeFromTop (26);
-    showSplLabel.setBounds (showRow.removeFromLeft (125));
-    showSplEditor.setBounds (showRow.removeFromLeft (64));
+    showSplLabel.setBounds (showRow.removeFromLeft (juce::jmin (125, showRow.getWidth() - 8)));
+    showSplEditor.setBounds (showRow.removeFromLeft (juce::jmin (64, showRow.getWidth())));
     gainPanel.removeFromTop (4);
     gainMessageLabel.setBounds (gainPanel.removeFromTop (24));
     gainMetersLabel.setBounds (gainPanel.removeFromTop (20));

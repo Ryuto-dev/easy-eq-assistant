@@ -41,7 +41,7 @@ public:
     void resized() override;
 
 private:
-    // 長押し専用ボタン（誤操作防止: 仕様 5.4）
+    // 長押し専用ボタン（誤操作防止: 仕様 5.4）。押下中は背景が左→右へ塗りつぶされる
     class LongPressButton : public juce::TextButton,
                             private juce::Timer
     {
@@ -52,10 +52,15 @@ private:
         void mouseDown (const juce::MouseEvent&) override
         {
             pressStart = juce::Time::getMillisecondCounter();
-            startTimerHz (10);
+            startTimerHz (30);
+            repaint();
         }
 
-        void mouseUp (const juce::MouseEvent&) override { stopTimer(); }
+        void mouseUp (const juce::MouseEvent&) override
+        {
+            stopTimer();
+            repaint();
+        }
 
         void timerCallback() override
         {
@@ -64,6 +69,8 @@ private:
                 stopTimer();
                 return;
             }
+
+            repaint();
 
             if (juce::Time::getMillisecondCounter() - pressStart >= (juce::uint32) pressMs)
             {
@@ -74,6 +81,22 @@ private:
             }
         }
 
+        /** 長押しの進捗を背景の左→右の塗りつぶしで見せる（仕様 §4） */
+        void paintButton (juce::Graphics& g, bool isOver, bool isDown) override
+        {
+            juce::TextButton::paintButton (g, isOver, isDown);
+
+            if (isMouseButtonDown())
+            {
+                const auto progress = juce::jlimit (0.0f, 1.0f,
+                    (float) (juce::Time::getMillisecondCounter() - pressStart)
+                        / (float) juce::jmax (1, pressMs));
+                const auto area = getLocalBounds().toFloat().reduced (3.0f);
+                g.setColour (findColour (juce::TextButton::textColourOffId).withAlpha (0.45f));
+                g.fillRoundedRectangle (area.withWidth (area.getWidth() * progress), area.getHeight() * 0.5f);
+            }
+        }
+
     private:
         juce::uint32 pressStart = 0;
     };
@@ -81,8 +104,12 @@ private:
     void paintHistory (juce::Graphics& g, const juce::Rectangle<float>& area, juce::Colour frameColour);
     void paintWaterfall (juce::Graphics& g, const juce::Rectangle<float>& area);
     void paintRta (juce::Graphics& g, const juce::Rectangle<float>& area);
-    /** ウォーターフォールの中段グラフ領域（paint と push で共有） */
+    /** 履歴グラフの中段領域（paint と push で共有） */
     juce::Rectangle<float> graphArea() const;
+    /** SPL 推移（60分）のプロット領域。ウォーターフォール ON 時は上半分（仕様 5.4.1） */
+    juce::Rectangle<float> historyPlotArea() const;
+    /** ウォーターフォールのプロット領域（横軸=時間・縦軸=対数周波数）。OFF 時は空 */
+    juce::Rectangle<float> waterfallPlotArea() const;
     /** 新しい列をオフスクリーン画像へ積む（0.5秒ごと。issue #24） */
     void pushWaterfallColumn();
 
@@ -90,6 +117,10 @@ private:
 
     LongPressButton exitButton;
     juce::TextButton waterfallButton;
+    // 仕様 §4: ヘッダーから SPL の時定数（Fast/Slow）・重み付け（A/C/Z）を直接切り替える
+    juce::ComboBox timeConstantCombo, weightingCombo;
+    // しきい値コンボの誤タッチ防止ロック（既定ロック。トグルを押した時だけ編集できる）
+    juce::ToggleButton thresholdLockToggle;
     juce::Label splLabel, leqLabel, peakLabel, sessionLabel, hintLabel;
 
     // 直近60分のSPL推移（1秒間隔）
@@ -124,11 +155,21 @@ private:
     int yellowThresholdDb = 105; // これ以上で赤（上限）
     juce::PropertiesFile* settings = nullptr;
     juce::ComboBox warnThresholdCombo, limitThresholdCombo;
-    juce::Label warnThresholdTitle, limitThresholdTitle, outputBadge;
+    juce::Label warnThresholdTitle, limitThresholdTitle;
+    // 出力中バッジ（issue #141 / 仕様 §4）: 赤地＋白文字を TextButton で直接保持し、
+    // テーマ再適用（restyleTree）でも黒くならないようにする。クリックで即時停止できる
+    juce::TextButton outputBadge;
     void applyThresholdsFromCombos();
+    /** Fast/Slow・A/C/Z コンボ → SPL 解析器へ反映（設定にも保存） */
+    void applyTimeConstantFromCombo();
+    void applyWeightingFromCombo();
+    /** 解析器の現在値をコンボへ同期（本番モード開始時など） */
+    void syncAnalyzerControls();
+    /** しきい値コンボの有効/無効をロックトグルへ反映 */
+    void updateThresholdLockState();
 
     // 2026-11 リデザインのレイアウト（resized で決め、paint が使う）
-    juce::Rectangle<int> headerArea, numberArea, meterArea, tilesArea, historyArea, rtaArea, footerArea;
+    juce::Rectangle<int> headerArea, noticeArea, numberArea, meterArea, tilesArea, historyArea, rtaArea, footerArea;
     eeq::dsp::RtaSplAnalyzer::SplSnapshot latestSpl;
     juce::String unitText;
     bool calibrated = false;

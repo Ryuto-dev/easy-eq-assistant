@@ -11,8 +11,11 @@ namespace eeq::ui
 
 // スタイル適用済みの目印（再スタイル用）。テーマ切替時にこの目印を持つ
 // ウィジェットへ style* を再適用する（issue #9）
+// 意味色（ok/warn/danger/onDanger/textDim 等）を持つラベルはロールタグで保護し、
+// テーマ切替時に色ロールを再解決する（全部 text 色へ潰さない: 仕様 2026-12 §5）
 constexpr const char* styleMarkerProperty = "eeqStyle";
 constexpr const char* styleParamProperty = "eeqStyleParam";
+constexpr const char* styleRoleProperty = "eeqColourRole"; // "status" 等で意味色を保護
 
 inline void styleButton (juce::TextButton& button, juce::Colour onColour = juce::Colour(),
                          const char* variantTag = "plain")
@@ -65,6 +68,7 @@ inline void styleLabelWithColour (juce::Label& label, theme::ColourId textColour
     label.getProperties().set (styleParamProperty,
                                juce::var (juce::String ((int) textColourId) + "|"
                                           + juce::String (fontHeight) + "|" + (bold ? "1" : "0")));
+    label.getProperties().set (styleRoleProperty, "status"); // 意味色を保護
     label.setColour (juce::Label::textColourId, theme::get (textColourId));
     label.setFont (juce::Font (juce::FontOptions (fontHeight, bold ? juce::Font::bold : juce::Font::plain)));
 }
@@ -75,8 +79,10 @@ inline void styleTextEditor (juce::TextEditor& editor)
     editor.setColour (juce::TextEditor::backgroundColourId, theme::get (theme::ColourId::control));
     editor.setColour (juce::TextEditor::outlineColourId, theme::get (theme::ColourId::controlOutline));
     editor.setColour (juce::TextEditor::textColourId, theme::get (theme::ColourId::text));
-    editor.applyColourToAllText (theme::get (theme::ColourId::text));
     editor.setColour (juce::TextEditor::highlightedTextColourId, theme::get (theme::ColourId::text));
+    // プレースホルダ色（setTextToShowWhenEmpty 用）もテーマで塗る
+    editor.setColour (juce::TextEditor::textColourId, theme::get (theme::ColourId::text));
+    editor.applyColourToAllText (theme::get (theme::ColourId::text));
     editor.setWantsKeyboardFocus (true);
 
     // Esc を入力欄で消費させない（issue #101）。既定の TextEditor は Esc/Return を飲み込むため、
@@ -189,7 +195,8 @@ inline void restyleComponent (juce::Component& component)
     {
         if (marked && marker == "labelColour")
         {
-            // 色指定ラベル（warn/danger/accent など）は指定の ColourId で塗り直す
+            // 色指定ラベル（warn/danger/accent/ok/onDanger/textDim など）は指定の ColourId で塗り直す
+            // ロール "status" が付いているものはテーマ切替でも意味色を維持
             const auto param = properties.getWithDefault (styleParamProperty, juce::var ("0|12|0")).toString();
             const auto first = param.indexOfChar ('|');
             const auto second = param.indexOfChar (first + 1, '|');
@@ -210,6 +217,36 @@ inline void restyleComponent (juce::Component& component)
                                                   : 12.0f;
             const auto dim = separator > 0 ? param.fromLastOccurrenceOf ("|", false, false) == "1" : true;
             styleLabel (*label, fontHeight, dim);
+            return;
+        }
+
+        // ロール "status" が付いたラベル: 意味色を保持して塗り直す（通常の text へ潰さない）
+        if (properties.contains (styleRoleProperty) && properties [styleRoleProperty].toString() == "status")
+        {
+            // 既存の色から最も近い意味色 ColourId を推定して再適用する
+            const auto current = label->findColour (juce::Label::textColourId);
+            auto findClosest = [&] () -> theme::ColourId
+            {
+                const auto ids = { theme::ColourId::ok, theme::ColourId::warn, theme::ColourId::danger,
+                                   theme::ColourId::onDanger, theme::ColourId::textDim, theme::ColourId::accent };
+                theme::ColourId best = theme::ColourId::text;
+                float bestDist = 1e9f;
+                for (auto id : ids)
+                {
+                    const auto c = theme::get (id);
+                    const float dr = (float) current.getRed() - (float) c.getRed();
+                    const float dg = (float) current.getGreen() - (float) c.getGreen();
+                    const float db = (float) current.getBlue() - (float) c.getBlue();
+                    const float dist = dr * dr + dg * dg + db * db;
+                    if (dist < bestDist)
+                    {
+                        bestDist = dist;
+                        best = id;
+                    }
+                }
+                return best;
+            };
+            styleLabelWithColour (*label, findClosest (), label->getFont().getHeight(), label->getFont().isBold());
             return;
         }
 

@@ -63,6 +63,8 @@ private:
     void applyThemeToComponents();
     void applyLookAndFeelColours();
     void saveProjectIfPossible();
+    /** Esc / Shift+Esc 共通処理。本番モード・モーダル状態・緊急停止の判定を一元化する。 */
+    bool handleEscapeKey (const juce::KeyPress& key);
 
     enum Page { pageSetup = 0, pageMeasure, pageDelay, pageEq, pageApply,
                 pageRta = 10, pageLimit, pageTools, pageVenue, pageReverb, pageLog };

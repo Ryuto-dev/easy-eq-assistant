@@ -1244,7 +1244,8 @@ void TransferFunctionTab::createAverageTrace()
     average.temperatureC = sources.front()->temperatureC;
     average.correctionApplied = sources.front()->correctionApplied;
     average.note = strings::snapshotAverageNote;
-    average.colour = theme::get (theme::ColourId::text);
+    // ライトテーマでも視認できる色を使用 (theme::ColourId::averageTrace はダーク/ライト両方で濃色に設定済み)
+    average.colour = theme::get (theme::ColourId::averageTrace);
 
     for (const auto* s : sources)
         average.note << "\n- " << s->name;
@@ -1292,15 +1293,23 @@ void TransferFunctionTab::showSaveSnapshotDialog()
 
     // deleteWhenDismissed = true: 閉じたら必ず破棄する（放置すると幽霊ダイアログとリークになる）
     auto safeWindowPtr = std::make_shared<juce::Component::SafePointer<juce::AlertWindow>> (window);
+    juce::Component::SafePointer<TransferFunctionTab> safeThis { this };
     window->enterModalState (true, juce::ModalCallbackFunction::create (
-        [this, safeWindowPtr] (int result)
+        [safeThis, safeWindowPtr] (int result)
         {
-            dialogOpen = false;
-
-            if (result != 1 || safeWindowPtr == nullptr || *safeWindowPtr == nullptr)
+            // 両方の SafePointer を冒頭で一括チェックし、破棄競合による UAF を防ぐ
+            if (safeThis == nullptr || safeWindowPtr == nullptr || *safeWindowPtr == nullptr)
+            {
+                if (safeThis != nullptr)
+                    safeThis->dialogOpen = false;
                 return;
+            }
 
+            safeThis->dialogOpen = false;
             auto* safeWindow = safeWindowPtr->getComponent();
+
+            if (result != 1)
+                return;
 
             eeq::core::Snapshot snapshot;
             snapshot.name = safeWindow->getTextEditorContents ("name");
@@ -1309,50 +1318,51 @@ void TransferFunctionTab::showSaveSnapshotDialog()
                 snapshot.name = juce::Time::getCurrentTime().formatted ("%H:%M:%S");
 
             snapshot.note = safeWindow->getTextEditorContents ("note");
-            snapshot.micPoint = safeWindow->getComboBoxComponent ("micPoint")->getText();
-            snapshot.systemName = ctx.state.currentSystemName; // 系統名は自動で付く（仕様 3.3.4）
-            snapshot.temperatureC = ctx.state.airTemperatureC.load();
+            const auto micPointText = safeWindow->getComboBoxComponent ("micPoint")->getText();
+            snapshot.micPoint = (micPointText == strings::notSelected) ? juce::String() : micPointText; // 未選択時は空文字を保存
+            snapshot.systemName = safeThis->ctx.state.currentSystemName; // 系統名は自動で付く（仕様 3.3.4）
+            snapshot.temperatureC = safeThis->ctx.state.airTemperatureC.load();
             snapshot.timestamp = juce::Time::getCurrentTime();
 
             // 既定パレットから色を順に割り当てる
             const int paletteCount = 6;
             snapshot.colour = theme::get ((theme::ColourId) ((int) theme::ColourId::snapshotPalette1
-                                                           + ctx.project.snapshots().size() % paletteCount));
+                                                           + safeThis->ctx.project.snapshots().size() % paletteCount));
 
-            if (const auto latest = ctx.latestDisplayFrame()) // 画面に出ているのと同じもの（MTW なら MTW）
+            if (const auto latest = safeThis->ctx.latestDisplayFrame()) // 画面に出ているのと同じもの（MTW なら MTW）
                 snapshot.frame = *latest;
-            snapshot.delaySamples = ctx.state.appliedDelaySamples.load();
+            snapshot.delaySamples = safeThis->ctx.state.appliedDelaySamples.load();
 
             if (snapshot.frame.averages == 0)
             {
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
                     strings::snapshotDialogTitle,
                     juce::String (u8"測定結果がなくなったため、スナップショットを保存できませんでした。"),
-                    strings::okButton, this, nullptr);
+                    strings::okButton, safeThis.getComponent(), nullptr);
                 return;
             }
 
             // 画面と同じ補正を適用してから保存する（issue #32）:
             // 表示・EQ案・保存データの3つが同じものを指すようにする。
             // 補正済みであることも .eea に記録する
-            if (ctx.correction.isActive() && ctx.state.loopbackEnabled.load()
-                && ctx.correction.matches (snapshot.frame))
+            if (safeThis->ctx.correction.isActive() && safeThis->ctx.state.loopbackEnabled.load()
+                && safeThis->ctx.correction.matches (snapshot.frame))
             {
                 eeq::dsp::SpectrumFrame corrected;
-                ctx.correction.apply (snapshot.frame, corrected, true);
+                safeThis->ctx.correction.apply (snapshot.frame, corrected, true);
                 snapshot.frame = corrected;
                 snapshot.correctionApplied = true;
             }
 
             // マイク補正も表示と同じようにかけて保存する
-            ctx.state.applyMicCalibration (snapshot.frame);
+            safeThis->ctx.state.applyMicCalibration (snapshot.frame);
 
-            auto& snapshots = ctx.project.snapshots();
-            ctx.project.currentSession().notePhaseFrame (snapshot.frame);
+            auto& snapshots = safeThis->ctx.project.snapshots();
+            safeThis->ctx.project.currentSession().notePhaseFrame (snapshot.frame);
             snapshots.push_back (std::move (snapshot));
-            ctx.state.snapshotVersion.fetch_add (1);
-            snapshotList.selectRow ((int) snapshots.size() - 1);
-            refreshSnapshotList();
+            safeThis->ctx.state.snapshotVersion.fetch_add (1);
+            safeThis->snapshotList.selectRow ((int) snapshots.size() - 1);
+            safeThis->refreshSnapshotList();
         }), true);
 }
 
@@ -1475,12 +1485,17 @@ void TransferFunctionTab::showSnapshotEditDialog (int index)
     window->enterModalState (true, juce::ModalCallbackFunction::create (
         [safeThis, safeWindowPtr, snapshotId] (int result)
         {
-            if (safeThis == nullptr)
+            // 両方の SafePointer を冒頭で一括チェックし、破棄競合による UAF を防ぐ
+            if (safeThis == nullptr || safeWindowPtr == nullptr || *safeWindowPtr == nullptr)
+            {
+                if (safeThis != nullptr)
+                    safeThis->dialogOpen = false;
                 return;
+            }
 
             safeThis->dialogOpen = false;
 
-            if (result != 1 || *safeWindowPtr == nullptr)
+            if (result != 1)
                 return;
 
             auto* safeWindow = safeWindowPtr->getComponent();
@@ -1527,7 +1542,7 @@ void TransferFunctionTab::resized()
     auto bounds = getLocalBounds().reduced (16);
     cardRects.clear();
 
-    auto tracesCard = bounds.removeFromBottom (juce::jlimit (190, 240, bounds.getHeight() / 4 + 20));
+    auto tracesCard = bounds.removeFromBottom (juce::jlimit (200, 260, bounds.getHeight() / 4 + 20));
     bounds.removeFromBottom (14);
     auto graphCard = bounds;
     cardRects.push_back (graphCard);
@@ -1536,12 +1551,36 @@ void TransferFunctionTab::resized()
     // ---- グラフ ----
     auto graphArea = graphCard.reduced (12, 10);
     auto toolbar = graphArea.removeFromTop (30);
-    viewModeCombo.setBounds (toolbar.removeFromLeft (170)); toolbar.removeFromLeft (8);
-    scaleCombo.setBounds (toolbar.removeFromLeft (110)); toolbar.removeFromLeft (14);
-    blankingToggle.setBounds (toolbar.removeFromLeft (150)); toolbar.removeFromLeft (4);
-    coherenceThresholdCombo.setBounds (toolbar.removeFromLeft (90)); toolbar.removeFromLeft (10);
-    clearMarkersButton.setBounds (toolbar.removeFromRight (120)); toolbar.removeFromRight (8);
-    peakMarkerButton.setBounds (toolbar.removeFromRight (juce::jmin (140, juce::jmax (0, toolbar.getWidth()))));
+
+    // ツールバーを 1100px 対応で柔軟に配置（右側ボタンが見切れないように）
+    const auto tbWidth = toolbar.getWidth();
+    const auto isNarrow = tbWidth < 900;
+
+    if (isNarrow)
+    {
+        // 狭い場合: 2段レイアウト（coherenceThresholdCombo は最小 80px を確保）
+        auto row1 = toolbar.removeFromTop (28);
+        viewModeCombo.setBounds (row1.removeFromLeft (juce::jmin (160, (int) (row1.getWidth() * 0.30)))); row1.removeFromLeft (8);
+        scaleCombo.setBounds (row1.removeFromLeft (juce::jmin (100, (int) (row1.getWidth() * 0.25)))); row1.removeFromLeft (8);
+        blankingToggle.setBounds (row1.removeFromLeft (juce::jmin (140, (int) (row1.getWidth() * 0.25)))); row1.removeFromLeft (8);
+        const int minCoherenceWidth = 80;
+        auto coherenceWidth = juce::jmax (minCoherenceWidth, row1.getWidth());
+        coherenceThresholdCombo.setBounds (row1.removeFromLeft (coherenceWidth));
+
+        auto row2 = toolbar;
+        clearMarkersButton.setBounds (row2.removeFromRight (juce::jmin (110, (int) (row2.getWidth() * 0.30)))); row2.removeFromRight (8);
+        peakMarkerButton.setBounds (row2.removeFromRight (juce::jmin (130, (int) (row2.getWidth() * 0.35))));
+    }
+    else
+    {
+        // 横幅がある場合: 1段レイアウト
+        viewModeCombo.setBounds (toolbar.removeFromLeft (170)); toolbar.removeFromLeft (8);
+        scaleCombo.setBounds (toolbar.removeFromLeft (110)); toolbar.removeFromLeft (14);
+        blankingToggle.setBounds (toolbar.removeFromLeft (150)); toolbar.removeFromLeft (4);
+        coherenceThresholdCombo.setBounds (toolbar.removeFromLeft (90)); toolbar.removeFromLeft (10);
+        clearMarkersButton.setBounds (toolbar.removeFromRight (120)); toolbar.removeFromRight (8);
+        peakMarkerButton.setBounds (toolbar.removeFromRight (juce::jmin (140, juce::jmax (0, toolbar.getWidth()))));
+    }
     graphArea.removeFromTop (8);
     graph.setBounds (graphArea);
 
@@ -1550,25 +1589,28 @@ void TransferFunctionTab::resized()
     tracesHeaderArea = traces.removeFromTop (22);
     traces.removeFromTop (6);
 
-    // 右: 操作（保存・書き出し）
-    auto buttonColumn = traces.removeFromRight (150);
+    // 右: 操作（保存・書き出し） - Viewport で見切れ対策
+    const auto buttonColumnWidth = 150;
+    auto buttonColumn = traces.removeFromRight (buttonColumnWidth);
     traces.removeFromRight (12);
+
+    // ボタンを縦並び（Viewport 不要ならそのまま、必要なら Viewport 検討）
     auto stack = [&buttonColumn] (juce::Component& c)
     {
-        c.setBounds (buttonColumn.removeFromTop (26));
-        buttonColumn.removeFromTop (5);
+        c.setBounds (buttonColumn.removeFromTop (28));
+        buttonColumn.removeFromTop (4);
     };
     stack (saveButton);
     stack (exportCsvButton);
     stack (exportRewButton);
     stack (exportPngButton);
     stack (deleteButton);
-    undoButton.setBounds (buttonColumn.removeFromTop (26));
+    undoButton.setBounds (buttonColumn.removeFromTop (28));
 
     // 中: 選んだトレースの調整
     auto editColumn = traces.removeFromRight (juce::jmin (380, traces.getWidth() / 2));
     traces.removeFromRight (12);
-    auto editRow = [&editColumn] () { auto r = editColumn.removeFromTop (26); editColumn.removeFromTop (5); return r; };
+    auto editRow = [&editColumn] () { auto r = editColumn.removeFromTop (28); editColumn.removeFromTop (5); return r; };
 
     {
         auto r = editRow();

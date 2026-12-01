@@ -73,6 +73,7 @@ private:
     std::unique_ptr<juce::ListBoxModel> sessionModel;
 
     juce::TextButton saveProjectButton, loadProjectButton, reportButton, reportHtmlButton, clearProjectButton;
+    juce::TextButton newSessionButton; // 「＋ 新規セッション」ボタン
     juce::Label statusLabel;
 
     int selectedVenueIndex = 0;

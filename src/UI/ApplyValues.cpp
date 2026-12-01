@@ -223,10 +223,33 @@ void ApplySummaryPanel::paint (juce::Graphics& g)
 class ApplySheetPage::SystemCard : public juce::Component
 {
 public:
-    SystemCard (UiContext& c, size_t idx, std::function<void()> changed)
-        : ctx (c), index (idx), onChanged (std::move (changed))
+    SystemCard (UiContext& c, size_t idx, std::function<void()> changed, std::function<void(size_t)> deleteRequested)
+        : ctx (c), index (idx), onChanged (std::move (changed)), onDeleteRequested (std::move (deleteRequested))
     {
         auto& system = sys();
+
+        styleTextEditor (nameEditor);
+        nameEditor.setText (system.name, juce::dontSendNotification);
+        nameEditor.onReturnKey = [this] { commitName(); };
+        nameEditor.onFocusLost = [this] { commitName(); };
+        nameEditor.setBorder (juce::BorderSize<int> (4));
+        addAndMakeVisible (nameEditor);
+
+        styleCombo (outputChannelCombo);
+        for (int ch = 0; ch < 64; ++ch)
+            outputChannelCombo.addItem (juce::String (ch + 1), ch + 1);
+        outputChannelCombo.setSelectedId (juce::jlimit (1, 64, system.outputChannel + 1), juce::dontSendNotification);
+        outputChannelCombo.onChange = [this]
+        {
+            auto& s = sys();
+            const auto newChannel = outputChannelCombo.getSelectedId() - 1;
+            if (newChannel != s.outputChannel)
+            {
+                s.outputChannel = newChannel;
+                notify();
+            }
+        };
+        addAndMakeVisible (outputChannelCombo);
 
         styleTextEditor (delayEditor);
         delayEditor.setInputRestrictions (8, "0123456789.");
@@ -281,8 +304,6 @@ public:
         {
             ctx.state.currentSystemName = sys().name;
 
-            // 「この系統を測る」は、対象系統の出力chへ励起ルーティングも同期する（S-5）。
-            // これが抜けていると、別の系統を測ったつもりで前の系統から音が出続けていた
             const auto channel = sys().outputChannel;
 
             if (channel >= 0 && channel < 64)
@@ -295,6 +316,21 @@ public:
         };
         addAndMakeVisible (selectButton);
 
+        styleDangerButton (deleteButton);
+        deleteButton.setButtonText (strings::applyDelete);
+        deleteButton.setTooltip (strings::applyConfirmDeleteSystem);
+        deleteButton.onClick = [this]
+        {
+            confirmThen (this, strings::applyConfirmDeleteSystem, strings::applyConfirmDeleteSystem,
+                         strings::okButton, strings::cancelButton,
+                         [this]
+                         {
+                             if (onDeleteRequested)
+                                 onDeleteRequested (index);
+                         });
+        };
+        addAndMakeVisible (deleteButton);
+
         styleTextEditor (noteEditor);
         noteEditor.setText (system.tuningNote, juce::dontSendNotification);
         noteEditor.setTextToShowWhenEmpty (strings::applyNotePlaceholder, theme::get (theme::ColourId::textDim));
@@ -306,16 +342,31 @@ public:
     int preferredHeight() const
     {
         const auto bands = sys().eqSet ? juce::jmax (1, (int) sys().eqBands.size()) : 1;
-        return 136 + bands * 20;
+        return 166 + bands * 22; // 行高 22px に合わせて調整（13pt フォント対応）
     }
 
     void resized() override
     {
         auto area = getLocalBounds().reduced (16, 12);
-        auto header = area.removeFromTop (28);
-        selectButton.setBounds (header.removeFromRight (120).withSizeKeepingCentre (120, 26));
-        header.removeFromRight (8);
-        enteredToggle.setBounds (header.removeFromRight (150));
+        auto header = area.removeFromTop (58); // 名前/出力ch/削除ボタンの行を追加
+
+        // 上段: 名前 + 出力ch + 削除ボタン
+        auto nameRow = header.removeFromTop (28);
+        auto deleteBtnArea = nameRow.removeFromRight (100);
+        deleteButton.setBounds (deleteBtnArea.withSizeKeepingCentre (100, 26));
+        nameRow.removeFromRight (8);
+        auto channelArea = nameRow.removeFromRight (120);
+        // channelArea の左 50px はラベル（paint で描画）、右 70px はコンボボックス
+        outputChannelCombo.setBounds (channelArea.removeFromRight (70));
+        nameRow.removeFromLeft (8);
+        nameEditor.setBounds (nameRow);
+
+        // 下段: selectButton + enteredToggle
+        auto buttonRow = header.removeFromTop (28);
+        selectButton.setBounds (buttonRow.removeFromRight (120).withSizeKeepingCentre (120, 26));
+        buttonRow.removeFromRight (8);
+        enteredToggle.setBounds (buttonRow.removeFromRight (150));
+
         area.removeFromTop (10);
 
         auto left = area.removeFromLeft (juce::jmin (300, area.getWidth() / 3));
@@ -347,20 +398,27 @@ public:
         g.drawRoundedRectangle (bounds, 10.0f, current ? 1.5f : 1.0f);
 
         auto area = getLocalBounds().reduced (16, 12);
-        auto header = area.removeFromTop (28);
+        auto header = area.removeFromTop (58);
 
-        g.setColour (system.colour);
-        g.fillEllipse (header.removeFromLeft (10).withSizeKeepingCentre (10, 10).toFloat());
-        header.removeFromLeft (8);
-        g.setColour (theme::get (theme::ColourId::text));
-        g.setFont (juce::Font (juce::FontOptions (17.0f, juce::Font::bold)));
-        const auto nameWidth = juce::jmin (header.getWidth() - 290, 260);
-        g.drawText (system.name, header.removeFromLeft (nameWidth), juce::Justification::centredLeft, true);
+        // 上段: 名前ラベル + 出力chラベル + 削除ボタン
+        auto nameRow = header.removeFromTop (28);
+        nameRow.removeFromRight (108); // deleteButton + gap
+        auto channelArea = nameRow.removeFromRight (128); // channelArea (label 50 + combo 70 + gap 8)
+        nameRow.removeFromLeft (8);
         g.setColour (theme::get (theme::ColourId::textDim));
         g.setFont (juce::Font (juce::FontOptions (12.0f)));
-        g.drawText (strings::systemsChannelLabel + " " + juce::String (system.outputChannel + 1)
-                        + (current ? juce::String (u8"  ·  ") + strings::applyMeasuringNow : juce::String()),
-                    header, juce::Justification::centredLeft, true);
+        g.drawText (strings::systemsNameLabel, nameRow.removeFromLeft (50), juce::Justification::centredLeft);
+        // 出力ch ラベル
+        g.drawText (strings::systemsChannelLabel, channelArea.removeFromLeft (50), juce::Justification::centredLeft);
+
+        // 下段: 色インジケーター + 現在測定中表示
+        auto buttonRow = header.removeFromTop (28);
+        g.setColour (system.colour);
+        g.fillEllipse (buttonRow.removeFromLeft (10).withSizeKeepingCentre (10, 10).toFloat());
+        buttonRow.removeFromLeft (8);
+        g.setColour (theme::get (theme::ColourId::textDim));
+        g.setFont (juce::Font (juce::FontOptions (12.0f)));
+        g.drawText (current ? strings::applyMeasuringNow : juce::String(), buttonRow, juce::Justification::centredLeft);
 
         area.removeFromTop (10);
         auto left = area.removeFromLeft (juce::jmin (300, area.getWidth() / 3));
@@ -403,11 +461,11 @@ public:
         for (int c = 0; c < 5; ++c)
             g.drawText (titles[c], headerRow.removeFromLeft (cols[c]), juce::Justification::centredLeft);
 
-        g.setFont (juce::Font (juce::FontOptions (13.0f)));
+        g.setFont (juce::Font (juce::FontOptions (11.5f)));
         int n = 1;
         for (const auto& band : system.eqBands)
         {
-            auto r = eq.removeFromTop (20);
+            auto r = eq.removeFromTop (22);
             g.setColour (band.enabled ? theme::get (theme::ColourId::text) : theme::get (theme::ColourId::textDim));
             const juce::String cells[] = {
                 juce::String (n++), applyvalues::bandTypeName (band.type),
@@ -421,6 +479,32 @@ public:
 
 private:
     eeq::core::SpeakerSystemInfo& sys() const { return ctx.project.currentVenue().systems[index]; }
+
+    void commitName()
+    {
+        auto& s = sys();
+        const auto newName = nameEditor.getText().trim();
+
+        if (newName.isEmpty() || newName == s.name)
+        {
+            nameEditor.setText (s.name, juce::dontSendNotification);
+            return;
+        }
+
+        // 重複チェック
+        for (size_t i = 0; i < ctx.project.currentVenue().systems.size(); ++i)
+        {
+            if (i != index && ctx.project.currentVenue().systems[i].name == newName)
+            {
+                nameEditor.setText (s.name, juce::dontSendNotification);
+                return;
+            }
+        }
+
+        s.name = newName;
+        ctx.state.currentSystemName = newName; // 選択中の系統名も更新
+        notify();
+    }
 
     void commitDelay()
     {
@@ -458,10 +542,11 @@ private:
     UiContext& ctx;
     size_t index;
     std::function<void()> onChanged;
-    juce::TextEditor delayEditor, noteEditor;
-    juce::ComboBox polarityCombo;
+    std::function<void(size_t)> onDeleteRequested;
+    juce::TextEditor nameEditor, delayEditor, noteEditor;
+    juce::ComboBox polarityCombo, outputChannelCombo;
     juce::ToggleButton enteredToggle;
-    juce::TextButton recordEqButton, selectButton;
+    juce::TextButton recordEqButton, selectButton, deleteButton;
     juce::Rectangle<int> eqArea;
 };
 
@@ -518,14 +603,28 @@ ApplySheetPage::ApplySheetPage (UiContext& context) : ctx (context)
             "*.txt");
         juce::Component::SafePointer<ApplySheetPage> safeThis (this);
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                              [safeThis, chooser] (const juce::FileChooser& fc)
+                              [safeThis] (const juce::FileChooser& fc)
                               {
                                   const auto file = fc.getResult();
                                   if (safeThis != nullptr && file != juce::File())
-                                      file.replaceWithText (applyvalues::sheetAsText (safeThis->ctx));
+                                  {
+                                      const bool success = file.replaceWithText (applyvalues::sheetAsText (safeThis->ctx));
+                                      if (! success)
+                                      {
+                                          juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                              strings::applyExportErrorTitle,
+                                              strings::applyExportFailed,
+                                              strings::okButton);
+                                      }
+                                  }
                               });
     };
     addAndMakeVisible (exportButton);
+
+    styleButton (reportButton);
+    reportButton.setButtonText (strings::applyReport);
+    reportButton.onClick = [this] { if (onReportRequested) onReportRequested(); };
+    addAndMakeVisible (reportButton);
 
     rebuildCards();
 }
@@ -562,15 +661,25 @@ void ApplySheetPage::rebuildCards()
 
     for (size_t i = 0; i < count; ++i)
     {
-        auto card = std::make_unique<SystemCard> (ctx, i, [this]
-        {
-            juce::Component::SafePointer<ApplySheetPage> safeThis (this);
-            juce::MessageManager::callAsync ([safeThis]
+        auto card = std::make_unique<SystemCard> (ctx, i,
+            [this]
             {
-                if (safeThis != nullptr)
-                    safeThis->rebuildCards();
+                juce::Component::SafePointer<ApplySheetPage> safeThis (this);
+                juce::MessageManager::callAsync ([safeThis]
+                {
+                    if (safeThis != nullptr)
+                        safeThis->rebuildCards();
+                });
+            },
+            [this] (size_t deleteIndex)
+            {
+                if (deleteIndex < ctx.project.currentVenue().systems.size())
+                {
+                    ctx.project.currentVenue().systems.erase (ctx.project.currentVenue().systems.begin() + deleteIndex);
+                    ctx.state.snapshotVersion.fetch_add (1);
+                    rebuildCards();
+                }
             });
-        });
         content.addAndMakeVisible (*card);
         cards.push_back (std::move (card));
     }
@@ -582,8 +691,10 @@ void ApplySheetPage::rebuildCards()
 void ApplySheetPage::resized()
 {
     auto area = getLocalBounds().reduced (24, 18);
-    auto header = area.removeFromTop (58);
-    auto buttons = header.removeFromRight (440).withSizeKeepingCentre (440, 30);
+    auto header = area.removeFromTop (78); // 2 行分（約 20px）増やして applySheetLead と右上ボタンの重なりを防止
+    auto buttons = header.removeFromRight (580).withSizeKeepingCentre (580, 30); // reportButton 追加分を確保
+    reportButton.setBounds (buttons.removeFromRight (180));
+    buttons.removeFromRight (8);
     exportButton.setBounds (buttons.removeFromRight (140));
     buttons.removeFromRight (8);
     copyButton.setBounds (buttons.removeFromRight (140));
@@ -610,10 +721,11 @@ void ApplySheetPage::paint (juce::Graphics& g)
     g.fillAll (theme::get (theme::ColourId::windowBackground));
 
     auto area = getLocalBounds().reduced (24, 18);
-    auto header = area.removeFromTop (58);
+    auto header = area.removeFromTop (78); // resized() と合わせる
     g.setColour (theme::get (theme::ColourId::text));
     g.setFont (juce::Font (juce::FontOptions (22.0f, juce::Font::bold)));
     g.drawText (strings::applySheetTitle, header.removeFromTop (30), juce::Justification::centredLeft);
+    header.removeFromTop (8); // 2 行分のスペースを空けてボタンと重ならないようにする
     g.setColour (theme::get (theme::ColourId::textDim));
     g.setFont (juce::Font (juce::FontOptions (13.0f)));
     g.drawText (strings::applySheetLead, header, juce::Justification::centredLeft, true);
