@@ -1732,8 +1732,12 @@ void MainComponent::timerCallback()
     {
         const auto& systems = project.currentVenue().systems;
         bool allEntered = ! systems.empty();
+        bool anySystemDelaySet = false;
         for (const auto& system : systems)
+        {
             allEntered = allEntered && system.entered;
+            anySystemDelaySet = anySystemDelaySet || system.delaySet;
+        }
 
         sideNav.setStepState (pageSetup, setupPage.isReady(), setupPage.needsAttention());
 
@@ -1763,7 +1767,10 @@ void MainComponent::timerCallback()
                 session.notePhaseFrame (*frame);
         }
 
-        sideNav.setStepState (pageDelay, session.phaseMeasured, false);
+        // 前回セッションから復元した phaseMeasured だけで測定前に ✓ が点かないよう、
+        // 現在の遅延適用・系統ディレイ記録・スナップショット保存のいずれかを伴うときだけ完了とする
+        const auto delayComplete = delayApplied || anySystemDelaySet || (session.phaseMeasured && hasSnapshot);
+        sideNav.setStepState (pageDelay, delayComplete, false);
         sideNav.setStepState (pageEq, ! uiState.proposedBands.empty(), false);
         sideNav.setStepState (pageApply, allEntered, false);
     }
