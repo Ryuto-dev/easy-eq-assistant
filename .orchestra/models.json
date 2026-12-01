@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "notes": "AI駆動開発基盤 仕様書（2026-11-30）に基づくワーカー別フォールバック定義",
+  "roles": {
+    "implementer": {
+      "layer": "Layer 2",
+      "description": "コード生成・バグ修正・テスト実行",
+      "models": [
+        "opencode/deepseek-v4.1-flash-free",
+        "nvidia/z-ai/glm-5.3-flash",
+        "openrouter/deepseek/deepseek-v4-flash:free",
+        "openrouter/qwen/qwen3-coder:free",
+        "sakura/preview/GLM-5.3-Flash",
+        "sakura/preview/DeepSeek-V4.1-Flash-1017"
+      ],
+      "constraints": [
+        "OpenCode Zen (-free) は必ず OpenCode 本体経由で呼び出す（直接API叩きは403）",
+        "NIM の deepseek-ai/deepseek-v4.1-flash と z-ai/glm-5.3 (無印) は Deprecated のため使用禁止",
+        "さくら AI Engine はプロンプトキャッシュ非対応・月3000回上限のため単発・退避用"
+      ]
+    },
+    "reviewer": {
+      "layer": "Layer 3",
+      "description": "差分レビュー・エッジケース検証（読み取り専用）",
+      "models": [
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "opencode/beam-free",
+        "sakura/preview/Kimi-K2.7-Code",
+        "sakura/gpt-oss-120b"
+      ],
+      "constraints": [
+        "実装モデルとは別系統のモデルを使用して自己バイアスを防ぐ",
+        "gpt-oss-120b 等 reasoning 有効モデルは max_tokens を十分確保（opencode.jsonc で 32000 設定済み）"
+      ]
+    },
+    "chore": {
+      "layer": "Layer 4 (text)",
+      "description": "超高速テキスト雑務（要約・コミット文・型エラー整形・探索補助）",
+      "models": [
+        "opencode/nemotron-3.5-lightning-free",
+        "openrouter/nvidia/nemotron-3.5-lightning:free"
+      ]
+    },
+    "ui-reviewer": {
+      "layer": "Layer 4 (VLM)",
+      "description": "スクリーンショット・UI確認（読み取り専用）",
+      "models": [
+        "opencode/nemotron-3.5-super-vl-free",
+        "nvidia/z-ai/glm-5.3-flash",
+        "openrouter/nvidia/nemotron-3.5-super-vl:free"
+      ]
+    }
+  },
+  "extension_slots": {
+    "mistral_education": {
+      "enabled": false,
+      "notes": "無料4系統で枠不足になった場合に Layer 2〜3 へ差し込む拡張枠（Mistral Large 4 / GLM 5.3 / DeepSeek V4.1 Flash 等）"
+    }
+  }
+}
