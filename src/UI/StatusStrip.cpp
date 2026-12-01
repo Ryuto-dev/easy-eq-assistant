@@ -219,7 +219,7 @@ void StatusStrip::update()
         }
         else
         {
-            p.value = juce::String (rate / 1000.0, rate == std::floor (rate / 1000.0) * 1000.0 ? 0 : 1) + " kHz · "
+            p.value = juce::String (rate / 1000.0, rate == std::floor (rate / 1000.0) * 1000.0 ? 0 : 1) + juce::String (u8" kHz · ")
                     + juce::String (engine.getCurrentBufferSize());
         }
         p.priority = 13; // Tier 3（狭い幅で最初に畳む）

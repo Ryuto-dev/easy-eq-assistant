@@ -25,8 +25,8 @@ constexpr const char* settingsFloorCentersKey = "splNoiseFloorCenters";
 
 // 校正信号の開始/停止ボタンの文言。選択中の信号が 1kHz トーンや広帯域ピンクのときでも
 // 「ピンクノイズ開始」と出ると誤解を招くため、信号の種類に依らない文言にする
-constexpr const char* calibrationSoundStartText = "校正音を出す";
-constexpr const char* calibrationSoundStopText = "校正音を止める";
+const juce::String calibrationSoundStartText { u8"校正音を出す" };
+const juce::String calibrationSoundStopText { u8"校正音を止める" };
 
 juce::StringArray makeAvgTimeItems()
 {
@@ -492,7 +492,8 @@ void RtaSplTab::timerTick()
             const auto verdict = overall >= 20.0 ? strings::snrGood
                                : overall >= 10.0 ? strings::snrFair
                                                  : strings::snrPoor;
-            snrText = strings::snrOverall + ": " + juce::String (overall, 1) + " dB（" + verdict + "）";
+            snrText = strings::snrOverall + ": " + juce::String (overall, 1)
+                    + juce::String (u8" dB（") + verdict + juce::String (u8"）");
 
             snOverallLabel.setColour (juce::Label::textColourId,
                                       overall >= 20.0 ? theme::get (theme::ColourId::ok)

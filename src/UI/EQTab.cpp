@@ -364,7 +364,7 @@ void EQTab::refreshTargetTraceCombo()
     bool hasAverage = false;
     for (const auto& s : snapshots)
     {
-        if (s.name.contains ("平均"))
+        if (s.name.contains (juce::String (u8"平均")))
         {
             hasAverage = true;
             break;
@@ -372,7 +372,7 @@ void EQTab::refreshTargetTraceCombo()
     }
     if (!hasAverage && snapshots.size() >= 2)
     {
-        targetTraceCombo.addItem ("空間平均（表示中のスナップショット）", avgId);
+        targetTraceCombo.addItem (juce::String (u8"空間平均（表示中のスナップショット）"), avgId);
     }
 
     targetTraceCombo.setSelectedId (1, juce::dontSendNotification);

@@ -1073,7 +1073,7 @@ void DelayIrTab::trackDelayStep()
 
         case A::apply:
             applyMs (result.delayMs);
-            text = strings::delayTrackFollowed + juce::String (oldMs, 2) + " → " + juce::String (result.delayMs, 2) + " ms " + confidence;
+            text = strings::delayTrackFollowed + juce::String (oldMs, 2) + juce::String (u8" → ") + juce::String (result.delayMs, 2) + " ms " + confidence;
             break;
 
         case A::candidate:
@@ -1221,7 +1221,7 @@ void DelayIrTab::updateDelayReadout()
     // 提案値の妥当性チェック（仕様 3.3.2）: 距離を算出して確認を促す
     const auto checkText = internalRef
         ? strings::delayBreakdownPrefix + juce::String (systemMs, 1) + " ms" + systemSource
-              + strings::delayBreakdownRest + juce::String (acousticMs, 1) + " ms ≈ " + juce::String (metres, 1) + " m"
+              + strings::delayBreakdownRest + juce::String (acousticMs, 1) + juce::String (u8" ms ≈ ") + juce::String (metres, 1) + " m"
               + strings::delayBreakdownNote
         : strings::delayDistanceCheckLabel + " " + juce::String (metres, 1) + " " + strings::delayDistanceCheckSuffix;
     distanceCheckLabel.setText (checkText, juce::dontSendNotification);
@@ -1647,7 +1647,7 @@ void DelayIrTab::updateCompare()
 
     if (crossoverHz > 0.0)
     {
-        compareCrossoverLabel.setText (strings::compareCrossover + ": 約 "
+        compareCrossoverLabel.setText (strings::compareCrossover + juce::String (u8": 約 ")
                                            + juce::String (juce::roundToInt (crossoverHz)) + juce::String (u8" Hz")
                                            + (crossoverFromVenue ? juce::String (u8"（会場メモの設定値）")
                                                                  : juce::String (u8"（測定カーブの交差から推定。入力欄に入れるとそちらを優先）")),

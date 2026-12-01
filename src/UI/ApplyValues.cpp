@@ -87,7 +87,7 @@ juce::String sheetAsText (UiContext& ctx)
 
     for (const auto& system : venue.systems)
     {
-        text << "■ " << system.name << "  (" << strings::systemsChannelLabel << " " << (system.outputChannel + 1) << ")\n";
+        text << juce::String (u8"■ ") << system.name << "  (" << strings::systemsChannelLabel << " " << (system.outputChannel + 1) << ")\n";
         text << "  " << strings::applyDelay << ": "
              << (system.delaySet ? juce::String (system.delayMs, 2) + " ms" : juce::String (strings::applyUndecided)) << "\n";
         text << "  " << strings::comparePolarity << ": "
