@@ -17,6 +17,7 @@ constexpr const char* settingsTimeConstantKey = "splTimeConstantId2"; // 2026-11
 constexpr const char* settingsBandsKey = "rtaBandsId";
 constexpr const char* settingsAvgTimeKey = "rtaAvgTimeId";
 constexpr const char* settingsOffsetKey = "splCalibrationOffsetDb";
+constexpr const char* settingsCalibrationSavedAtKey = "splCalibrationSavedAt";
 constexpr const char* settingsTargetSplKey = "gainAssistTargetSpl";
 constexpr const char* settingsShowSplKey = "gainAssistShowSpl";
 constexpr const char* settingsFloorKey = "splNoiseFloorDb";
@@ -31,6 +32,21 @@ double avgTimeSecondsForId (int id)
 {
     static const double values[] = { 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0 };
     return (id >= 1 && id <= 7) ? values[id - 1] : 1.0;
+}
+
+// 校正済みのときの表示（P-3）。オフセットと校正日時、再校正の注意をまとめて出す。
+// 未校正（offset == 0）のときは呼び出し側が従来の「未校正」表示にする
+juce::String calibrationSummaryText (double offsetDb, const juce::String& savedAt)
+{
+    juce::String text = juce::String (u8"前回校正: ")
+                      + (offsetDb > 0.0 ? juce::String ("+") : juce::String())
+                      + juce::String (offsetDb, 1) + juce::String (u8" dB");
+
+    if (savedAt.isNotEmpty())
+        text << juce::String (u8"（") << savedAt << juce::String (u8"）");
+
+    text << juce::String (u8"※ゲイン・機器変更時は再校正");
+    return text;
 }
 } // namespace
 
@@ -185,6 +201,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
                      {
                          ctx.engine.getSplAnalyzer().setCalibrationOffsetDb (0.0);
                          ctx.settings.setValue (settingsOffsetKey, 0.0);
+                         ctx.settings.setValue (settingsCalibrationSavedAtKey, juce::String());
                          ctx.settings.saveIfNeeded();
                          refreshFromSettings();
                      });
@@ -303,10 +320,12 @@ void RtaSplTab::refreshFromSettings()
     gainTargetEditor.setText (juce::String (ctx.settings.getDoubleValue (settingsTargetSplKey, 85.0), 1),
                               juce::dontSendNotification);
 
-    // SPL 校正は起動するたびにリセットする（2026-11: マイク・ゲイン・会場のシステムが毎回違うため、
-    // 前回の値を黙って使うと誤った絶対値が出る）。校正は「準備」画面から毎回やり直す
-    ctx.engine.getSplAnalyzer().setCalibrationOffsetDb (0.0);
-    ctx.settings.setValue (settingsOffsetKey, 0.0);
+    // SPL 校正オフセットは起動時に消さず、保存済みの値を復元する（P-3）。
+    // マイク・ゲイン・会場は毎回違うので、表示側で「前回校正」と再校正の注意を必ず出す。
+    // 壊れた設定（NaN/Inf）だけは 0 として扱う
+    const auto savedOffset = ctx.settings.getDoubleValue (settingsOffsetKey, 0.0);
+    const auto restoredOffset = std::isfinite (savedOffset) ? savedOffset : 0.0;
+    ctx.engine.getSplAnalyzer().setCalibrationOffsetDb (restoredOffset);
 
     // ノイズフロアの復元（仕様 3.5.1: 測って保存する）
     const auto centersVar = ctx.settings.getValue (settingsFloorCentersKey);
@@ -341,12 +360,13 @@ void RtaSplTab::refreshFromSettings()
 
     weightingCombo.onChange();
     timeConstantCombo.onChange();
-    calibrationOffsetLabel.setText (strings::calibrationOffsetLabel + ": "
-                                       + juce::String (ctx.engine.getSplAnalyzer().getCalibrationOffsetDb(), 1)
-                                       + " dB",
+    const auto currentOffset = ctx.engine.getSplAnalyzer().getCalibrationOffsetDb();
+    const auto calibrated = std::abs (currentOffset) >= 1.0e-9;
+    calibrationOffsetLabel.setText (calibrated ? calibrationSummaryText (currentOffset, ctx.settings.getValue (settingsCalibrationSavedAtKey))
+                                               : strings::calibrationOffsetLabel + ": " + juce::String (currentOffset, 1) + " dB",
                                     juce::dontSendNotification);
     // 「未校正」警告はオフセットが 0 のときだけ出す（校正済みなら消す）
-    uncalibratedLabel.setVisible (std::abs (ctx.engine.getSplAnalyzer().getCalibrationOffsetDb()) < 1.0e-9);
+    uncalibratedLabel.setVisible (! calibrated);
 }
 
 void RtaSplTab::applyAnalyzerConfig()
@@ -534,10 +554,14 @@ void RtaSplTab::processCalibrationPending()
         const auto offset = eeq::dsp::RtaSplAnalyzer::calibrationOffsetFor (calibrationMeterValue, appDb, previousOffset);
         analyzer.setCalibrationOffsetDb (offset);
         uncalibratedLabel.setVisible (std::abs (offset) < 1.0e-9);
+        const auto savedAt = now.formatted ("%Y-%m-%d %H:%M");
         ctx.settings.setValue (settingsOffsetKey, offset);
+        ctx.settings.setValue (settingsCalibrationSavedAtKey, savedAt);
         ctx.settings.saveIfNeeded();
 
-        calibrationOffsetLabel.setText (strings::calibrationOffsetLabel + ": " + juce::String (offset, 1) + " dB",
+        calibrationOffsetLabel.setText (std::abs (offset) < 1.0e-9
+                                            ? strings::calibrationOffsetLabel + ": " + juce::String (offset, 1) + " dB"
+                                            : calibrationSummaryText (offset, savedAt),
                                         juce::dontSendNotification);
         eeq::log::write (juce::String ("SPL calibration: meter=") + juce::String (calibrationMeterValue, 1)
                          + " app(3 s energy average)=" + juce::String (appDb, 2) + " over "

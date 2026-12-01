@@ -10,8 +10,11 @@
     python3 tools/eea_ctl.py delay --ms 12.5
     python3 tools/eea_ctl.py raw '{"cmd":"channel","output":2}'
 
-トークンは既定で ~/Library/Logs/EasyEQAssistant/eeq.log の
-"automation server: ... token <token>" から読む。環境変数 EEA_TOKEN で上書きできる。
+トークンは既定でアプリ設定ディレクトリの automation.token
+(~/Library/Application Support/EasyEQAssistant/automation.token) から読む。
+後方互換として、旧版が ~/Library/Logs/EasyEQAssistant/eeq.log に残した
+"automation server: ... token <token>" もフォールバックで読む。
+環境変数 EEA_TOKEN で上書きできる。
 """
 import argparse
 import json
@@ -23,12 +26,20 @@ from pathlib import Path
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("EEA_PORT", "47823"))
+TOKEN_FILE = Path.home() / "Library/Application Support/EasyEQAssistant/automation.token"
 LOG = Path.home() / "Library/Logs/EasyEQAssistant/eeq.log"
 
 
 def read_token() -> str:
     if os.environ.get("EEA_TOKEN"):
         return os.environ["EEA_TOKEN"]
+    try:
+        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if token:
+            return token
+    except OSError:
+        pass
+    # 後方互換: 旧版はログに平文トークンを残していた。新規ログには出さない
     try:
         text = LOG.read_text(encoding="utf-8", errors="replace")
     except OSError:

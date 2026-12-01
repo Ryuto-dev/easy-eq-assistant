@@ -178,6 +178,9 @@ TEST (Exporters, WritingTwiceReplacesInsteadOfAppending)
     EXPECT_FALSE (second.contains ("OLD CONTENT"));
     EXPECT_EQ (first, second);
     EXPECT_EQ (second.indexOf ("type,frequency_hz"), second.lastIndexOf ("type,frequency_hz"));
+    // P-4: 有効/無効の帯域を判別できるよう enabled 列が付く
+    EXPECT_NE (second.indexOf ("type,frequency_hz,gain_db,q,enabled"), -1);
+    EXPECT_NE (second.indexOf ("bell,1000.00,-3.000,2.000,1"), -1);
 
     // WAV: 2回目の書き出しで長さの違う IR を書いても、読み戻すと2回目の内容だけ
     eeq::dsp::ImpulseResponse ir;

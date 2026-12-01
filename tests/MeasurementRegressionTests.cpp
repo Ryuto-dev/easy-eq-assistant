@@ -365,3 +365,37 @@ TEST (MeasurementRegression, CorrectionAndAppliedDelayGiveFlatPhase)
     for (const auto& p : points)
         EXPECT_NEAR (p.phaseDeg, 0.0f, 0.5f) << "f=" << p.freq;
 }
+
+// ---- D-5: 帯域内で位相が 360°〜720° 回っても 180° 反転しない ----
+// 2 kHz・1/3 oct・2.5 ms 未補正遅延（帯域内で約 415° 回転）で、中心位相が真値と
+// ±10° 以内になる。旧実装はアンラップ後に sin/cos の円平均を取っていたため
+// アンラップが無効化され、2 kHz で約 168°（真値 0°）に反転していた。
+TEST (MeasurementRegression, SmoothingPhaseDoesNotFlipWithinRotatingBand)
+{
+    constexpr double delaySamples = 120.0; // 2.5 ms @ 48 kHz
+    const auto frame = makeDelayFrame (32768, 48000.0, delaySamples);
+    const auto points = smoothToLogGrid (frame, 3, 1900.0, 2100.0, 21);
+
+    int checked = 0;
+
+    // 1/3 oct 帯域は幾何対称なので、bin を等重みで算術平均した位相は「帯域の線形平均周波数」
+    // （fc·(r + 1/r)/2, r = 2^(1/6)）での真値に一致する。±10° は bin 丸め（< 1 bin ≈ 1.3°）を
+    // 含んでも十分な余裕がある（180° 反転なら 100° 以上ずれる）。
+    const auto bandRatio = std::pow (2.0, 1.0 / 6.0);
+    const auto linearCenter = 0.5 * (bandRatio + 1.0 / bandRatio);
+
+    for (const auto& p : points)
+    {
+        if (p.count <= 0)
+            continue;
+
+        const auto meanFreq = p.freq * linearCenter;
+        const auto expected = std::remainder (-2.0 * pi * meanFreq * delaySamples / 48000.0, 2.0 * pi)
+                            * 180.0 / pi;
+
+        EXPECT_NEAR (p.phaseDeg, expected, 10.0) << "f=" << p.freq;
+        ++checked;
+    }
+
+    EXPECT_GT (checked, 10);
+}

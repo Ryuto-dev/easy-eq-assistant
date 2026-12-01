@@ -362,7 +362,12 @@ void AudioEngine::kickUiWatchdog() noexcept
 
 void AudioEngine::emergencyStop() noexcept
 {
-    eeq::log::write ("EMERGENCY STOP (Esc): stopping output and measurement");
+    // RT 最優先（S-4）: ログ・ロック・確保をここで行わない。停止要求と短フェード長を
+    // atomic で発行するだけにして、実際のフェードはオーディオスレッドに任せる。
+    // ログ記録は呼び出し側（MainComponent）で停止実行後に行う。
+    const auto rate = currentSampleRate.load (std::memory_order_relaxed);
+    const auto fadeSamples = (int) juce::jmax (1.0, emergencyFadeOutSeconds * (rate > 0.0 ? rate : 48000.0));
+    fadeOutLengthOverride.store (fadeSamples, std::memory_order_relaxed);
     stopExcitation();
     measurement.stopMeasurement();
 }
@@ -790,7 +795,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             break;
 
         case NoiseCommand::stop:
-            switchPending = false; // 停止要求が来たら切替後の再開はしない
+        {
+            // 緊急停止の短フェード指定があれば1度だけ消費する（S-4）
+            const auto requestedFade = fadeOutLengthOverride.exchange (0, std::memory_order_relaxed);
+            const auto normalFadeLength = juce::jmax (1, fadeOutLength.load (std::memory_order_relaxed));
 
             if (state == NoiseState::running || state == NoiseState::fadeIn)
             {
@@ -808,14 +816,48 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
 
                 state = NoiseState::fadeOut;
                 position = 0;
+                switchPending = false;
+                currentFadeOutLength = requestedFade > 0 ? requestedFade : normalFadeLength;
             }
+            else if (state == NoiseState::fadeOut)
+            {
+                // 構成切替フェード中や緊急停止では、現在の包絡からフェードを再基準化する。
+                // そのまま通常長のフェードへ切り替えると包絡が上向きにジャンプするため（S-4）。
+                if (switchPending || requestedFade > 0)
+                {
+                    const auto activeLength = switchPending
+                        ? switchFadeLength
+                        : (currentFadeOutLength > 0 ? currentFadeOutLength : normalFadeLength);
+                    const auto currentEnvelope = fadeEnvelopeAt (
+                        3, position, juce::jmax (1, activeLength),
+                        fadeStartEnvelope.load (std::memory_order_relaxed));
+
+                    fadeStartEnvelope.store (currentEnvelope, std::memory_order_relaxed);
+                    position = 0;
+                    switchPending = false;
+
+                    if (requestedFade > 0)
+                        currentFadeOutLength = requestedFade;
+                    else if (currentFadeOutLength <= 0)
+                        currentFadeOutLength = normalFadeLength;
+                }
+            }
+            else
+            {
+                switchPending = false;
+            }
+
             break;
+        }
 
         case NoiseCommand::none:
             break;
     }
 
-    const auto ceilingGain = juce::Decibels::decibelsToGain (outputCeilingDb.load (std::memory_order_relaxed));
+    // 天井ゲインは有限・正値だけを使う（S-8: NaN 天井で jlimit が無効化されるのを防ぐ）
+    auto ceilingGain = juce::Decibels::decibelsToGain (outputCeilingDb.load (std::memory_order_relaxed));
+    if (! std::isfinite (ceilingGain) || ceilingGain <= 0.0f)
+        ceilingGain = 0.0f;
 
     const float* refIn = (refIndex >= 0 && refIndex < numInputChannels) ? inputChannelData[refIndex] : nullptr;
     const float* measIn = (measIndex >= 0 && measIndex < numInputChannels) ? inputChannelData[measIndex] : nullptr;
@@ -847,13 +889,17 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         }
         else if (state == NoiseState::fadeOut)
         {
-            const auto length = switchPending ? switchFadeLength
-                                              : juce::jmax (1, fadeOutLength.load (std::memory_order_relaxed));
+            const auto length = switchPending
+                ? switchFadeLength
+                : juce::jmax (1, currentFadeOutLength > 0
+                                     ? currentFadeOutLength
+                                     : fadeOutLength.load (std::memory_order_relaxed));
             envelope = fadeEnvelopeAt (3, position, length, fadeStartEnvelope.load (std::memory_order_relaxed));
 
             if (++position >= length)
             {
                 position = 0;
+                currentFadeOutLength = 0;
 
                 if (switchPending)
                 {
@@ -949,8 +995,9 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         outPeak = juce::jmax (outPeak, std::abs (sample));
         outSumSquares += (double) sample * (double) sample;
 
-        // 系統ルーティング（仕様 3.3.4）: マスクが立っている出力chへ同じ励起信号を出す
-        for (int ch = 0; ch < numOutputChannels; ++ch)
+        // 系統ルーティング（仕様 3.3.4）: マスクが立っている出力chへ同じ励起信号を出す。
+        // 64ch 以上ではシフトを未定義動作にしない（S-8）
+        for (int ch = 0; ch < numOutputChannels && ch < 64; ++ch)
             if (auto* out = outputChannelData[ch])
                 out[i] = ((routingMask & ((uint64_t) 1 << ch)) != 0) ? sample : 0.0f;
 
@@ -1025,6 +1072,8 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 
     fadeInLength.store ((int) (fadeInSeconds * sampleRate), std::memory_order_relaxed);
     fadeOutLength.store ((int) (fadeOutSeconds * sampleRate), std::memory_order_relaxed);
+    fadeOutLengthOverride.store (0, std::memory_order_relaxed);
+    currentFadeOutLength = 0;
     uiWatchdogTimeoutSamples.store (uiWatchdogTimeoutSamplesFor (
                                         sampleRate, device->getCurrentBufferSizeSamples()),
                                     std::memory_order_release);
@@ -1099,18 +1148,21 @@ void AudioEngine::audioDeviceStopped()
     noiseState.store (NoiseState::idle, std::memory_order_relaxed);
     fadePosition.store (0, std::memory_order_relaxed);
     fadeStartEnvelope.store (0.0f, std::memory_order_relaxed);
+    fadeOutLengthOverride.store (0, std::memory_order_relaxed);
+    currentFadeOutLength = 0;
     playbackPosition.store (0, std::memory_order_relaxed);
 }
 
 void AudioEngine::fadeOutAndWait (int timeoutMs)
 {
-    if (! isExcitationAudible())
+    // 既に fadeOut 中でも早期リターンせず、idle まで待つ（S-4）。idle なら何もしない
+    if (noiseState.load (std::memory_order_relaxed) == NoiseState::idle)
         return;
 
     stopExcitation();
     const auto deadline = juce::Time::getMillisecondCounter() + (juce::uint32) juce::jmax (0, timeoutMs);
 
-    while (isExcitationAudible() || noiseState.load (std::memory_order_relaxed) == NoiseState::fadeOut)
+    while (noiseState.load (std::memory_order_relaxed) != NoiseState::idle)
     {
         if (juce::Time::getMillisecondCounter() > deadline || deviceManager.getCurrentAudioDevice() == nullptr)
             break;
@@ -1376,7 +1428,8 @@ void AudioEngine::restoreSavedAssignment (int numInputs, int numOutputs)
                               std::memory_order_relaxed);
 
         const auto savedCeiling = (float) settings->getDoubleValue ("outputCeilingDb", 0.0);
-        outputCeilingDb.store (juce::jlimit (-60.0f, 0.0f, savedCeiling), std::memory_order_relaxed);
+        const auto safeCeiling = std::isfinite (savedCeiling) ? juce::jlimit (-60.0f, 0.0f, savedCeiling) : -60.0f;
+        outputCeilingDb.store (safeCeiling, std::memory_order_relaxed);
     }
 
     if (settings != nullptr)
@@ -1387,6 +1440,12 @@ void AudioEngine::restoreSavedAssignment (int numInputs, int numOutputs)
         noiseLevelDb.store (juce::jlimit (-60.0f, outputLevelLimitDb, std::isfinite (savedLevel) ? savedLevel : defaultNoiseLevelDb),
                             std::memory_order_relaxed);
     }
+
+    // 起動時の Ref == Meas（内部参照でない同一物理ch）を防ぐ（S-8）。伝達関数が 0 dB で
+    // 平らになる誤測定を避けるため、内部参照へフォールバックする（issue #125 と同じ方針）
+    if (const auto r = refChannel.load (std::memory_order_relaxed);
+        r != internalRefChannel && r >= 0 && r == measChannel.load (std::memory_order_relaxed))
+        refChannel.store (internalRefChannel, std::memory_order_relaxed);
 }
 
 bool AudioEngine::checkInputHealth (juce::uint32 nowMs)

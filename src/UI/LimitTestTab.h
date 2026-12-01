@@ -32,6 +32,10 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
+    /** 実行中のテスト（ステップ/THD/熱圧縮）があれば安全に停止する（緊急停止の連動用）。
+        天井の復元はフェードアウト完了後に timerTick が行う */
+    void stopActiveTest();
+
 private:
     void startStepTest();
     void stopTest (bool automatic);
@@ -103,6 +107,8 @@ private:
 
     // テスト前の出力上限（issue #29: テスト終了後に通常測定へ戻す）
     bool ceilingOverridden = false;
+    // 停止後、フェードアウトが完全に終わってから天井を戻すまで待つ（S-1: 停止時の大音量サージ防止）
+    bool pendingCeilingRestore = false;
     float ceilingBeforeTestDb = 0.0f;
     float levelBeforeTestDb = -20.0f; // テスト前の出力レベル（issue #100）
 

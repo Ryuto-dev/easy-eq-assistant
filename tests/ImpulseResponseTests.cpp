@@ -148,3 +148,42 @@ TEST (ImpulseResponse, BinsWithoutReferenceEnergyAreExcluded)
     EXPECT_NEAR (irCoh.peakTimeSamples, delaySamples, 0.05);
     EXPECT_NEAR (irCoh.peakValue, 2.0 / 3.0, 0.01);
 }
+
+// D-2 (a): 織り込み済み遅延が FFT 長以上でも mod n エリアシングしない。
+// 旧実装は embedded 全体を循環 IFFT の位相に折り込んでいたため、8400 が
+// 8400 − 8192 = 208 サンプルに化けていた。
+TEST (ImpulseResponse, EmbeddedDelayBeyondFftSizeDoesNotAlias)
+{
+    const auto fftSize = 8192;
+    const auto embedded = 8400.0;
+    auto frame = makeFrame (fftSize, 48000.0, [] (int) { return std::complex<double> (1.0, 0.0); });
+    frame.refDelaySamples = embedded;
+
+    const auto ir = eeq::dsp::buildImpulseResponse (frame);
+
+    ASSERT_EQ ((int) ir.samples.size(), fftSize);
+    EXPECT_NEAR (ir.peakTimeSamples, embedded, 0.05);
+    EXPECT_NEAR (ir.peakValue, 1.0, 0.01);
+}
+
+// D-2 (b): 相対遅延が負（−1 サンプル）でも n−1（8191）に化けず、
+// refDelaySamples − 1 の絶対位置になる。
+TEST (ImpulseResponse, NegativeRelativeDelayWrapsWithoutBecomingMinusOneAsNMinusOne)
+{
+    const auto fftSize = 8192;
+    const auto embedded = 8400.0;
+    const auto frame = makeFrame (fftSize, 48000.0, [&] (int k)
+    {
+        // H(f) = e^{+j2πk/N}: −1 サンプルの遅延（1 サンプル進み）
+        const auto phase = 2.0 * juce::MathConstants<double>::pi * (double) k / (double) fftSize;
+        return std::polar (1.0, phase);
+    });
+
+    auto withDelay = frame;
+    withDelay.refDelaySamples = embedded;
+
+    const auto ir = eeq::dsp::buildImpulseResponse (withDelay);
+
+    EXPECT_NEAR (ir.peakTimeSamples, embedded - 1.0, 0.1);
+    EXPECT_NEAR (ir.peakValue, 1.0, 0.01);
+}

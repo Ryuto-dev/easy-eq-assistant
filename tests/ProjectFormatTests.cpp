@@ -189,7 +189,9 @@ TEST (ProjectFormat, GenerationBackupsAreRateLimitedAndPruned)
         old.replaceWithText ("{}");
         old.setLastModificationTime (juce::Time::getCurrentTime() - juce::RelativeTime::hours (5));
     }
-    for (auto& f : dir.findChildFiles (juce::File::findFiles, false, "project_2026*.eea"))
+    // 現在の年をハードコードせず、この実行で増えたバックアップ（直近 1 時間前扱い）だけを調整する
+    const auto currentYearPattern = "project_" + juce::String (juce::Time::getCurrentTime().getYear()) + "*.eea";
+    for (auto& f : dir.findChildFiles (juce::File::findFiles, false, currentYearPattern))
         f.setLastModificationTime (juce::Time::getCurrentTime() - juce::RelativeTime::hours (1));
 
     ASSERT_TRUE (store.saveToFile (file).isEmpty());

@@ -297,8 +297,13 @@ TEST (EQProposer, ValleySkipsDoNotConsumeBandBudget)
 
     const auto result = eeq::dsp::proposeEQ (input);
 
-    // 修正前は3回の試行がすべてノッチのスキップで消費され、帯域が0本だった
-    ASSERT_EQ ((int) result.bands.size(), 3);
+    // 修正前は3回の試行がすべてノッチのスキップで消費され、帯域が0本だった。
+    // D-6 で谷を残差判定から除外したため、2 つのピークをカットした時点で残差が
+    // 許容値以内になり収束する（旧実装は谷の残差が残り、3 本目を追加していた）。
+    // 重要なのはノッチのスキップが帯域予算を消費せず、ピークへのカットが提案されること。
+    ASSERT_GE ((int) result.bands.size(), 2);
+    ASSERT_LE ((int) result.bands.size(), 3);
+    EXPECT_TRUE (result.converged);
 
     bool cut120 = false, cut2800 = false;
 
@@ -312,6 +317,30 @@ TEST (EQProposer, ValleySkipsDoNotConsumeBandBudget)
 
     EXPECT_TRUE (cut120);
     EXPECT_TRUE (cut2800);
+}
+
+// D-6: 狭帯域ディップを除外したあと、除外点の残差が許容値を超えたまま残って
+// 収束判定が終わらない／不要な帯域を作るバグの回帰。250 Hz −8 dB・幅 0.15 oct の谷と
+// ±0.5 dB のフラット系で、帯域 0 本・converged == true になる。
+TEST (EQProposer, NarrowValleyExclusionConvergesWithoutSpuriousBands)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+
+    // 半値幅 0.15 oct のベル（Q = √(f1·f2)/(f2 − f1)）
+    const auto q = 1.0 / (std::pow (2.0, 0.075) - std::pow (2.0, -0.075));
+    auto measured = measureCascade ({ bell (250.0, -8.0, q) }, grid);
+
+    for (size_t i = 0; i < grid.size(); ++i)
+        measured[i] += 0.5 * std::sin (3.0 * std::log2 (grid[i])); // ±0.5 dB の緩やかな凹凸
+
+    auto input = makeInput (grid, measured);
+    input.allowValleyBoost = false;
+    input.residualToleranceDb = 1.5;
+
+    const auto result = eeq::dsp::proposeEQ (input);
+
+    EXPECT_TRUE (result.bands.empty());
+    EXPECT_TRUE (result.converged);
 }
 
 TEST (EQProposer, QEstimateInterpolatesHalfGainCrossings)

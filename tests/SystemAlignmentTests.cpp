@@ -34,6 +34,30 @@ eeq::dsp::SpectrumFrame toneFrame (double rate, double f, double gain, double ph
 
     return frame;
 }
+// 全帯域で振幅 1・遅延 delayMs のフレーム（P-5: 200 Hz の単一トーンだけだと
+// centerMs に答えを渡すトートロジーになってしまうため、広帯域で実際に遅らせて検証する）
+eeq::dsp::SpectrumFrame broadbandFrame (double rate, int fftSize, double delayMs)
+{
+    eeq::dsp::SpectrumFrame frame;
+    frame.fftSize = fftSize;
+    frame.sampleRate = rate;
+    frame.averages = 8;
+    const auto bins = (size_t) (fftSize / 2 + 1);
+    frame.transfer.assign (bins, {});
+    frame.coherence.assign (bins, 1.0f);
+    frame.magnitudeDb.assign (bins, 0.0f);
+
+    const auto binHz = rate / (double) fftSize;
+
+    for (size_t k = 1; k < bins; ++k)
+    {
+        const auto f = (double) k * binHz;
+        const auto phase = -2.0 * juce::MathConstants<double>::pi * f * delayMs * 0.001;
+        frame.transfer[k] = { (float) std::cos (phase), (float) std::sin (phase) };
+    }
+
+    return frame;
+}
 } // namespace
 
 // Ref で到達差を取り除いた単体測定でも、合成では早い A 側にだけ遅延を足す。
@@ -59,22 +83,29 @@ TEST (SystemAlignment, CompensatesDifferentReferenceDelaysOnce)
     EXPECT_EQ (assignment.delayBMs, 0);
 }
 
-// 同じ信号を B が 5 ms 遅らせて出すと、位相合わせは 5 ms・正相を見つける
-TEST (SystemAlignment, AlignsEqualSignalsToTheirDelayDifference)
+// B を実際に 5 ms 遅らせた広帯域フレームでは、位相合わせは符号規約どおり
+// relDelayMs ≈ −5 ms（B を 5 ms 進める = A を 5 ms 遅らせる）を推定する。
+// centerMs に答えを渡さず（0 ms）、探索範囲だけで見つけられることを確かめる
+TEST (SystemAlignment, AlignsBroadbandDelayedSystemWithoutAssumingTheAnswer)
 {
     const double rate = 48000.0;
-    const auto f = 200.0;                      // 5 ms = 1 周期。2π のあいまいさが 1 つある
-    auto a = toneFrame (rate, f, 1.0, 0.0);
-    auto b = toneFrame (rate, f, 1.0, 0.0);
-    b.refDelaySamples = 0.0;
+    const int fftSize = 16384;
+    auto a = broadbandFrame (rate, fftSize, 0.0);
+    auto b = broadbandFrame (rate, fftSize, 5.0); // B が 5 ms 遅れて届く
 
-    auto pair = eeq::dsp::align::makePair (a, b, f * 0.5, f * 2.0);
-    const auto result = eeq::dsp::align::alignByPhase (pair, f, /*centerMs*/ 5.0, /*rangeMs*/ 20.0, /*octaves*/ 1.0, 0.5);
+    auto pair = eeq::dsp::align::makePair (a, b, 100.0, 2000.0);
+    const auto result = eeq::dsp::align::alignByPhase (pair, /*crossoverHz*/ 200.0, /*centerMs*/ 0.0,
+                                                       /*rangeMs*/ 20.0, /*octaves*/ 1.0, /*minCoherence*/ 0.5);
 
-    EXPECT_TRUE (result.valid);
-    EXPECT_NEAR (result.relDelayMs, 5.0, 0.05);
+    ASSERT_TRUE (result.valid);
+    EXPECT_NEAR (result.relDelayMs, -5.0, 0.05);
     EXPECT_FALSE (result.invertB);
     EXPECT_GT (result.efficiency, 0.9);
+
+    // 合成の割り当てでは A に 5 ms を足す（B はそのまま）
+    const auto assignment = eeq::dsp::align::assignDelays (0.0, result.relDelayMs);
+    EXPECT_NEAR (assignment.delayAMs, 5.0, 0.05);
+    EXPECT_EQ (assignment.delayBMs, 0.0);
 }
 
 // B を極性反転して繋いだ系では、反転を勧める

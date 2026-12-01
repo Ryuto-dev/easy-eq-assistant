@@ -242,7 +242,12 @@ LimitTestTab::~LimitTestTab()
     if (thdAnalysisThread.joinable())
         thdAnalysisThread.join();
 
-    restoreCeilingAfterTest();
+    // フェードアウト完了を待てない場面（破棄時）は、念のためここで天井・レベルを戻す
+    if (pendingCeilingRestore || ceilingOverridden)
+    {
+        restoreCeilingAfterTest();
+        pendingCeilingRestore = false;
+    }
 }
 
 void LimitTestTab::overrideCeilingForTest()
@@ -315,6 +320,12 @@ void LimitTestTab::updateCoherenceNote (const eeq::dsp::SpectrumFrame* frame)
         coherenceNoteLabel.setText (text, juce::dontSendNotification);
 }
 
+void LimitTestTab::stopActiveTest()
+{
+    if (stepPhase != Phase::idle || thdPhase != ThdPhase::idle || thermalRunning)
+        stopTest (false);
+}
+
 void LimitTestTab::startStepTest()
 {
     if (stepPhase != Phase::idle || thdPhase != ThdPhase::idle || thermalRunning)
@@ -334,6 +345,19 @@ void LimitTestTab::startStepTest()
         return;
 
     const auto ceiling = *ceilingInput;
+
+    // 最初のステップの RMS がピークで天井を超えないよう、初期レベルも検証する（S-2）
+    auto initialLevel = -40.0;
+    if (initialLevel > ceiling - eeq::audio::AudioEngine::excitationCrestDb)
+        initialLevel = ceiling - eeq::audio::AudioEngine::excitationCrestDb;
+
+    if (initialLevel < -60.0)
+    {
+        progressLabel.setText (juce::String (u8"天井が低すぎるため開始できません（-60 dBFS 未満）"),
+                               juce::dontSendNotification);
+        return;
+    }
+
     overrideCeilingForTest();
     ctx.engine.setOutputCeilingDb ((float) ceiling);
     ctx.settings.setValue (settingsCeilingKey, ceiling);
@@ -341,7 +365,7 @@ void LimitTestTab::startStepTest()
 
     stepLevels.clear();
     stepSpl.clear();
-    stepLevel = -40.0;
+    stepLevel = initialLevel;
     stepPhase = Phase::settling;
     phaseDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (settleSeconds);
     testStartTime = juce::Time::getCurrentTime();
@@ -363,7 +387,9 @@ void LimitTestTab::stopTest (bool automatic)
     thermalRunning = false;
     ctx.engine.stopExcitation();
     ctx.engine.getMeasurement().stopMeasurement();
-    restoreCeilingAfterTest();
+    // 天井はすぐ戻さない（S-1: 150ms フェードアウト中に戻すと大音量バーストになる）。
+    // timerTick が idle を確認してから復元する
+    pendingCeilingRestore = true;
     startButton.setButtonText (strings::limitStartButton);
     thdButton.setButtonText (strings::limitThdButton);
     thermalButton.setButtonText (strings::limitThermalButton);
@@ -381,9 +407,27 @@ void LimitTestTab::startThdTest()
         || ! acknowledgeToggle.getToggleState())
         return;
 
+    // THD でも必ず天井を検証・適用する（S-2）。これまで検証しておらず、保存済みの高い
+    // レベルがそのまま出てスピーカーを壊す恐れがあった
+    const auto ceilingInput = readCeilingInput();
+
+    if (! ceilingInput.has_value())
+        return;
+
+    const auto ceiling = *ceilingInput;
+
+    // サイン波（クレスト約 3.01 dB）のピークが天井を超えないよう 3.5 dB の余裕を取る
+    const auto safeMax = ceiling - 3.5;
+    auto level = juce::jmin ((double) ctx.engine.getNoiseLevelDb(), safeMax);
+    level = juce::jmax (-60.0, level);
+
+    overrideCeilingForTest();
+    ctx.engine.setOutputCeilingDb ((float) ceiling);
+    ctx.engine.setNoiseLevelDb ((float) level);
+
     // 対数スイープを鳴らしてIRから高調波を分離する（仕様 3.7）
     // ピーク1.0で生成（issue #29: レベルはオーディオスレッドがRMS基準で掛ける）
-    thdLevel = ctx.engine.getNoiseLevelDb();
+    thdLevel = level;
     thdSampleRate = ctx.engine.getCurrentSampleRate();
     auto sweep = eeq::dsp::LogSweepGenerator::generate (thdSampleRate, 10.0, 20.0, 20000.0, 1.0f);
     ctx.engine.setSweep (std::move (sweep));
@@ -446,6 +490,17 @@ void LimitTestTab::timerTick()
     // 各測定の進行（メッセージスレッドで時分割。仕様 2. の (4) に沿い、重い処理は測定後に行う）
     const auto now = juce::Time::getCurrentTime();
 
+    // 停止後、フェードアウトが完全に終わってから天井・レベルを戻す（S-1）。
+    // フェード中に戻すとテスト前の高いレベルへ即座に跳ねて大音量バーストになる
+    if (pendingCeilingRestore)
+    {
+        if (! ctx.engine.isExcitationAudible() && ctx.engine.isExcitationIdle())
+        {
+            restoreCeilingAfterTest();
+            pendingCeilingRestore = false;
+        }
+    }
+
     // 新しい解析フレームの到着時だけ要約する。paint()は描画だけに保つ（issue #61）。
     auto frame = ctx.engine.getMeasurement().getLatestFrame();
 
@@ -459,8 +514,9 @@ void LimitTestTab::timerTick()
     if (stepPhase != Phase::idle)
     {
         const auto ceiling = (double) ctx.engine.getOutputCeilingDb(); // 開始時に検証・設定した値
-        const auto stepDb = std::max (0.5, stepEditor.getText().getDoubleValue());
-        const auto maxDuration = std::max (10.0, durationEditor.getText().getDoubleValue());
+        // ステップ幅は [0.5, 6.0] dB、上限時間は [10, 600] 秒へクランプする（S-2）
+        const auto stepDb = juce::jlimit (0.5, 6.0, stepEditor.getText().getDoubleValue());
+        const auto maxDuration = juce::jlimit (10.0, 600.0, durationEditor.getText().getDoubleValue());
 
         // 測定時間の上限（仕様 3.7）
         if ((now - testStartTime).inSeconds() > maxDuration)
@@ -578,8 +634,8 @@ void LimitTestTab::timerTick()
                         return;
                     }
 
-                    safeThis->thdPhase = ThdPhase::idle;
-                    safeThis->thdButton.setButtonText (strings::limitThdButton);
+                    // THD 完了時も stopTest 経由で天井・レベルを安全に遅延復元する（S-2）
+                    safeThis->stopTest (false);
                     safeThis->updateControlState();
 
                     if (! referenceCaptured)
@@ -640,6 +696,7 @@ void LimitTestTab::timerTick()
             thdButton.setButtonText (strings::limitThdButton);
             thdLabel.setText (juce::String (u8"THD解析用スレッドを開始できませんでした"),
                               juce::dontSendNotification);
+            pendingCeilingRestore = true; // 天井・レベルを安全に戻す（S-2）
             updateControlState();
         }
     }
@@ -657,10 +714,8 @@ void LimitTestTab::timerTick()
 
         if (now > thermalDeadline)
         {
-            thermalRunning = false;
-            thermalButton.setButtonText (strings::limitThermalButton);
-            ctx.engine.stopExcitation();
-            updateControlState();
+            // 自然終了でも stopTest を通す（S-1: 天井・レベルの復元漏れを解消）
+            stopTest (false);
             eeq::log::write ("limit test: thermal test finished");
         }
     }

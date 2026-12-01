@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -59,34 +61,42 @@ def main() -> int:
     if args.prompt:
         prompt_text += f"\n\n補足: {args.prompt}"
 
+    report_path = repo_root / report_rel
+    report_mtime_before = report_path.stat().st_mtime if report_path.exists() else 0.0
+
     for idx, model in enumerate(models, start=1):
         print(f"[run_worker] ({idx}/{len(models)}) role={args.role} model={model}", flush=True)
-        cmd = ["opencode", "run", "--auto", "--agent", args.role, "--model", model, prompt_text]
+        cmd = ["opencode", "run", "--standalone", "--auto", "--agent", args.role, "--model", model, prompt_text]
+        proc = subprocess.Popen(cmd, cwd=repo_root, start_new_session=True)
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=repo_root,
-                capture_output=True,
-                text=True,
-                timeout=args.timeout,
-            )
+            rc = proc.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
-            print(f"[run_worker] timeout ({args.timeout}s) on {model}, trying next fallback...", file=sys.stderr)
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+            if report_path.exists() and report_path.stat().st_mtime > report_mtime_before:
+                print(
+                    f"[run_worker] timeout ({args.timeout}s) on {model}, but {report_rel} was written; treating as done.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 0
+            print(f"[run_worker] timeout ({args.timeout}s) on {model}, trying next fallback...", file=sys.stderr, flush=True)
             continue
 
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        if proc.returncode == 0:
-            if proc.stdout:
-                print(proc.stdout)
+        if rc == 0:
             return 0
 
-        print(f"[run_worker] failed (rc={proc.returncode}) on {model}", file=sys.stderr)
-        if proc.stderr:
-            print(proc.stderr.strip(), file=sys.stderr)
-        if idx < len(models) and (proc.returncode != 0 or is_retryable(combined)):
-            print("[run_worker] falling back to next model...", file=sys.stderr)
+        print(f"[run_worker] failed (rc={rc}) on {model}", file=sys.stderr, flush=True)
+        if idx < len(models):
+            print("[run_worker] falling back to next model...", file=sys.stderr, flush=True)
             continue
-        return proc.returncode or 1
+        return rc or 1
 
     print("[run_worker] all fallback models exhausted.", file=sys.stderr)
     return 1

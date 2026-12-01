@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 
@@ -93,8 +94,18 @@ public:
     void setMeasChannel (int index) noexcept { measChannel.store (index, std::memory_order_relaxed); }
     void setOutputChannel (int index) noexcept
     {
-        outputChannel.store (index, std::memory_order_relaxed);
-        outputMask.store (index >= 0 ? (uint64_t) 1 << index : 0, std::memory_order_relaxed);
+        // 64ch 以上・負値ではシフトを未定義動作にしない（issue #126 / S-8）。
+        // 範囲外は「どこも鳴らさない」に倒し、ch0 へ誤って漏らさない
+        if (index >= 0 && index < 64)
+        {
+            outputChannel.store (index, std::memory_order_relaxed);
+            outputMask.store ((uint64_t) 1 << index, std::memory_order_relaxed);
+        }
+        else
+        {
+            outputChannel.store (noChannel, std::memory_order_relaxed);
+            outputMask.store (0ull, std::memory_order_relaxed);
+        }
     }
 
     /** 出力の系統ルーティング（仕様 3.3.4）。ビット t が立っている出力chに励起信号を出す。
@@ -144,6 +155,9 @@ public:
     float getNoiseLevelDb() const noexcept { return noiseLevelDb.load (std::memory_order_relaxed); }
     /** 音が出ている（フェードイン/定常）状態か */
     bool isExcitationAudible() const noexcept;
+    /** 出力が完全に止まった（idle）状態か。フェードアウト完了の確認に使う */
+    bool isExcitationIdle() const noexcept
+    { return noiseState.load (std::memory_order_relaxed) == NoiseState::idle; }
 
     /** 対数スイープを生成して渡す（UIスレッドで生成。長さ 2〜30 秒: 仕様 3.2） */
     void setSweep (std::vector<float> sweepSamples);
@@ -168,7 +182,12 @@ public:
 
     // 出力の安全装置（仕様 3.7 / 6.3）: 生成サンプルをこの dBFS でハードクリップする
     void setOutputCeilingDb (float ceilingDb) noexcept
-    { outputCeilingDb.store (ceilingDb, std::memory_order_relaxed); }
+    {
+        // NaN / Inf はそのまま保存せず、最も安全側（−60 dBFS）へ倒す（S-8）。
+        // 有効値は −60..0 dBFS にクランプする
+        const auto safe = std::isfinite (ceilingDb) ? juce::jlimit (-60.0f, 0.0f, ceilingDb) : -60.0f;
+        outputCeilingDb.store (safe, std::memory_order_relaxed);
+    }
     float getOutputCeilingDb() const noexcept { return outputCeilingDb.load (std::memory_order_relaxed); }
 
     /** ユニットRMSピンクノイズの実測クレスト（ピーク/RMS）。テストで 12〜16 dB に固定。
@@ -230,6 +249,8 @@ public:
     // これを超える出力レベルは確認ダイアログを出す（仕様 3.2: 既定 −20 dBFS）
     static constexpr float outputLevelLimitDb = -20.0f;
     static constexpr double fadeOutSeconds = 0.15;
+    /** 緊急停止（Esc）専用の短いフェード。通常停止 150 ms に対し 25 ms で素早く黙らせる（S-4） */
+    static constexpr double emergencyFadeOutSeconds = 0.025;
     static constexpr double uiWatchdogSilenceBudgetSeconds = 0.5;
 
     /** Reserve time for the fade and up to one block before the next block-start check. */
@@ -325,6 +346,9 @@ private:
     std::atomic<int> fadePosition { 0 };
     std::atomic<int> fadeInLength { 1 };
     std::atomic<int> fadeOutLength { 1 };
+    // 緊急停止（Esc）用の短フェード長。UI が書き、オーディオスレッドが停止開始時に1度だけ消費する。
+    // 0 は「指定なし（通常の fadeOutSeconds を使う）」
+    std::atomic<int> fadeOutLengthOverride { 0 };
     // フェード開始時点の包絡（issue #53: フェードイン中に停止しても現在のレベルから
     // フェードアウトする。running からの停止は 1.0）
     std::atomic<float> fadeStartEnvelope { 0.0f };
@@ -399,6 +423,8 @@ private:
     const std::vector<float>* appliedBuffer = nullptr;
     bool switchPending = false;
     bool pendingResumeAfterSwitch = false;
+    // 進行中フェードアウトの長さ（サンプル）。0 は fadeOutLength を使う（S-4: 緊急停止の短フェードを保持）
+    int currentFadeOutLength = 0;
 
     PinkNoiseGenerator noise;
     juce::AudioFormatManager formatManager;

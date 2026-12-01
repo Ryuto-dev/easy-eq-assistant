@@ -408,7 +408,11 @@ void VenueTab::saveFieldsToVenue()
     venue.roomWidthM = roomWidthEditor.getText().getDoubleValue();
     venue.roomDepthM = roomDepthEditor.getText().getDoubleValue();
     venue.roomHeightM = roomHeightEditor.getText().getDoubleValue();
-    venue.date = juce::Time::getCurrentTime();
+
+    // 会場の測定日は初回だけ入れる（P-2）。編集や書き出しのたびに現在時刻で上書きすると、
+    // 過去の会場の測定日が消えてしまう
+    if (venue.date.toMilliseconds() <= 0)
+        venue.date = juce::Time::getCurrentTime();
 }
 
 void VenueTab::micPointRowSelected (int row)

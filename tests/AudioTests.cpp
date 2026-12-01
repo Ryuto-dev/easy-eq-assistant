@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include <juce_dsp/juce_dsp.h>
@@ -390,6 +391,121 @@ TEST (Audio, ChannelMaskHandles64Channels)
     EXPECT_EQ (AudioEngine::channelMaskFor (63), 0x7fffffffffffffffull);
     EXPECT_EQ (AudioEngine::channelMaskFor (64), ~0ull);
     EXPECT_EQ (AudioEngine::channelMaskFor (128), ~0ull);
+}
+
+// S-8: 64ch 以上の指定で UB や ch0 への漏洩が起きない
+TEST (Audio, SetOutputChannelOutsideRangeDoesNotLeakToChannelZero)
+{
+    eeq::audio::AudioEngine engine (nullptr);
+
+    engine.setOutputChannel (1);
+    EXPECT_EQ (engine.getOutputChannel(), 1);
+    EXPECT_EQ (engine.getOutputRoutingMask(), 2ull);
+
+    engine.setOutputChannel (64);
+    EXPECT_EQ (engine.getOutputRoutingMask(), 0ull);
+    EXPECT_NE (engine.getOutputChannel(), 0);
+
+    engine.setOutputChannel (1000);
+    EXPECT_EQ (engine.getOutputRoutingMask(), 0ull);
+
+    engine.setOutputChannel (-5);
+    EXPECT_EQ (engine.getOutputRoutingMask(), 0ull);
+
+    engine.setOutputChannel (0);
+    EXPECT_EQ (engine.getOutputRoutingMask(), 1ull);
+}
+
+// S-8: NaN / Inf の天井がそのまま保存されず、安全な範囲へクランプされる
+TEST (Audio, SetOutputCeilingDbRejectsNonFiniteAndClamps)
+{
+    eeq::audio::AudioEngine engine (nullptr);
+
+    engine.setOutputCeilingDb (std::numeric_limits<float>::quiet_NaN());
+    auto ceiling = engine.getOutputCeilingDb();
+    EXPECT_TRUE (std::isfinite (ceiling));
+    EXPECT_GE (ceiling, -60.0f);
+    EXPECT_LE (ceiling, 0.0f);
+
+    engine.setOutputCeilingDb (std::numeric_limits<float>::infinity());
+    ceiling = engine.getOutputCeilingDb();
+    EXPECT_TRUE (std::isfinite (ceiling));
+    EXPECT_GE (ceiling, -60.0f);
+    EXPECT_LE (ceiling, 0.0f);
+
+    engine.setOutputCeilingDb (12.0f);
+    EXPECT_FLOAT_EQ (engine.getOutputCeilingDb(), 0.0f);
+
+    engine.setOutputCeilingDb (-120.0f);
+    EXPECT_FLOAT_EQ (engine.getOutputCeilingDb(), -60.0f);
+
+    engine.setOutputCeilingDb (-6.0f);
+    EXPECT_FLOAT_EQ (engine.getOutputCeilingDb(), -6.0f);
+}
+
+// S-4: 構成切替フェード中に緊急停止しても包絡が上向きにジャンプせず、
+// 50 ms 以内に idle になる
+TEST (Audio, EmergencyStopDuringSwitchFadeIsMonotonicAndQuick)
+{
+    using Engine = eeq::audio::AudioEngine;
+    using Access = eeq::audio::AudioEngineCallbackTestAccess;
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    TwoOutputTestDevice device;
+    Engine engine (nullptr);
+    Access::prepare (engine, device);
+    engine.setOutputRoutingMask (1);
+    engine.setExcitationSource (Engine::ExcitationSource::tone1k);
+    engine.setNoiseLevelDb (-20.0f);
+    engine.startExcitation();
+
+    std::vector<float> a (TwoOutputTestDevice::blockSize), b (TwoOutputTestDevice::blockSize);
+
+    for (int i = 0; i < 200; ++i)
+    {
+        engine.kickUiWatchdog();
+        Access::render2 (engine, a.data(), b.data(), (int) a.size());
+    }
+
+    ASSERT_TRUE (engine.isExcitationAudible());
+    ASSERT_GT (rmsOf (a, 0), 0.01);
+
+    // 構成切替を要求し、切替フェードの途中まで進める
+    engine.setOutputRoutingMask (2);
+
+    for (int i = 0; i < 3; ++i)
+    {
+        engine.kickUiWatchdog();
+        Access::render2 (engine, a.data(), b.data(), (int) a.size());
+    }
+
+    const auto beforeStopRms = rmsOf (a, 0) + rmsOf (b, 0);
+
+    engine.emergencyStop();
+
+    double previous = beforeStopRms;
+    int samplesRendered = 0;
+    bool reachedIdle = false;
+
+    for (int i = 0; i < 100; ++i)
+    {
+        Access::render2 (engine, a.data(), b.data(), (int) a.size());
+        samplesRendered += (int) a.size();
+
+        const auto current = rmsOf (a, 0) + rmsOf (b, 0);
+        EXPECT_LE (current, previous * 1.05 + 1.0e-4) << "block " << i; // 上向きジャンプなし
+        previous = current;
+
+        if (engine.isExcitationIdle())
+        {
+            reachedIdle = true;
+            break;
+        }
+    }
+
+    EXPECT_TRUE (reachedIdle);
+    EXPECT_LE (samplesRendered, (int) (Engine::emergencyFadeOutSeconds * TwoOutputTestDevice::sampleRate)
+                                    + TwoOutputTestDevice::blockSize);
 }
 
 } // namespace

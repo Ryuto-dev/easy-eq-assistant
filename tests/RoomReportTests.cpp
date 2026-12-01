@@ -228,9 +228,12 @@ TEST (RoomReport, WritesSampleWithData)
     }
 
     const auto data = eeq::core::report::collect (venue, "sample", "sample");
-    const auto dir = juce::File ("/tmp/eeq_sample_report");
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                         .getChildFile ("eeq_room_report_test_" + juce::String (juce::Random::getSystemRandom().nextInt64()));
+    dir.createDirectory();
     ASSERT_EQ (eeq::core::report::writeReport (data, dir), juce::String());
     EXPECT_TRUE (dir.getChildFile ("report.html").existsAsFile());
+    dir.deleteRecursively();
 }
 
 // CSV と書き出し: report.html / points.csv / reverb.csv ができる

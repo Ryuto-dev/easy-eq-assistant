@@ -81,3 +81,93 @@ TEST (MultiTimeWindow, ShortWindowsRemoveTheLateReflectionRippleAtHighFrequencie
     EXPECT_NEAR (mtw.crossoverFor (0), 175.8, 0.5);
     EXPECT_NEAR (mtw.crossoverFor (2), 2812.5, 0.5);
 }
+
+// D-4: 残留遅延 3 ms のフラット応答（|H| = 1）を MTW に通しても、短い窓の
+// 複素線形補間による偽ノッチが出ない（旧実装は 512 点窓で隣接 bin が約 101° ずれ、
+// 補間点の振幅が |cos(50.6°)| ≈ −3.9 dB まで落ちていた）。
+TEST (MultiTimeWindow, ResidualDelayDoesNotCreateFalseNotches)
+{
+    constexpr double rate = 48000.0;
+    constexpr int mainSize = 16384;
+    constexpr int delay = 144; // 3 ms
+    const auto total = (int) (rate * 8.0);
+
+    std::mt19937 rng (11);
+    std::normal_distribution<float> noise (0.0f, 0.2f);
+    std::vector<float> ref ((size_t) total), meas ((size_t) total, 0.0f);
+
+    for (auto& v : ref)
+        v = noise (rng);
+
+    for (int i = delay; i < total; ++i)
+        meas[(size_t) i] = ref[(size_t) (i - delay)];
+
+    eeq::dsp::AveragingConfig averaging;
+    averaging.mode = eeq::dsp::AveragingConfig::Mode::cumulative;
+    averaging.maxAverages = 256;
+
+    eeq::dsp::TransferFunctionAccumulator main;
+    main.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+    eeq::dsp::MultiTimeWindow mtw;
+    mtw.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+
+    for (int start = 0; start + 512 <= total; start += 512)
+    {
+        main.feedSamples (&ref[(size_t) start], &meas[(size_t) start], 512);
+        mtw.feedSamples (&ref[(size_t) start], &meas[(size_t) start], 512);
+    }
+
+    eeq::dsp::SpectrumFrame single, composite;
+    main.copyResult (single);
+    mtw.compose (single, composite);
+
+    // 3 ms のストリーム遅延があると、512 点窓の H1 は窓の重なりで帯域全体が約 −4.6 dB に
+    // なる（これは推定器の特性で偽ノッチではない）。ここでは MTW が帯域内で作る
+    // 「局所的な落ち込み」（補間による偽ノッチ）だけを、中央値からの偏差で評価する。
+    const auto binHz = rate / mainSize;
+    std::vector<double> magnitudes;
+
+    for (size_t k = (size_t) (5000.0 / binHz);
+         k < composite.magnitudeDb.size() && (double) k * binHz < 15000.0; ++k)
+        magnitudes.push_back ((double) composite.magnitudeDb[k]);
+
+    ASSERT_GT (magnitudes.size(), (size_t) 100);
+
+    std::sort (magnitudes.begin(), magnitudes.end());
+    const auto median = magnitudes[magnitudes.size() / 2];
+
+    for (const auto v : magnitudes)
+        EXPECT_LT (std::abs (v - median), 1.0) << "median " << median << " value " << v;
+}
+
+// D-4（直接検証）: フラット振幅（|H| = 1）で 3 ms の残留遅延（512 点窓で隣接 bin が 101°）を
+// 持つ短窓でも、補間点の振幅が 1（0 dB）から 1 dB 以上落ちない。
+// 旧実装の複素線形補間は |cos(50.6°)| ≈ −3.9 dB になっていた。
+TEST (MultiTimeWindow, InterpolateTransferKeepsFlatMagnitudeUnderResidualDelay)
+{
+    eeq::dsp::SpectrumFrame window;
+    window.fftSize = 512;
+    window.sampleRate = 48000.0;
+    window.transfer.resize ((size_t) window.fftSize / 2 + 1);
+    window.averages = 16;
+
+    const auto delay = 144.0; // 3 ms @ 48 kHz
+
+    for (size_t k = 0; k < window.transfer.size(); ++k)
+    {
+        const auto phase = -2.0 * juce::MathConstants<double>::pi * (double) k * delay / (double) window.fftSize;
+        window.transfer[k] = std::polar (1.0f, (float) phase);
+    }
+
+    const auto binHz = window.sampleRate / (double) window.fftSize;
+
+    for (const auto i0 : { 20.0, 60.0, 100.0, 140.0, 180.0, 220.0 })
+    {
+        for (const auto t : { 0.25, 0.5, 0.75 })
+        {
+            const auto h = eeq::dsp::MultiTimeWindow::interpolateTransfer (window, (i0 + t) * binHz);
+            const auto db = 20.0 * std::log10 (std::max (std::abs (h), 1.0e-12));
+            EXPECT_LT (std::abs (db), 1.0) << "i0=" << i0 << " t=" << t;
+        }
+    }
+}

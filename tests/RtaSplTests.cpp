@@ -357,6 +357,25 @@ TEST (RtaSpl, WeightingIirMatchesDefinition)
     }
 }
 
+// D-1: 重み付けフィルタの r 探索を 1/3 oct グリッド（20 Hz〜20 kHz）で行い、
+// 48 kHz / 44.1 kHz の高域（10〜16 kHz）でも IEC 61672 の定義式に ±0.5 dB で一致する。
+// 旧実装は 1/10 oct（309 Hz〜2.45 kHz）でしか最適化しておらず、16 kHz で −6.4 dB 相当まで外れていた。
+TEST (RtaSpl, HighFrequencyWeightingIirMatchesDefinitionAt48And44K)
+{
+    using W = eeq::dsp::RtaSplAnalyzer::Weighting;
+
+    for (const auto fs : { 48000.0, 44100.0 })
+    {
+        for (const auto f : { 10000.0, 12500.0, 16000.0 })
+        {
+            EXPECT_NEAR (eeq::dsp::RtaSplAnalyzer::weightingFilterResponseDb (W::aWeighted, f, fs),
+                         eeq::dsp::RtaSplAnalyzer::aWeightingDb (f), 0.5) << "A fs=" << fs << " f=" << f;
+            EXPECT_NEAR (eeq::dsp::RtaSplAnalyzer::weightingFilterResponseDb (W::cWeighted, f, fs),
+                         eeq::dsp::RtaSplAnalyzer::cWeightingDb (f), 0.5) << "C fs=" << fs << " f=" << f;
+        }
+    }
+}
+
 // #116: 帯域中心は IEC 61260 の基数10（1000·10^(0.3n/b)）。1 kHz バンドの中心が 1000 Hz ちょうどで、
 // 48 kHz では上端が fs/2 未満なので 20 kHz バンドを含む（旧実装は 1015.9 Hz、最上位 16.26 kHz）
 TEST (RtaSpl, BandCentresFollowIec61260Base10)

@@ -117,6 +117,9 @@ public:
     /** ループバック補正の状態表示を最新化する（起動時の復元後にMainComponentから呼ぶ） */
     void refreshLoopbackStatus() { updateLoopbackUi(); }
 
+    /** 進行中のループバック測定を破棄して停止する（緊急停止の連動用。結果は保存しない） */
+    void cancelLoopback();
+
 private:
     // ---- 遅延 ----
     void updateDelayReadout();

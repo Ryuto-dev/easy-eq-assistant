@@ -8,8 +8,6 @@
       "models": [
         "opencode/deepseek-v4.1-flash-free",
         "nvidia/z-ai/glm-5.3-flash",
-        "openrouter/deepseek/deepseek-v4-flash:free",
-        "openrouter/qwen/qwen3-coder:free",
         "sakura/preview/GLM-5.3-Flash",
         "sakura/preview/DeepSeek-V4.1-Flash-1017"
       ],

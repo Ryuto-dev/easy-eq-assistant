@@ -110,8 +110,15 @@ ImpulseResponse buildImpulseResponse (const SpectrumFrame& frame, const ImpulseR
     std::vector<float> buffer ((size_t) n * 2, 0.0f);
 
     // フレームに織り込み済みの遅延（Ref 遅延補償・システム補正: issue #106 / #108）を戻して、
-    // IR を実時間（出力から入力まで）の位置に置く。e^{-j2πkE/N} を掛けると E サンプル遅れる
+    // IR を実時間（出力から入力まで）の位置に置く。
+    //
+    // embedded 全体を長さ n の循環 IFFT の位相に折り込むと、embedded >= n/2 で mod n の
+    // 循環エリアシングが起き、負の遅延は n-1 に化ける（D-2）。そこで整数部は IFFT の後で
+    // 循環シフト（表示波形用）、小数部だけを位相回転として IFFT に掛け、ピーク位置は
+    // 相対 IR のピークを [-n/2, n/2) に折り返してから embedded を足して求める。
     const auto embedded = frame.refDelaySamples;
+    const auto intDelay = std::round (embedded);
+    const auto fracDelay = embedded - intDelay;
 
     for (int k = 0; k <= n / 2; ++k)
     {
@@ -122,8 +129,8 @@ ImpulseResponse buildImpulseResponse (const SpectrumFrame& frame, const ImpulseR
 
         auto h = std::complex<double> (frame.transfer[(size_t) k].real(), frame.transfer[(size_t) k].imag()) * (double) w;
 
-        if (embedded != 0.0)
-            h *= std::polar (1.0, -2.0 * juce::MathConstants<double>::pi * (double) k * embedded / (double) n);
+        if (fracDelay != 0.0)
+            h *= std::polar (1.0, -2.0 * juce::MathConstants<double>::pi * (double) k * fracDelay / (double) n);
 
         buffer[(size_t) k * 2] = (float) h.real();
         buffer[(size_t) k * 2 + 1] = (float) h.imag();
@@ -137,19 +144,17 @@ ImpulseResponse buildImpulseResponse (const SpectrumFrame& frame, const ImpulseR
 
     fft.performRealOnlyInverseTransform (buffer.data());
 
-    // JUCE の実数逆FFTは 1/N 正規化済み（H=1 が単位インパルスになる）
-    out.samples.resize ((size_t) n);
-
-    for (int i = 0; i < n; ++i)
-        out.samples[(size_t) i] = buffer[(size_t) i];
-
-    // ピーク位置（サブサンプル補間）
+    // JUCE の実数逆FFTは 1/N 正規化済み（H=1 が単位インパルスになる）。
+    // buffer は embedded を含まない相対 IR（小数部の遅延だけが掛かっている）。
+    // ピーク位置は相対 IR から求め、[-n/2, n/2) に折り返してから embedded を足す。
+    // 長さ n の循環列のピークをそのまま使うと、負の遅延が n-1 に化け、
+    // embedded >= n/2 で mod n エリアシングが起きる（D-2）。
     int peakIndex = 0;
     double peakAbs = 0.0;
 
     for (int i = 0; i < n; ++i)
     {
-        const auto a = std::abs ((double) out.samples[(size_t) i]);
+        const auto a = std::abs ((double) buffer[(size_t) i]);
 
         if (a > peakAbs)
         {
@@ -159,10 +164,22 @@ ImpulseResponse buildImpulseResponse (const SpectrumFrame& frame, const ImpulseR
     }
 
     // 符号付きの値でサブサンプル補間する（#118）
-    const auto fractional = subsamplePeakOffset (out.samples.data(), n, peakIndex);
+    const auto fractional = subsamplePeakOffset (buffer.data(), n, peakIndex);
+    auto relPeak = (double) peakIndex + fractional;
 
-    out.peakTimeSamples = (double) peakIndex + fractional;
-    out.peakValue = out.samples[(size_t) peakIndex];
+    if (relPeak > 0.5 * (double) n)
+        relPeak -= (double) n;
+
+    // 表示波形は従来どおり embedded の整数部だけ循環シフトした位置に置く
+    // （DelayIrTab は out.samples を 0..n-1 で描画する）。
+    const auto shift = (int) (((long long) std::llround (intDelay) % n + n) % n);
+    out.samples.resize ((size_t) n);
+
+    for (int i = 0; i < n; ++i)
+        out.samples[(size_t) ((i + shift) % n)] = buffer[(size_t) i];
+
+    out.peakTimeSamples = relPeak + intDelay;
+    out.peakValue = buffer[(size_t) peakIndex];
 
     return out;
 }

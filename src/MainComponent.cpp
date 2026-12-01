@@ -4,6 +4,10 @@
 
 #include <cmath>
 
+#if JUCE_MAC || JUCE_LINUX || JUCE_BSD
+#include <sys/stat.h>
+#endif
+
 #include "Core/Log.h"
 #include "Core/RoomReport.h"
 #include "DSP/ImpulseResponseBuilder.h"
@@ -270,6 +274,16 @@ MainComponent::MainComponent()
             }
 
             const auto requestedPort = settings->getIntValue ("automationPort", 47823);
+
+            // トークンをログへ平文で出さない（S-3 / issue #155）。アプリ設定ディレクトリに
+            // automation.token を 0600 で作り、ログにはファイルパスだけを残す
+            auto tokenFile = settings->getFile().getParentDirectory().getChildFile ("automation.token");
+            tokenFile.getParentDirectory().createDirectory();
+            tokenFile.replaceWithText (token);
+#if JUCE_MAC || JUCE_LINUX || JUCE_BSD
+            ::chmod (tokenFile.getFullPathName().toRawUTF8(), 0600);
+#endif
+
             const auto actualPort = automationServer.start (
                 requestedPort,
                 [this] (const juce::String& command, const juce::var& request)
@@ -279,7 +293,8 @@ MainComponent::MainComponent()
                 token);
 
             if (actualPort > 0)
-                eeq::log::write ("automation server: 127.0.0.1:" + juce::String (actualPort) + " token " + token);
+                eeq::log::write ("automation server: 127.0.0.1:" + juce::String (actualPort)
+                                 + " token-file " + tokenFile.getFullPathName());
             else
                 eeq::log::write ("automation server: FAILED to listen on port " + juce::String (requestedPort));
         }
@@ -304,6 +319,17 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
     {
         return args != nullptr && args->hasProperty (key) ? (double) args->getProperty (key) : fallback;
     };
+
+    // 本番モード中は、事故につながる操作を自動化 API から拒否する（S-3 / issue #155）。
+    // 読み取り系（state / spl / frame など）は従来どおり利用できる
+    if (liveOverlay.isVisible())
+    {
+        if (command == "channel" || command == "setDevices")
+            return makeError (juce::String (u8"本番モード中は出力・デバイスの変更はできません"));
+
+        if ((command == "noise" || command == "sweep") && getString ("action").toLowerCase() == "start")
+            return makeError (juce::String (u8"本番モード中は励起信号を開始できません"));
+    }
 
     auto& measurement = engine.getMeasurement();
 
@@ -582,10 +608,27 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
     if (command == "noise")
     {
+        // action を先に検証する（不正 action でレベルだけ変わらないようにする。S-3）
         const auto action = getString ("action").toLowerCase();
 
+        if (action != "start" && action != "stop")
+            return makeError (juce::String (u8"action は start か stop です"));
+
         if (has ("levelDb"))
-            engine.setNoiseLevelDb ((float) getDouble ("levelDb"));
+        {
+            const auto requested = getDouble ("levelDb");
+
+            if (! std::isfinite (requested))
+                return makeError (juce::String (u8"levelDb が不正です"));
+
+            // −20 dBFS 超は自動操作からは許可しない（-20 を超える大音量は UI での確認を要する）
+            if (requested > (double) eeq::audio::AudioEngine::outputLevelLimitDb)
+                return makeError (juce::String (
+                    u8"−20 dBFS 超は安全のためアプリ UI からの確認が必要です"));
+
+            engine.setNoiseLevelDb ((float) juce::jlimit (-60.0, (double) eeq::audio::AudioEngine::outputLevelLimitDb,
+                                                          requested));
+        }
 
         if (action == "start")
         {
@@ -595,14 +638,10 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             engine.startExcitation();
             eeq::log::write ("automation: noise start (pink)");
         }
-        else if (action == "stop")
+        else
         {
             engine.stopExcitation();
             eeq::log::write ("automation: noise stop");
-        }
-        else
-        {
-            return makeError (juce::String (u8"action は start か stop です"));
         }
 
         auto* o = new juce::DynamicObject();
@@ -634,17 +673,40 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
     if (command == "channel")
     {
-        if (has ("output"))
-            engine.setOutputChannel ((int) getDouble ("output"));
-
-        if (has ("ref"))
-            engine.setRefChannel ((int) getDouble ("ref"));
-
-        if (has ("meas"))
-            engine.setMeasChannel ((int) getDouble ("meas"));
-
         if (has ("routingMask"))
-            engine.setOutputRoutingMask ((juce::uint64) (juce::int64) getDouble ("routingMask"));
+        {
+            const auto maskValue = getDouble ("routingMask");
+
+            if (! std::isfinite (maskValue) || maskValue < 0.0)
+                return makeError (juce::String (u8"routingMask は 0 以上の整数で指定してください"));
+
+            engine.setOutputRoutingMask ((juce::uint64) (juce::int64) maskValue);
+        }
+
+        if (has ("output"))
+        {
+            const auto out = getDouble ("output");
+
+            if (! std::isfinite (out) || out < -1.0 || out >= 64.0)
+                return makeError (juce::String (u8"output は 0〜63（または -1）で指定してください"));
+
+            engine.setOutputChannel ((int) out);
+        }
+
+        // Ref と Meas に同じ物理チャンネルを指定させない（0 dB で平らな誤測定になる。S-3）
+        if (has ("ref") || has ("meas"))
+        {
+            const auto newRef = has ("ref") ? (int) getDouble ("ref") : engine.getRefChannel();
+            const auto newMeas = has ("meas") ? (int) getDouble ("meas") : engine.getMeasChannel();
+
+            if (newRef >= 0 && newRef == newMeas)
+                return makeError (juce::String (u8"ref と meas に同じ物理チャンネルは指定できません"));
+
+            if (has ("ref"))
+                engine.setRefChannel (newRef);
+            if (has ("meas"))
+                engine.setMeasChannel (newMeas);
+        }
 
         auto* o = new juce::DynamicObject();
         o->setProperty ("outputChannel", engine.getOutputChannel());
@@ -1639,7 +1701,11 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
     {
         if (key.isKeyCode (juce::KeyPress::escapeKey))
         {
+            // 緊急停止（S-4）: 出力停止後、進行中のテスト・ループバック測定も一斉にキャンセルする
             engine.emergencyStop();
+            limitTab.stopActiveTest();
+            delayTab.cancelLoopback();
+            eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
             return true;
         }
 
@@ -1707,8 +1773,12 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
 
     if (key.isKeyCode (juce::KeyPress::escapeKey))
     {
-        // 緊急停止（仕様 6.3）: 出力をフェードアウトして測定も止める
+        // 緊急停止（仕様 6.3）: 出力をフェードアウトして測定も止める。
+        // 進行中の上限テスト・ループバック測定も一斉にキャンセルする（S-4）
         engine.emergencyStop();
+        limitTab.stopActiveTest();
+        delayTab.cancelLoopback();
+        eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
         return true;
     }
 
@@ -1722,6 +1792,9 @@ bool MainComponent::keyPressed (const juce::KeyPress& key, juce::Component* orig
     if (key.isKeyCode (juce::KeyPress::escapeKey))
     {
         engine.emergencyStop();
+        limitTab.stopActiveTest();
+        delayTab.cancelLoopback();
+        eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
         return true;
     }
 

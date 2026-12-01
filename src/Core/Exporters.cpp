@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 
 namespace eeq::core::exporters
@@ -17,16 +18,22 @@ class TextFileWriter
 {
 public:
     // 一時ファイルに書き、finalize() で対象と差し替える（issue #120: 同名に書き出すと
-    // 既存ファイルの末尾へ追記されて CSV/REW が壊れていた）
-    explicit TextFileWriter (const juce::File& fileToWrite)
+    // 既存ファイルの末尾へ追記されて CSV/REW が壊れていた）。
+    // writeBom = false は REW 用（P-4: BOM があると REW が先頭の * コメント行を読めない）
+    explicit TextFileWriter (const juce::File& fileToWrite, bool writeBom = true)
         : target (fileToWrite), temp (fileToWrite)
     {
         stream = temp.getFile().createOutputStream();
 
         if (stream != nullptr && stream->openedOk())
         {
-            const unsigned char bom[] = { 0xEF, 0xBB, 0xBF };
-            ok = stream->write (bom, 3);
+            ok = true;
+
+            if (writeBom)
+            {
+                const unsigned char bom[] = { 0xEF, 0xBB, 0xBF };
+                ok = stream->write (bom, 3);
+            }
         }
     }
 
@@ -59,13 +66,30 @@ private:
 std::string doubleToStdString (double value, int decimals)
 {
     std::ostringstream s;
+    // OS のロケールによって小数点が "," になると CSV/REW が壊れるので必ず "." にする（P-4）
+    s.imbue (std::locale::classic());
     s << std::fixed << std::setprecision (decimals) << value;
     return s.str();
+}
+
+// 書き出し可能な測定データか（P-4: 壊れたフレームで 0 除算・範囲外参照をしない）
+bool frameIsWritable (const eeq::dsp::SpectrumFrame& frame) noexcept
+{
+    return frame.fftSize > 0 && frame.sampleRate > 0.0 && frame.magnitudeDb.size() >= 2;
+}
+
+// 添字 k の値。配列が短い壊れたデータでも範囲外参照せず 0 を返す
+float valueAt (const std::vector<float>& values, size_t index) noexcept
+{
+    return index < values.size() ? values[index] : 0.0f;
 }
 } // namespace
 
 juce::String writeSnapshotCsv (const eeq::dsp::SpectrumFrame& frame, const juce::File& file)
 {
+    if (! frameIsWritable (frame))
+        return juce::String (u8"書き出せる測定データがありません: ") + file.getFullPathName();
+
     TextFileWriter writer (file);
 
     if (! writer.isOpen())
@@ -85,8 +109,8 @@ juce::String writeSnapshotCsv (const eeq::dsp::SpectrumFrame& frame, const juce:
 
         writer.writeLine (doubleToStdString (freq, 2) + ","
                           + doubleToStdString (frame.magnitudeDb[(size_t) k], 3) + ","
-                          + doubleToStdString (frame.phaseDeg[(size_t) k], 3) + ","
-                          + doubleToStdString (frame.coherence[(size_t) k], 4) + "\n");
+                          + doubleToStdString (valueAt (frame.phaseDeg, (size_t) k), 3) + ","
+                          + doubleToStdString (valueAt (frame.coherence, (size_t) k), 4) + "\n");
     }
 
     return writer.finalize() ? juce::String()
@@ -96,7 +120,11 @@ juce::String writeSnapshotCsv (const eeq::dsp::SpectrumFrame& frame, const juce:
 juce::String writeSnapshotRewText (const eeq::dsp::SpectrumFrame& frame, const juce::String& curveName,
                                    const juce::File& file)
 {
-    TextFileWriter writer (file);
+    if (! frameIsWritable (frame))
+        return juce::String (u8"書き出せる測定データがありません: ") + file.getFullPathName();
+
+    // REW は先頭の * コメント行を BOM なしで期待する（P-4）
+    TextFileWriter writer (file, false);
 
     if (! writer.isOpen())
         return juce::String (u8"ファイルに書き込めませんでした: ") + file.getFullPathName();
@@ -117,7 +145,7 @@ juce::String writeSnapshotRewText (const eeq::dsp::SpectrumFrame& frame, const j
 
         writer.writeLine (doubleToStdString (freq, 2) + "\t"
                           + doubleToStdString (frame.magnitudeDb[(size_t) k], 3) + "\t"
-                          + doubleToStdString (frame.phaseDeg[(size_t) k], 3) + "\n");
+                          + doubleToStdString (valueAt (frame.phaseDeg, (size_t) k), 3) + "\n");
     }
 
     return writer.finalize() ? juce::String()
@@ -201,7 +229,7 @@ juce::String writeEQProposalCsv (const std::vector<eeq::dsp::peq::Band>& bands, 
     if (! writer.isOpen())
         return juce::String (u8"ファイルに書き込めませんでした: ") + file.getFullPathName();
 
-    writer.writeLine ("type,frequency_hz,gain_db,q\n");
+    writer.writeLine ("type,frequency_hz,gain_db,q,enabled\n");
 
     for (const auto& band : bands)
     {
@@ -219,7 +247,8 @@ juce::String writeEQProposalCsv (const std::vector<eeq::dsp::peq::Band>& bands, 
         writer.writeLine (std::string (type) + ","
                           + doubleToStdString (band.frequency, 2) + ","
                           + doubleToStdString (band.gainDb, 3) + ","
-                          + doubleToStdString (band.q, 3) + "\n");
+                          + doubleToStdString (band.q, 3) + ","
+                          + (band.enabled ? "1" : "0") + "\n");
     }
 
     return writer.finalize() ? juce::String()

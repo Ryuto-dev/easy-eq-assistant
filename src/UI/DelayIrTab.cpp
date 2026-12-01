@@ -537,7 +537,7 @@ DelayIrTab::DelayIrTab (UiContext& context)
             systemList.updateContent();
 
             // 測定対象がこの系統だった場合はルーティングも張り直す
-            if (exciteTarget == row)
+            if (exciteTarget == row && channel >= 0 && channel < 64)
                 ctx.engine.setOutputRoutingMask ((uint64_t) 1 << channel);
         }
     };
@@ -1267,6 +1267,25 @@ void DelayIrTab::finishLoopbackMeasurement()
                      + juce::String (ctx.correction.getRoundtripDelaySamples(), 2) + " samples, averages="
                      + juce::String (frame.averages));
     updateLoopbackUi();
+}
+
+void DelayIrTab::cancelLoopback()
+{
+    if (! loopbackRanging)
+        return;
+
+    // 緊急停止に連動して、進行中のループバック測定を破棄する（S-4）。
+    // 検証・保存は行わず、平均も残さない
+    loopbackRanging = false;
+    ctx.state.suspendReferenceDelay.store (false);
+    ctx.engine.getMeasurement().stopMeasurement();
+    ctx.engine.stopExcitation();
+    loopbackMeasureButton.setEnabled (true);
+    loopbackMeasureButton.setButtonText (strings::loopbackMeasureButton);
+    loopbackStatusLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::danger));
+    loopbackStatusLabel.setText (juce::String (u8"緊急停止によりループバック測定を中止しました"),
+                                 juce::dontSendNotification);
+    eeq::log::write ("loopback: measurement cancelled by emergency stop");
 }
 
 void DelayIrTab::updateLoopbackUi()

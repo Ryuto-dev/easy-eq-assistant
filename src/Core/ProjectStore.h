@@ -196,6 +196,10 @@ public:
     void restoreSystemCorrection (eeq::core::SystemCorrection& outCorrection) const;
 
 private:
+    /** 保存処理同士の衝突を防ぐ（自動保存のワーカースレッドと UI スレッドの保存が重なっても
+        バックアップ作成・一時ファイル置換が絡み合わないようにする） */
+    static juce::CriticalSection saveSection;
+
     static juce::String writeProjectJson (const juce::var& object, const juce::File& file);
     static juce::var venueToVar (const Venue& venue);
     static Venue venueFromVar (const juce::var& v);

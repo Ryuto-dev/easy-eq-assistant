@@ -1,6 +1,7 @@
 #include "ApplyValues.h"
 
 #include <cmath>
+#include <cstdint>
 
 #include "Buttons.h"
 #include "Strings.h"
@@ -279,6 +280,17 @@ public:
         selectButton.onClick = [this]
         {
             ctx.state.currentSystemName = sys().name;
+
+            // 「この系統を測る」は、対象系統の出力chへ励起ルーティングも同期する（S-5）。
+            // これが抜けていると、別の系統を測ったつもりで前の系統から音が出続けていた
+            const auto channel = sys().outputChannel;
+
+            if (channel >= 0 && channel < 64)
+                ctx.engine.setOutputRoutingMask ((std::uint64_t) 1 << channel);
+            else
+                ctx.engine.setOutputRoutingMask ((std::uint64_t) 1
+                                                 << juce::jlimit (0, 63, juce::jmax (0, ctx.engine.getOutputChannel())));
+
             notify();
         };
         addAndMakeVisible (selectButton);

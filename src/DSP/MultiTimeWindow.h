@@ -47,10 +47,51 @@ public:
         {
             sizes[(size_t) w] = juce::jmin (mainFftSize / 2, baseSizes[w] * scale);
             AveragingConfig config;
-            config.mode = AveragingConfig::Mode::exponential;
-            config.maxAverages = juce::jlimit (1, 256, (int) std::lround (spanSamples / (sizes[(size_t) w] * 0.5)));
+            // メインと同じ平均モードに揃える（cumulative / fifo / exponential）。上限を 4096 まで
+            // 許し、短い窓でもメインと同じ時間幅ぶんの平均を確保する（D-4）。
+            config.mode = mainAveraging.mode;
+            config.maxAverages = juce::jlimit (1, 4096, (int) std::lround (spanSamples / (sizes[(size_t) w] * 0.5)));
             accumulators[(size_t) w].configure (sizes[(size_t) w], rate, config, windowMethod);
         }
+    }
+
+    /** 短い窓の transfer を周波数 f で補間する。
+        複素数のまま線形補間すると、隣接 bin の位相差で振幅が |cos(Δφ/2)| に落ちて
+        偽のノッチになる（3 ms の残留遅延なら 512 点窓で約 101° ずれる → −3.9 dB）。
+        振幅と、最短角でアンラップした位相を別々に補間して再構成する（D-4）。 */
+    [[nodiscard]] static std::complex<double> interpolateTransfer (const SpectrumFrame& window, double f)
+    {
+        if (window.fftSize <= 0 || window.sampleRate <= 0.0 || window.transfer.size() < 2)
+            return {};
+
+        const auto pos = f / (window.sampleRate / (double) window.fftSize);
+        const auto i0 = juce::jlimit<size_t> (0, window.transfer.size() - 2, (size_t) pos);
+        const auto t = juce::jlimit (0.0, 1.0, pos - (double) i0);
+        const std::complex<double> a (window.transfer[i0].real(), window.transfer[i0].imag());
+        const std::complex<double> b (window.transfer[i0 + 1].real(), window.transfer[i0 + 1].imag());
+
+        const auto magA = std::abs (a);
+        const auto magB = std::abs (b);
+        const auto mag = magA + (magB - magA) * t;
+
+        double phase = 0.0;
+
+        if (magA > 0.0 && magB > 0.0)
+        {
+            const auto delta = std::remainder (std::arg (b) - std::arg (a),
+                                               2.0 * juce::MathConstants<double>::pi);
+            phase = std::arg (a) + delta * t;
+        }
+        else if (magB > 0.0)
+        {
+            phase = std::arg (b);
+        }
+        else if (magA > 0.0)
+        {
+            phase = std::arg (a);
+        }
+
+        return std::polar (mag, phase);
     }
 
     void resetAverages()
@@ -84,6 +125,10 @@ public:
 
         const auto binHz = main.sampleRate / (double) main.fftSize;
         const auto bins = main.transfer.size();
+
+        // メインが平均 1 回の間はコヒーレンスが確定しないので、短い窓も 1 回から使う。
+        // 2 回以上になったら短い窓も 2 回以上を要求する（D-4）。
+        const auto minShortAverages = main.averages >= 2 ? 2 : 1;
 
         for (size_t k = 1; k < bins; ++k)
         {
@@ -123,15 +168,14 @@ public:
                 else
                 {
                     const auto& r = shortResults[(size_t) i - 1];
-                    if (r.fftSize <= 0 || r.transfer.size() < 2 || r.averages < 1)
+                    if (r.fftSize <= 0 || r.transfer.size() < 2 || r.averages < minShortAverages)
                         continue; // まだ溜まっていない窓は使わない（長い窓の値のまま）
+
+                    hi = interpolateTransfer (r, f);
 
                     const auto pos = f / (r.sampleRate / (double) r.fftSize);
                     const auto i0 = juce::jlimit<size_t> (0, r.transfer.size() - 2, (size_t) pos);
                     const auto t = juce::jlimit (0.0, 1.0, pos - (double) i0);
-                    const std::complex<double> a (r.transfer[i0].real(), r.transfer[i0].imag());
-                    const std::complex<double> b (r.transfer[i0 + 1].real(), r.transfer[i0 + 1].imag());
-                    hi = a + (b - a) * t;
                     auto lerp = [t, i0] (const std::vector<float>& v)
                     { return v.size() > i0 + 1 ? (double) v[i0] + ((double) v[i0 + 1] - (double) v[i0]) * t : 0.0; };
                     ci = lerp (r.coherence);

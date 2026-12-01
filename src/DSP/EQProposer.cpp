@@ -166,6 +166,8 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
     result.predictedDb = input.measuredDb;
     result.residualDb.assign ((size_t) n, 0.0);
 
+    std::vector<bool> excluded ((size_t) n, false); // 谷ルールでスキップした点を二度と選ばないようにする
+
     auto updateResidual = [&] ()
     {
         for (int i = 0; i < n; ++i)
@@ -181,6 +183,11 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
 
         for (int i = 0; i < n; ++i)
         {
+            // 谷ルールで除外した点は残差判定からも外す。除外した狭帯域ディップの
+            // 残差が許容値を超えたまま残り、いつまでも収束しない（D-6）。
+            if (excluded[(size_t) i])
+                continue;
+
             const auto weight = weightAt (i);
 
             if (weight <= 0.0 || ! inRange (input.frequency[(size_t) i]))
@@ -193,7 +200,6 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
     };
 
     std::vector<WeightedPoint> points ((size_t) n);
-    std::vector<bool> excluded ((size_t) n, false); // 谷ルールでスキップした点を二度と選ばないようにする
 
     // 谷のスキップは帯域の試行回数に数えない（#110）。スキップのたびに少なくとも1点が
     // 候補から外れるので、無限ループ防止の上限は点数 + 帯域数で十分
@@ -238,8 +244,30 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
             bestAbs = std::abs (error);
         }
 
-        if (best < 0 || bestAbs < 0.25) // 置ける点がない/意味のある誤差が残っていない
+        if (best < 0)
             break;
+
+        // 置ける点の残差がすでに許容値以内なら収束として終了する（D-6）。
+        // ただし最大残差点が既存帯域と近すぎて best に選べなかっただけの場合は、
+        // 別の点に帯域を置けば残差を下げられるので反復を続ける。
+        if (bestAbs <= input.residualToleranceDb)
+        {
+            double maxPlaceable = 0.0;
+
+            for (int i = 0; i < n; ++i)
+            {
+                if (excluded[(size_t) i] || ! inRange (input.frequency[(size_t) i]) || weightAt (i) <= 0.0)
+                    continue;
+
+                maxPlaceable = std::max (maxPlaceable, std::abs (result.residualDb[(size_t) i]));
+            }
+
+            if (maxPlaceable <= input.residualToleranceDb)
+            {
+                result.converged = true;
+                break;
+            }
+        }
 
         for (int i = 0; i < n; ++i)
         {

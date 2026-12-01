@@ -167,9 +167,12 @@ void RtaSplAnalyzer::WeightingFilter::design (Weighting type, double fs)
         double worst = 0.0;
         const auto upper = std::min (20000.0, fs * 0.36);
 
+        // 1/3 oct のグリッド（20 Hz〜20 kHz）で評価する。1/10 oct だと評価範囲が
+        // 309 Hz〜2.45 kHz に限られ、高域（10〜20 kHz）の誤差が最適化されず、
+        // 48 kHz の A/C 特性が IEC 61672 の公差を外れていた（D-1）。
         for (int n = -17; n <= 13; ++n)
         {
-            const auto f = RtaSplAnalyzer::exactBandCenter (n, 10);
+            const auto f = RtaSplAnalyzer::exactBandCenter (n, 3);
 
             if (f > upper)
                 break;

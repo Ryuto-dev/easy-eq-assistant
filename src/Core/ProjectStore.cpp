@@ -1,5 +1,6 @@
 #include "ProjectStore.h"
 
+#include "Exporters.h"
 #include "SystemCorrection.h"
 
 #include <algorithm>
@@ -75,6 +76,8 @@ juce::Time timeFromVar (const juce::var& v)
     return juce::Time (v.isVoid() ? juce::Time::getCurrentTime().toMilliseconds() : (juce::int64) v);
 }
 } // namespace
+
+juce::CriticalSection ProjectStore::saveSection;
 
 //==============================================================================
 // 残響測定の記録（issue #99）
@@ -235,10 +238,33 @@ std::vector<int> ProjectStore::findVenues (const juce::String& query) const
 {
     std::vector<int> matches;
 
+    // 仕様 6.4: 会場名だけでなく日付でも検索できるようにする。
+    // 「2026-11」のような年月の部分一致でも引っかかるよう、代表的な表記を照合する
+    static const char* const dateFormats[] = { "%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M", "%Y%m%d" };
+
     for (int i = 0; i < (int) venues_.size(); ++i)
     {
-        if (query.isEmpty() || venues_[(size_t) i].name.containsIgnoreCase (query))
+        const auto& venue = venues_[(size_t) i];
+
+        if (query.isEmpty())
+        {
             matches.push_back (i);
+            continue;
+        }
+
+        if (venue.name.containsIgnoreCase (query))
+        {
+            matches.push_back (i);
+            continue;
+        }
+
+        if (venue.date.toMilliseconds() > 0)
+            for (const auto* format : dateFormats)
+                if (venue.date.formatted (format).containsIgnoreCase (query))
+                {
+                    matches.push_back (i);
+                    break;
+                }
     }
 
     return matches;
@@ -693,6 +719,10 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
 
 juce::String ProjectStore::writeProjectJson (const juce::var& object, const juce::File& file)
 {
+    // 自動保存（ワーカースレッド）と手動保存・終了時保存が重なっても、バックアップ作成と
+    // 一時ファイルの置換が衝突しないようにする
+    const juce::ScopedLock lock (saveSection);
+
     if (! file.getParentDirectory().exists())
         file.getParentDirectory().createDirectory();
 
@@ -725,10 +755,16 @@ juce::String ProjectStore::writeProjectJson (const juce::var& object, const juce
         }
     }
 
-    // アトミック書き込み（issue #38 / #122）: replaceWithText は呼び出しごとに一意な一時ファイルへ書き、
-    // rename（POSIX）/ ReplaceFile（Windows）で置き換える。以前は固定名 .tmp を自動保存と終了時保存で
-    // 共有し、delete→rename の間に競合すると last_project.eea が消えることがあった
-    if (! file.replaceWithText (juce::JSON::toString (object)))
+    // 真の原子的書き込み（issue #38 / #122 / P-1）: 一時ファイルへ書いて flush と
+    // getStatus().wasOk() を確かめ、成功したときだけ rename（POSIX）/ ReplaceFile（Windows）で
+    // 置き換える。書き込みに失敗しても元の .eea には一切触れない
+    const auto json = juce::JSON::toString (object);
+    const auto error = exporters::writeFileAtomically (file, [&json] (juce::OutputStream& out)
+    {
+        return out.write (json.toRawUTF8(), (size_t) json.getNumBytesAsUTF8());
+    });
+
+    if (error.isNotEmpty())
         return juce::String (u8"保存ファイルを書き込めませんでした: ") + file.getFullPathName();
 
     return {};

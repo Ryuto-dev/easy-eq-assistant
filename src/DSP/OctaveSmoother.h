@@ -26,8 +26,9 @@ struct GridPoint
     - 振幅は帯域内の「パワー平均」|H|² を平均する。遅延を含む測定では帯域内で位相が
       回転するため、複素平均すると振幅が打ち消されて崩れる（従来の実装の欠陥）。
       パワー平均なら遅延の有無に依存しない。
-    - 位相は帯域内の bin を順にアンラップしてから sin/cos の円平均を取る。こちらも
-      複素平均の位相消滅を避ける。円平均のため、返る位相は −180..180 の範囲になる
+    - 位相は帯域内の bin を先頭から局所的にアンラップし、その算術平均を取って
+      −180..180 に折り返す。円平均だけでは帯域内で 360°〜720° 回ったときに位相が
+      180° 反転するため（D-5）。返る位相は −180..180 の範囲になる
       （連続的なアンラップ位相ではないので、利用側で必要なら改めてアンラップすること）。
 
     Ref パワーがピークより floorDbBelowPeak 以上低い bin は H1 が不定のため除外する
@@ -68,10 +69,6 @@ struct GridPoint
     for (const auto level : frame.refPowerDb)
         refPeakDb = std::max (refPeakDb, level);
 
-    // 帯域をまたいで連続的なアンラップ位相を作るための走査状態
-    double runningPhaseDeg = 0.0;
-    bool haveRunningPhase = false;
-
     const auto w = (int) points.size();
 
     for (int px = 0; px < w; ++px)
@@ -91,7 +88,9 @@ struct GridPoint
             kLo = kHi = juce::jlimit (1, nBins - 1, (int) std::lround (fc / binWidth));
 
         double sumPower = 0.0;       // Σ|H|²
-        double sumSin = 0.0, sumCos = 0.0; // アンラップ位相の円平均用
+        double sumPhase = 0.0;       // 帯域内で局所的にアンラップした位相の算術平均用
+        double previousPhase = 0.0;
+        bool havePreviousPhase = false;
         double sumCoherence = 0.0;
         int count = 0;
 
@@ -109,24 +108,26 @@ struct GridPoint
 
             const auto phaseDeg = std::arg (h) * 180.0 / juce::MathConstants<double>::pi;
 
-            // 前の bin からの位相を連続になるようアンラップする（帯域をまたいで継続）
+            // 帯域内の前の bin から局所的にアンラップする。帯域内で 360°〜720° 回っても
+            // 位相が 180° 反転しないよう、アンラップした位相をそのまま算術平均する。
+            // （旧実装はアンラップ後に sin/cos の円平均を取っていたため、アンラップが
+            //   無効化され、帯域内回転で位相が反転していた: D-5）
             auto unwrapped = phaseDeg;
 
-            if (haveRunningPhase)
+            if (havePreviousPhase)
             {
-                while (unwrapped - runningPhaseDeg > 180.0)
+                while (unwrapped - previousPhase > 180.0)
                     unwrapped -= 360.0;
 
-                while (unwrapped - runningPhaseDeg < -180.0)
+                while (unwrapped - previousPhase < -180.0)
                     unwrapped += 360.0;
             }
 
-            runningPhaseDeg = unwrapped;
-            haveRunningPhase = true;
+            previousPhase = unwrapped;
+            havePreviousPhase = true;
 
             sumPower += std::norm (h);
-            sumSin += std::sin (unwrapped * juce::MathConstants<double>::pi / 180.0);
-            sumCos += std::cos (unwrapped * juce::MathConstants<double>::pi / 180.0);
+            sumPhase += unwrapped;
             sumCoherence += frame.coherence[(size_t) k];
             ++count;
         }
@@ -141,8 +142,9 @@ struct GridPoint
             // 振幅: パワー平均（遅延に依存しない）
             point.magnitudeDb = (float) (10.0 * std::log10 (std::max (sumPower / (double) count, 1.0e-30)));
 
-            // 位相: アンラップ位相の円平均（帯域内で位相が回っていても消滅しない）
-            point.phaseDeg = (float) (std::atan2 (sumSin, sumCos) * 180.0 / juce::MathConstants<double>::pi);
+            // 位相: 帯域内で局所的にアンラップした位相の算術平均を [-180, 180] に折り返す
+            const auto meanPhaseDeg = std::remainder (sumPhase / (double) count, 360.0);
+            point.phaseDeg = (float) meanPhaseDeg;
 
             point.h = std::polar (std::pow (10.0, point.magnitudeDb / 20.0),
                                   point.phaseDeg * juce::MathConstants<double>::pi / 180.0);
