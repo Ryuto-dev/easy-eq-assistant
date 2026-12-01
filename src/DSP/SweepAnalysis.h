@@ -97,13 +97,35 @@ inline bool deconvolveSweep (const std::vector<float>& ref, const std::vector<fl
         return false;
 
     // Ref の中でスイープが鳴っていた区間（雑音区間の決定と折り返し保護のマージンに使う）。
-    // FFT のサイズを決める前に検出して、パディング長の算出に反映させる
+    // プリロールの単発雑音で区間が伸びないよう、ピーク比 −40 dB 超が一定長（2 ms）続く箇所を探す
     float refPeak = 0.0f;
     for (int i = 0; i < length; ++i)
         refPeak = std::max (refPeak, std::abs (ref[(size_t) i]));
+    const auto sustainThresh = refPeak * 1.0e-2f; // −40 dB
+    const auto sustainLen = juce::jlimit (4, 128, (int) std::lround (sampleRate * 0.002));
     int first = 0, last = length - 1;
-    while (first < length && std::abs (ref[(size_t) first]) < refPeak * 1.0e-3f) ++first;
-    while (last > first && std::abs (ref[(size_t) last]) < refPeak * 1.0e-3f) --last;
+    {
+        int run = 0;
+        for (int i = 0; i < length; ++i)
+        {
+            run = std::abs (ref[(size_t) i]) >= sustainThresh ? run + 1 : 0;
+            if (run >= sustainLen) { first = i - sustainLen + 1; break; }
+        }
+        run = 0;
+        for (int i = length - 1; i >= first; --i)
+        {
+            run = std::abs (ref[(size_t) i]) >= sustainThresh ? run + 1 : 0;
+            if (run >= sustainLen) { last = i + sustainLen - 1; break; }
+        }
+        // 極めて短い信号などで持続長を満たさない場合は従来の −60 dB 単発判定にフォールバック
+        if (last <= first)
+        {
+            first = 0;
+            last = length - 1;
+            while (first < length && std::abs (ref[(size_t) first]) < refPeak * 1.0e-3f) ++first;
+            while (last > first && std::abs (ref[(size_t) last]) < refPeak * 1.0e-3f) --last;
+        }
+    }
     out.sweepStart = first;
     out.sweepLength = juce::jmax (1, last - first + 1);
 
@@ -408,19 +430,25 @@ namespace sweepdetail
             if (smooth[(size_t) i] < noise * 3.16)
             {
                 bool stays = true;
-                for (int j = i; j < std::min ((int) blocks.size(), i + 50); j += 10)
+                for (int j = i; j < std::min ((int) blocks.size(), i + 120); j += 10)
                     stays = stays && smooth[(size_t) j] < noise * 6.0;
                 if (stays) { cross = i; break; }
             }
 
-        // Lundeby 相当の安全打ち切り（D-8）: 平滑化した包絡が雑音床 +10 dB を下げた点でも
-        // 積分を止める。+5 dB の交点が雑音の揺らぎで見つからないときでも、床に近い領域
-        // （信号 − 雑音の引き算でほぼ 0）を Schroeder 積分に入れて減衰の当てはめが暴走するのを防ぐ
+        // Lundeby 相当の安全打ち切り（D-8）: 平滑化した包絡が雑音床 +10 dB を下げ、
+        // かつ 120 ms 先まで雑音床付近（+12 dB 未満）にとどまるときだけ打ち切る。
+        // 単発の交差や短い 50 ms 判定で切ると、100 ms 等にある後期反射を誤って除外してしまう（2026-12-01 §6.4(c)）
         for (int i = 10; i < (int) blocks.size(); ++i)
             if (smooth[(size_t) i] < noise * 10.0)
             {
-                cross = std::min (cross, i);
-                break;
+                bool stays = true;
+                for (int j = i; j < std::min ((int) blocks.size(), i + 120); j += 10)
+                    stays = stays && smooth[(size_t) j] < noise * 15.85;
+                if (stays)
+                {
+                    cross = std::min (cross, i);
+                    break;
+                }
             }
 
         // Schroeder 逆積分（雑音のエネルギーを差し引いてから）

@@ -281,7 +281,7 @@ juce::File ProjectStore::defaultProjectFile()
 // システム補正（ループバック校正）の保存・復元（仕様 6.1）
 //==============================================================================
 
-juce::var ProjectStore::correctionToVar (const eeq::dsp::SpectrumFrame& frame, double delaySamples, const juce::Time& measuredAt, bool active)
+juce::var ProjectStore::correctionToVar (const eeq::dsp::SpectrumFrame& frame, double delaySamples, const juce::Time& measuredAt, bool active, int referenceMode)
 {
     juce::DynamicObject* o = new juce::DynamicObject();
     juce::var object (o);
@@ -292,16 +292,18 @@ juce::var ProjectStore::correctionToVar (const eeq::dsp::SpectrumFrame& frame, d
         return object;
 
     o->setProperty ("delaySamples", delaySamples);
+    o->setProperty ("referenceMode", referenceMode);
     o->setProperty ("measuredAt", timeToVar (measuredAt));
     o->setProperty ("frame", frameToVar (frame));
 
     return object;
 }
 
-void ProjectStore::correctionFromVar (const juce::var& v, eeq::dsp::SpectrumFrame& outFrame, double& outDelaySamples, juce::Time& outMeasuredAt, bool& outActive)
+void ProjectStore::correctionFromVar (const juce::var& v, eeq::dsp::SpectrumFrame& outFrame, double& outDelaySamples, juce::Time& outMeasuredAt, bool& outActive, int& outReferenceMode)
 {
     outActive = false;
     outDelaySamples = 0.0;
+    outReferenceMode = 0;
     outMeasuredAt = juce::Time();
     outFrame = {};
 
@@ -313,6 +315,7 @@ void ProjectStore::correctionFromVar (const juce::var& v, eeq::dsp::SpectrumFram
             return;
 
         outDelaySamples = getPropertyWithDefault (o, "delaySamples", 0.0);
+        outReferenceMode = getPropertyWithDefault (o, "referenceMode", 0);
         outMeasuredAt = timeFromVar (o->getProperty ("measuredAt"));
         outFrame = frameFromVar (o->getProperty ("frame"));
     }
@@ -330,18 +333,15 @@ void ProjectStore::setSystemCorrection (const eeq::core::SystemCorrection& corre
     {
         correctionFrame_ = {};
         correctionDelaySamples_ = 0.0;
+        correctionReferenceMode_ = 0;
         correctionMeasuredAt_ = juce::Time();
         return;
     }
 
     // frame と delay をコピー（CriticalSection はコピーしない）
     correctionDelaySamples_ = correction.getRoundtripDelaySamples();
+    correctionReferenceMode_ = (int) correction.getReferenceMode();
     correctionMeasuredAt_ = correction.getMeasuredAt();
-
-    // frame を取得するために一時的な SystemCorrection を作成して apply 経由で取得
-    // ただし、直接 frame にアクセスする方法がないため、DelayIrTab 側で frame も一緒に渡す必要がある
-    // ここでは DelayIrTab::measureLoopback で ProjectStore に frame も保存するようにする
-    // いったん correctionFrame_ は空のままとし、DelayIrTab で別途保存する
 }
 
 void ProjectStore::restoreSystemCorrection (eeq::core::SystemCorrection& outCorrection) const
@@ -352,14 +352,16 @@ void ProjectStore::restoreSystemCorrection (eeq::core::SystemCorrection& outCorr
     // 再構築
     if (correctionFrame_.fftSize > 0)
     {
-        outCorrection.setCorrection (correctionFrame_, correctionDelaySamples_);
+        outCorrection.setCorrection (correctionFrame_, correctionDelaySamples_,
+                                     (eeq::core::SystemCorrection::ReferenceMode) correctionReferenceMode_);
     }
 }
 
-void ProjectStore::setSystemCorrectionFrame (const eeq::dsp::SpectrumFrame& frame, double delaySamples)
+void ProjectStore::setSystemCorrectionFrame (const eeq::dsp::SpectrumFrame& frame, double delaySamples, int referenceMode)
 {
     correctionFrame_ = frame;
     correctionDelaySamples_ = delaySamples;
+    correctionReferenceMode_ = referenceMode;
     correctionActive_ = true;
     correctionMeasuredAt_ = juce::Time::getCurrentTime();
 }
@@ -792,7 +794,7 @@ juce::String ProjectStore::saveToFile (const juce::File& file) const
 
     root->setProperty ("venues", venueArray);
     root->setProperty ("currentVenueIndex", currentVenueIndex);
-    root->setProperty ("systemCorrection", correctionToVar (correctionFrame_, correctionDelaySamples_, correctionMeasuredAt_, correctionActive_));
+    root->setProperty ("systemCorrection", correctionToVar (correctionFrame_, correctionDelaySamples_, correctionMeasuredAt_, correctionActive_, correctionReferenceMode_));
 
     return writeProjectJson (object, file);
 }
@@ -872,7 +874,7 @@ juce::String ProjectStore::loadFromFile (const juce::File& file)
 
         // システム補正を復元
         correctionFromVar (root->getProperty ("systemCorrection"),
-                           correctionFrame_, correctionDelaySamples_, correctionMeasuredAt_, correctionActive_);
+                           correctionFrame_, correctionDelaySamples_, correctionMeasuredAt_, correctionActive_, correctionReferenceMode_);
 
         loadedVersion = version;
         unknownRoot.clear();

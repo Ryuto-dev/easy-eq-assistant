@@ -550,7 +550,7 @@ void EQTab::runProposal()
     }
 
     // システム補正が有効なら補正後のカーブに対してEQ案を作る（仕様 6.1）
-    if (ctx.correction.isActive() && ctx.state.loopbackEnabled.load() && ctx.correction.matches (frame))
+    if (ctx.correction.isActive() && ctx.state.loopbackEnabled.load() && ctx.correction.matches (frame, ctx.currentReferenceMode()))
     {
         eeq::dsp::SpectrumFrame corrected;
         ctx.correction.apply (frame, corrected, true);
@@ -580,8 +580,21 @@ void EQTab::runProposal()
         gridFrequencies.push_back (point.freq);
         measuredDb.push_back (20.0 * std::log10 (std::max (std::abs (point.h), 1.0e-9)));
 
-        // コヒーレンスがしきい値未満の帯域は誤差を0として扱う（仕様 4.1）
-        weight.push_back (point.coherence >= (float) coherenceThreshold ? 1.0 : 0.0);
+        // コヒーレンスしきい値付近で 0/1 が急に切り替わらないよう、連続重み（smoothstep）を使う。
+        // threshold 未満でも 0.25 下までは滑らかに減衰させ、しきい値未満 0.25 以下は 0（無視）にする
+        const auto loGate = std::max (0.0, coherenceThreshold - 0.25);
+        double w = 1.0;
+        if ((double) point.coherence < coherenceThreshold)
+        {
+            if ((double) point.coherence <= loGate || coherenceThreshold <= loGate)
+                w = 0.0;
+            else
+            {
+                const auto t = ((double) point.coherence - loGate) / (coherenceThreshold - loGate);
+                w = t * t * (3.0 - 2.0 * t);
+            }
+        }
+        weight.push_back (w);
     }
 
     // ターゲットを同じグリッドへ（グリッドは buildTargetPoints と同じ式なので

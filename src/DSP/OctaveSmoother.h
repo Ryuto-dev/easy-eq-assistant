@@ -88,11 +88,13 @@ struct GridPoint
             kLo = kHi = juce::jlimit (1, nBins - 1, (int) std::lround (fc / binWidth));
 
         double sumPower = 0.0;       // Σ|H|²
-        double sumPhase = 0.0;       // 帯域内で局所的にアンラップした位相の算術平均用
+        double sumPhaseWeighted = 0.0; // コヒーレンス重み付き局所アンラップ位相
+        double sumPhaseWeight = 0.0;
         double previousPhase = 0.0;
         bool havePreviousPhase = false;
         double sumCoherence = 0.0;
         int count = 0;
+        const bool useCohWeight = frame.hasReliableCoherence();
 
         for (int k = kLo; k <= kHi; ++k)
         {
@@ -107,11 +109,11 @@ struct GridPoint
                                           * delayCompensationSamples / (double) frame.fftSize);
 
             const auto phaseDeg = std::arg (h) * 180.0 / juce::MathConstants<double>::pi;
+            const auto coh = (double) frame.coherence[(size_t) k];
 
-            // 帯域内の前の bin から局所的にアンラップする。帯域内で 360°〜720° 回っても
-            // 位相が 180° 反転しないよう、アンラップした位相をそのまま算術平均する。
-            // （旧実装はアンラップ後に sin/cos の円平均を取っていたため、アンラップが
-            //   無効化され、帯域内回転で位相が反転していた: D-5）
+            // 帯域内の前の信頼できる bin から局所的にアンラップする。
+            // 低コヒーレンス bin（ディップ等）のランダムな位相跳びでアンラップ基準が
+            // 引きずられないよう、基準位相は coh >= 0.4 の bin でのみ更新し、重みも coh² とする
             auto unwrapped = phaseDeg;
 
             if (havePreviousPhase)
@@ -123,12 +125,17 @@ struct GridPoint
                     unwrapped += 360.0;
             }
 
-            previousPhase = unwrapped;
-            havePreviousPhase = true;
+            if (! useCohWeight || coh >= 0.4 || ! havePreviousPhase)
+            {
+                previousPhase = unwrapped;
+                havePreviousPhase = true;
+            }
 
+            const auto pw = useCohWeight ? std::max (1.0e-3, coh * coh) : 1.0;
             sumPower += std::norm (h);
-            sumPhase += unwrapped;
-            sumCoherence += frame.coherence[(size_t) k];
+            sumPhaseWeighted += unwrapped * pw;
+            sumPhaseWeight += pw;
+            sumCoherence += coh;
             ++count;
         }
 
@@ -142,8 +149,8 @@ struct GridPoint
             // 振幅: パワー平均（遅延に依存しない）
             point.magnitudeDb = (float) (10.0 * std::log10 (std::max (sumPower / (double) count, 1.0e-30)));
 
-            // 位相: 帯域内で局所的にアンラップした位相の算術平均を [-180, 180] に折り返す
-            const auto meanPhaseDeg = std::remainder (sumPhase / (double) count, 360.0);
+            // 位相: コヒーレンス重み付き局所アンラップ位相の算術平均を [-180, 180] に折り返す
+            const auto meanPhaseDeg = std::remainder (sumPhaseWeighted / std::max (1.0e-12, sumPhaseWeight), 360.0);
             point.phaseDeg = (float) meanPhaseDeg;
 
             point.h = std::polar (std::pow (10.0, point.magnitudeDb / 20.0),

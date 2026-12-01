@@ -22,7 +22,7 @@ struct EQProposalInput
 
     int maxBands = 8;               // 最大帯域数（仕様 4.3）
     double cutLimitDb = -12.0;      // ゲイン範囲
-    double boostLimitDb = 3.0;
+    double boostLimitDb = 6.0;      // 広帯域ロールオフ等を1パスで補正できるよう +6 dB まで許容
     double qMin = 0.5;
     double qMax = 10.0;
     double minSpacingOctaves = 1.0 / 3.0; // 帯域間の最小間隔
@@ -33,7 +33,7 @@ struct EQProposalInput
     // ターゲットに足してから反復する。false にすると levelOffsetDb（手動 dB）をそのまま足す。
     bool autoLevelAlign = true;
     double levelOffsetDb = 0.0;
-    double boostScale = 0.7;        // ブースト時のゲイン係数（カットを優先: 仕様 4.2 (3)）
+    double boostScale = 1.0;        // ブースト時のゲイン係数（1パス収束のため既定 1.0、狭い谷は別途除外）
 };
 
 // 補正EQ案の計算結果。

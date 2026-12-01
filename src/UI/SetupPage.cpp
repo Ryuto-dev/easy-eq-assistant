@@ -15,19 +15,23 @@ void ChecklistContent::paint (juce::Graphics& g)
 {
     g.fillAll (theme::get (theme::ColourId::windowBackground));
 
-    // 確認リストのカード
-    const auto card = getLocalBounds().toFloat().reduced (0.5f);
+    // 確認リストのカード（上部はオーディオ I/O パネルが占める）
+    const auto count = juce::jmax (1, (int) owner.checks.size());
+    const auto checklistTop = TopBar::preferredHeight + 18;
+    const auto checklistHeight = 40 + count * 52 + 16;
+    const auto checklistBounds = juce::Rectangle<int> (0, checklistTop, getWidth(), checklistHeight);
+    const auto card = checklistBounds.toFloat().reduced (0.5f);
     g.setColour (theme::get (theme::ColourId::raised));
     g.fillRoundedRectangle (card, 10.0f);
     g.setColour (theme::get (theme::ColourId::controlOutline));
     g.drawRoundedRectangle (card, 10.0f, 1.0f);
 
-    auto rows = getLocalBounds().reduced (20, 0);
+    auto rows = checklistBounds.reduced (20, 0);
     g.setColour (theme::get (theme::ColourId::text));
     g.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)));
     g.drawText (strings::setupChecklistTitle, rows.removeFromTop (40), juce::Justification::centredLeft);
 
-    const auto rowHeight = juce::jlimit (36, 52, rows.getHeight() / juce::jmax (1, (int) owner.checks.size()));
+    const int rowHeight = 52;
 
     for (size_t i = 0; i < owner.checks.size(); ++i)
     {
@@ -56,7 +60,7 @@ void ChecklistContent::paint (juce::Graphics& g)
         g.setColour (colour.withAlpha (0.14f));
         g.fillRoundedRectangle (badge, 11.0f);
         g.setColour (colour);
-        g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold))); // 最小 12.0pt
         g.drawText (mark, badge, juce::Justification::centred);
 
         r.removeFromLeft (8);
@@ -74,14 +78,15 @@ SetupPage::SetupPage (UiContext& context)
     : ctx (context), devicePanel (context.engine), checklistContent (*this)
 {
     devicePanel.onError = [this] (const juce::String& message) { if (onError) onError (message); };
-    addAndMakeVisible (devicePanel);
+    checklistContent.addAndMakeVisible (devicePanel);
 
     styleButton (startButton, {}, "primary");
-    startButton.setButtonText (strings::setupGoMeasure);
+    // 仕様 §3.1: 右下は「チューニングへ進む →」。新規文言はまず u8 リテラルで置く（T012 で Strings.h へ整理）
+    startButton.setButtonText (juce::String (u8"チューニングへ進む  →"));
     startButton.onClick = [this] { if (onNavigate) onNavigate (Destination::measure); };
     addAndMakeVisible (startButton);
 
-    // チェックリスト用 Viewport 設定
+    // チェックリスト用 Viewport 設定（I/O パネルもこの中に入れて 1100×700 で見切れさせない）
     checklistViewport.setViewedComponent (&checklistContent, false);
     checklistViewport.setScrollBarsShown (true, false);
     checklistViewport.setScrollBarThickness (8);
@@ -116,19 +121,30 @@ void SetupPage::evaluate()
     }
 
     // 2. マイクの入力レベル（鳴らしている間のピーク。目標 −30〜−6 dBFS）
+    //    外部音楽ソースでも「入力が来ている」ことを確認できれば OK にする
+    //    （isNoiseAudible() を必須条件にしない: 仕様 2026-12 §2.2 / §3.1）
     {
         Check c { strings::checkInputTitle, {}, State::info, true, Destination::gainAssist, strings::checkOpenGainAssist };
         const auto peakDb = juce::Decibels::gainToDecibels (engine.getMeasMeter().peakLinear.load(), -100.0f);
+        const auto externalSource = engine.getExcitationSource() == eeq::audio::AudioEngine::ExcitationSource::external;
+        const auto signalActive = engine.isNoiseAudible() || externalSource;
+        const auto inputPresent = peakDb > -60.0f;
 
         if (engine.getMeasMeter().clip.load())
         {
             c.state = State::bad;
             c.detail = strings::checkInputClip;
         }
-        else if (! engine.isNoiseAudible())
+        else if (! inputPresent && ! signalActive)
         {
             c.state = State::info;
             c.detail = strings::checkInputPlayNoise;
+        }
+        else if (! inputPresent)
+        {
+            // 信号は出ている（または外部入力を選んでいる）のにレベルが来ていない
+            c.state = State::warn;
+            c.detail = strings::checkInputLow + juce::String (peakDb, 1) + " dBFS";
         }
         else if (peakDb > -6.0f)
         {
@@ -363,26 +379,31 @@ void SetupPage::resized()
 {
     auto area = getLocalBounds().reduced (24, 18);
     area.removeFromTop (58); // 見出し
-    devicePanel.setBounds (area.removeFromTop (TopBar::preferredHeight));
-    area.removeFromTop (18);
 
+    // 下部フッター（「測定へ進む →」）は固定。スクロール領域と絶対に重ねない
     auto footer = area.removeFromBottom (40);
     startButton.setBounds (footer.removeFromRight (220).withSizeKeepingCentre (220, 36));
+    area.removeFromBottom (8);
 
-    checklistArea = area.withTrimmedBottom (10);
+    checklistArea = area;
     checklistViewport.setBounds (checklistArea);
 
-    // Viewport 内コンテンツの高さを計算
-    auto contentArea = checklistArea.reduced (20, 0);
-    const auto rowHeight = juce::jlimit (36, 52, contentArea.getHeight() / juce::jmax (1, (int) checks.size()));
-    const auto contentHeight = juce::jmax (checklistArea.getHeight(), 40 + (int) checks.size() * rowHeight + 20);
-    checklistContent.setSize (checklistArea.getWidth(), contentHeight);
+    // Viewport 内コンテンツ: オーディオ I/O パネル（232px）＋確認リスト
+    const auto count = juce::jmax (1, (int) checks.size());
+    const auto checklistTop = TopBar::preferredHeight + 18;
+    const auto checklistHeight = 40 + count * 52 + 16;
+    const auto contentWidth = juce::jmax (320, checklistArea.getWidth() - 8); // スクロールバー分
+    const auto contentHeight = juce::jmax (checklistArea.getHeight(), checklistTop + checklistHeight + 8);
+    checklistContent.setSize (contentWidth, contentHeight);
 
-    auto rows = checklistContent.getLocalBounds().reduced (20, 0).withTrimmedTop (40);
+    devicePanel.setBounds (0, 0, contentWidth, TopBar::preferredHeight);
+
+    // ChecklistContent::paint と同じ 52px 行で操作ボタンを並べる
+    auto rows = juce::Rectangle<int> (0, checklistTop, contentWidth, checklistHeight).reduced (20, 0).withTrimmedTop (40);
 
     for (int i = 0; i < actionButtons.size(); ++i)
     {
-        auto r = rows.removeFromTop (rowHeight);
+        auto r = rows.removeFromTop (52);
         actionButtons[i]->setBounds (r.removeFromRight (170).withSizeKeepingCentre (170, 28));
     }
 }

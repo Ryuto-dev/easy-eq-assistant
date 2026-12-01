@@ -374,18 +374,17 @@ TEST (MeasurementRegression, CorrectionMatchesOnlyTheSameReferenceMode)
 {
     auto frame = makeDelayFrame (8192, 48000.0, 240.0);
 
-    // 外部参照で校正した補正は、既定（内部参照）の呼び出しとは一致しない
+    // 外部参照で校正した補正は、内部参照とは一致しない
     eeq::core::SystemCorrection external;
     external.setCorrection (frame, 240.0, eeq::core::SystemCorrection::ReferenceMode::external);
     EXPECT_TRUE (external.matches (frame, eeq::core::SystemCorrection::ReferenceMode::external));
-    EXPECT_FALSE (external.matches (frame));
     EXPECT_FALSE (external.matches (frame, eeq::core::SystemCorrection::ReferenceMode::internal));
     EXPECT_EQ (external.getReferenceMode(), eeq::core::SystemCorrection::ReferenceMode::external);
 
-    // 既定（0 = 内部参照）で保存した補正は従来どおり既定の呼び出しと一致する（後方互換）
+    // 既定（0 = 内部参照）で保存した補正は内部参照と一致する
     eeq::core::SystemCorrection internal;
     internal.setCorrection (frame, 240.0);
-    EXPECT_TRUE (internal.matches (frame));
+    EXPECT_TRUE (internal.matches (frame, eeq::core::SystemCorrection::ReferenceMode::internal));
     EXPECT_FALSE (internal.matches (frame, eeq::core::SystemCorrection::ReferenceMode::external));
 
     // シリアライズで参照モードが保存・復元される
@@ -393,7 +392,7 @@ TEST (MeasurementRegression, CorrectionMatchesOnlyTheSameReferenceMode)
     eeq::core::SystemCorrection restored;
     ASSERT_TRUE (restored.fromVar (saved));
     EXPECT_TRUE (restored.matches (frame, eeq::core::SystemCorrection::ReferenceMode::external));
-    EXPECT_FALSE (restored.matches (frame));
+    EXPECT_FALSE (restored.matches (frame, eeq::core::SystemCorrection::ReferenceMode::internal));
 
     // 旧形式（referenceMode プロパティがない保存データ）は内部参照とみなす
     auto oldFormat = internal.toVar();
@@ -402,7 +401,7 @@ TEST (MeasurementRegression, CorrectionMatchesOnlyTheSameReferenceMode)
     eeq::core::SystemCorrection legacy;
     ASSERT_TRUE (legacy.fromVar (oldFormat));
     EXPECT_EQ (legacy.getReferenceMode(), eeq::core::SystemCorrection::ReferenceMode::internal);
-    EXPECT_TRUE (legacy.matches (frame));
+    EXPECT_TRUE (legacy.matches (frame, eeq::core::SystemCorrection::ReferenceMode::internal));
 }
 
 // ---- D-5: 帯域内で位相が 360°〜720° 回っても 180° 反転しない ----

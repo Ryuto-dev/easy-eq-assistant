@@ -553,95 +553,119 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
     if (command == "frame")
     {
-        auto frame = measurement.getLatestFrame();
-
-        if (frame == nullptr)
-            return makeError (juce::String (u8"まだ測定結果がありません（measurement start のあと、音を出して待ってください）"));
-
-        auto* o = new juce::DynamicObject();
-        o->setProperty ("fftSize", frame->fftSize);
-        o->setProperty ("sampleRate", frame->sampleRate);
-        o->setProperty ("averages", frame->averages);
-        o->setProperty ("refDelaySamples", frame->refDelaySamples);
-        o->setProperty ("hasReliableCoherence", frame->hasReliableCoherence());
-
-        double coherenceSum = 0.0;
-        int coherenceCount = 0;
-
-        if (frame->hasReliableCoherence() && ! frame->coherence.empty() && frame->fftSize > 0)
+        auto buildFrameVar = [&] (const eeq::dsp::SpectrumFrame& frame, const juce::String& kindName)
         {
-            const auto binHz = frame->sampleRate / (double) frame->fftSize;
+            auto* o = new juce::DynamicObject();
+            o->setProperty ("kind", kindName);
+            o->setProperty ("fftSize", frame.fftSize);
+            o->setProperty ("sampleRate", frame.sampleRate);
+            o->setProperty ("averages", frame.averages);
+            o->setProperty ("refDelaySamples", frame.refDelaySamples);
+            o->setProperty ("hasReliableCoherence", frame.hasReliableCoherence());
 
-            for (int k = (int) std::ceil (100.0 / binHz); k <= (int) std::floor (10000.0 / binHz) && k < (int) frame->coherence.size(); ++k)
+            double coherenceSum = 0.0;
+            int coherenceCount = 0;
+
+            if (frame.hasReliableCoherence() && ! frame.coherence.empty() && frame.fftSize > 0)
             {
-                coherenceSum += frame->coherence[(size_t) k];
-                ++coherenceCount;
-            }
-        }
+                const auto binHz = frame.sampleRate / (double) frame.fftSize;
 
-        o->setProperty ("coherenceMean", coherenceCount > 0 ? coherenceSum / coherenceCount : -1.0);
-
-        const auto levels = eeq::core::report::octaveBandLevels (*frame);
-        juce::Array<juce::var> bandLevels;
-        for (const auto level : levels)
-        {
-            if (std::isfinite (level))
-                bandLevels.add (level);
-            else
-                bandLevels.add (juce::var());
-        }
-        o->setProperty ("octaveLevelsDb", juce::var (bandLevels));
-
-        // 帯域ごとのコヒーレンス平均（低域だけ悪い = モード/時間、全帯域薄く悪い = S/N、の切り分け用）
-        juce::Array<juce::var> octaveCoherence;
-        const auto cohBinHz = frame->sampleRate / (double) frame->fftSize;
-
-        for (int b = 0; b < eeq::core::report::numOctaveBands; ++b)
-        {
-            const auto lo = eeq::core::report::octaveBandsHz[b] / std::sqrt (2.0);
-            const auto hi = eeq::core::report::octaveBandsHz[b] * std::sqrt (2.0);
-            double sum = 0.0;
-            int count = 0;
-
-            if (frame->hasReliableCoherence() && ! frame->coherence.empty())
-                for (int k = std::max (1, (int) std::ceil (lo / cohBinHz));
-                     k <= (int) std::floor (hi / cohBinHz) && k < (int) frame->coherence.size(); ++k)
+                for (int k = (int) std::ceil (100.0 / binHz); k <= (int) std::floor (10000.0 / binHz) && k < (int) frame.coherence.size(); ++k)
                 {
-                    sum += frame->coherence[(size_t) k];
-                    ++count;
+                    coherenceSum += frame.coherence[(size_t) k];
+                    ++coherenceCount;
+                }
+            }
+
+            o->setProperty ("coherenceMean", coherenceCount > 0 ? coherenceSum / coherenceCount : -1.0);
+
+            const auto levels = eeq::core::report::octaveBandLevels (frame);
+            juce::Array<juce::var> bandLevels;
+            for (const auto level : levels)
+            {
+                if (std::isfinite (level))
+                    bandLevels.add (level);
+                else
+                    bandLevels.add (juce::var());
+            }
+            o->setProperty ("octaveLevelsDb", juce::var (bandLevels));
+
+            // 帯域ごとのコヒーレンス平均（低域だけ悪い = モード/時間、全帯域薄く悪い = S/N、の切り分け用）
+            juce::Array<juce::var> octaveCoherence;
+            const auto cohBinHz = frame.sampleRate / (double) frame.fftSize;
+
+            for (int b = 0; b < eeq::core::report::numOctaveBands; ++b)
+            {
+                const auto lo = eeq::core::report::octaveBandsHz[b] / std::sqrt (2.0);
+                const auto hi = eeq::core::report::octaveBandsHz[b] * std::sqrt (2.0);
+                double sum = 0.0;
+                int count = 0;
+
+                if (frame.hasReliableCoherence() && ! frame.coherence.empty())
+                    for (int k = std::max (1, (int) std::ceil (lo / cohBinHz));
+                         k <= (int) std::floor (hi / cohBinHz) && k < (int) frame.coherence.size(); ++k)
+                    {
+                        sum += frame.coherence[(size_t) k];
+                        ++count;
+                    }
+
+                if (count > 0)
+                    octaveCoherence.add (sum / count);
+                else
+                    octaveCoherence.add (juce::var());
+            }
+
+            o->setProperty ("octaveCoherence", juce::var (octaveCoherence));
+
+            if (has ("curve") && (bool) args->getProperty ("curve") && ! frame.magnitudeDb.empty())
+            {
+                const auto points = juce::jlimit (32, 4096, (int) getDouble ("points", 512));
+                const auto bins = (int) frame.magnitudeDb.size();
+                const auto step = juce::jmax (1, bins / points);
+                const auto binHz = frame.sampleRate / (double) frame.fftSize;
+
+                juce::Array<juce::var> freqs, magnitude, phase, coherence;
+                for (int k = 1; k < bins; k += step)
+                {
+                    freqs.add (k * binHz);
+                    magnitude.add (frame.magnitudeDb[(size_t) k]);
+                    phase.add ((size_t) k < frame.phaseDeg.size() ? frame.phaseDeg[(size_t) k] : 0.0f);
+                    coherence.add ((size_t) k < frame.coherence.size() ? frame.coherence[(size_t) k] : 0.0f);
                 }
 
-            if (count > 0)
-                octaveCoherence.add (sum / count);
-            else
-                octaveCoherence.add (juce::var());
-        }
-
-        o->setProperty ("octaveCoherence", juce::var (octaveCoherence));
-
-        if (has ("curve") && (bool) args->getProperty ("curve") && ! frame->magnitudeDb.empty())
-        {
-            const auto points = juce::jlimit (32, 4096, (int) getDouble ("points", 512));
-            const auto bins = (int) frame->magnitudeDb.size();
-            const auto step = juce::jmax (1, bins / points);
-            const auto binHz = frame->sampleRate / (double) frame->fftSize;
-
-            juce::Array<juce::var> freqs, magnitude, phase, coherence;
-            for (int k = 1; k < bins; k += step)
-            {
-                freqs.add (k * binHz);
-                magnitude.add (frame->magnitudeDb[(size_t) k]);
-                phase.add ((size_t) k < frame->phaseDeg.size() ? frame->phaseDeg[(size_t) k] : 0.0f);
-                coherence.add ((size_t) k < frame->coherence.size() ? frame->coherence[(size_t) k] : 0.0f);
+                o->setProperty ("freqHz", juce::var (freqs));
+                o->setProperty ("magnitudeDb", juce::var (magnitude));
+                o->setProperty ("phaseDeg", juce::var (phase));
+                o->setProperty ("coherence", juce::var (coherence));
             }
 
-            o->setProperty ("freqHz", juce::var (freqs));
-            o->setProperty ("magnitudeDb", juce::var (magnitude));
-            o->setProperty ("phaseDeg", juce::var (phase));
-            o->setProperty ("coherence", juce::var (coherence));
+            return juce::var (o);
+        };
+
+        const auto kind = getString ("kind").toLowerCase();
+        if (kind == "mtw")
+        {
+            auto mtw = measurement.getLatestMtwFrame();
+            if (mtw == nullptr)
+                return makeError (juce::String (u8"まだ測定結果がありません（measurement start のあと、音を出して待ってください）"));
+            return buildFrameVar (*mtw, "mtw");
+        }
+        if (kind == "both")
+        {
+            auto single = measurement.getLatestFrame();
+            if (single == nullptr)
+                return makeError (juce::String (u8"まだ測定結果がありません（measurement start のあと、音を出して待ってください）"));
+            auto* o = new juce::DynamicObject();
+            o->setProperty ("single", buildFrameVar (*single, "single"));
+            if (auto mtw = measurement.getLatestMtwFrame(); mtw != nullptr)
+                o->setProperty ("mtw", buildFrameVar (*mtw, "mtw"));
+            return juce::var (o);
         }
 
-        return juce::var (o);
+        auto frame = measurement.getLatestFrame();
+        if (frame == nullptr)
+            return makeError (juce::String (u8"まだ測定結果がありません（measurement start のあと、音を出して待ってください）"));
+        return buildFrameVar (*frame, "single");
     }
 
     if (command == "spl")
@@ -1196,7 +1220,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         snapshot.delaySamples = uiState.appliedDelaySamples.load();
 
         if (context.correction.isActive() && uiState.loopbackEnabled.load()
-            && context.correction.matches (snapshot.frame))
+            && context.correction.matches (snapshot.frame, context.currentReferenceMode()))
         {
             eeq::dsp::SpectrumFrame corrected;
             context.correction.apply (snapshot.frame, corrected, true);
@@ -1761,10 +1785,11 @@ void MainComponent::timerCallback()
                              : status.isNotEmpty() ? juce::String() // 機器・クロックは上のステータス帯に出ている
                                                    : eeq::strings::noDeviceInfo);
 
-    // デバイスが開き直されたら測定設定（サンプルレート）を合わせ直す
+    // デバイスが開き直されたら測定設定（サンプルレート）を合わせ直し、ドリフト推定をリセットする
     if (engine.getDeviceGeneration() != lastSeenGeneration)
     {
         lastSeenGeneration = engine.getDeviceGeneration();
+        engine.getMeasurement().requestDriftReset();
         applyMeasurementSettings();
 
         // デバイス切替時に過大レベル確認をリセット（T012: §2.1）

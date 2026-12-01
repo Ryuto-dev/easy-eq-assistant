@@ -950,7 +950,7 @@ eeq::core::report_v2::MeasurementEnvInfo ReportDialogComponent::buildEnvInfo() c
     // correction.matches() は現在の測定フレームと比較する
     auto latestFrame = ctx.latestDisplayFrame();
     if (latestFrame != nullptr)
-        env.systemCorrectionActive = ctx.correction.matches (*latestFrame);
+        env.systemCorrectionActive = ctx.correction.matches (*latestFrame, ctx.currentReferenceMode());
     else
         env.systemCorrectionActive = false;
 

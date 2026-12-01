@@ -44,10 +44,17 @@ void SideNav::setSelectedPage (int pageId)
     {
         selectedPage = pageId;
 
-        // 選択されたページが道具なら自動展開
+        // 選択されたページが道具なら自動展開（レイアウトも引き直す）
+        bool expand = false;
         for (const auto& item : items)
             if (item.pageId == pageId && item.stepNumber == 0 && ! toolsExpanded)
-                toolsExpanded = true;
+                expand = true;
+
+        if (expand)
+        {
+            toolsExpanded = true;
+            resized();
+        }
 
         repaint();
     }
@@ -67,6 +74,7 @@ void SideNav::setStepState (int pageId, bool done, bool attention)
 void SideNav::resized()
 {
     layout.clear();
+    toolsHeader = {};
     auto area = getLocalBounds().reduced (10, 0);
     area.removeFromTop (14);
     flowHeader = area.removeFromTop (22);
@@ -127,7 +135,7 @@ void SideNav::paint (juce::Graphics& g)
     auto drawHeader = [&] (juce::Rectangle<int> r, const juce::String& title)
     {
         g.setColour (dim.withAlpha (0.8f));
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
+        g.setFont (juce::Font (juce::FontOptions (12.0f))); // 最小 12.0pt（仕様 §5）
         g.drawText (title, r.withTrimmedLeft (8), juce::Justification::centredLeft);
     };
 
@@ -136,8 +144,14 @@ void SideNav::paint (juce::Graphics& g)
     // ツールヘッダ（折りたたみトグル付き）
     if (! toolsHeader.isEmpty())
     {
-        g.setColour (dim.withAlpha (0.8f));
-        g.setFont (juce::Font (juce::FontOptions (11.0f, juce::Font::bold)));
+        if (toolsHeader.contains (getMouseXYRelative()))
+        {
+            g.setColour (theme::get (theme::ColourId::hover));
+            g.fillRoundedRectangle (toolsHeader.toFloat(), 6.0f);
+        }
+
+        g.setColour (dim.withAlpha (0.9f));
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
         const auto arrow = toolsExpanded ? strings::navToolsHeaderOpen : strings::navToolsHeaderClosed;
         g.drawText (arrow, toolsHeader.withTrimmedLeft (8), juce::Justification::centredLeft);
     }
@@ -202,7 +216,7 @@ void SideNav::paint (juce::Graphics& g)
             g.setFont (juce::Font (juce::FontOptions (14.0f, selected ? juce::Font::bold : juce::Font::plain)));
             g.drawText (item.title, titleRow.withTrimmedTop (4), juce::Justification::bottomLeft);
             g.setColour (dim);
-            g.setFont (juce::Font (juce::FontOptions (11.0f)));
+            g.setFont (juce::Font (juce::FontOptions (12.0f)));
             g.drawText (item.subtitle, content, juce::Justification::topLeft);
         }
         else
@@ -229,7 +243,7 @@ void SideNav::mouseMove (const juce::MouseEvent& event)
     if (index != hoveredIndex)
     {
         hoveredIndex = index;
-        setMouseCursor (index >= -1 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+        setMouseCursor (index != -1 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
         repaint();
     }
 }

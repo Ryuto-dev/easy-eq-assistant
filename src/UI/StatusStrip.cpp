@@ -103,7 +103,7 @@ void StatusStrip::update()
             p.value = "OFF";
             p.tone = Tone::neutral;
         }
-        p.priority = 0;
+        p.priority = 5; // 出力 OFF は Tier 3 と Tier 2 の間に畳む
         next.push_back (p);
     }
 
@@ -149,9 +149,10 @@ void StatusStrip::update()
         Pill p { strings::statusCorrection, {}, Tone::neutral, Target::setup };
         const auto on = ctx.correction.isActive() && ctx.state.loopbackEnabled.load();
 
-        // 最新フレームとの整合性チェック
-        const auto latestFrame = ctx.latestDisplayFrame();
-        const bool matches = latestFrame != nullptr && ctx.correction.matches (*latestFrame);
+        // 最新フレームとの整合性チェック（生の最新フレームで評価する: 仕様 §2.1）
+        // まだ測定結果が無いときは「失効」と断定しない（測った時点で不一致なら再測表示）
+        const auto latestFrame = measurement.getLatestFrame();
+        const bool matches = latestFrame == nullptr || ctx.correction.matches (*latestFrame, ctx.currentReferenceMode());
 
         if (on && matches)
         {
@@ -162,14 +163,13 @@ void StatusStrip::update()
         {
             p.value = juce::String (u8"⚠ ") + strings::statusCorrectionStale; // "補正要再測"
             p.tone = Tone::warn;
-            p.isTier1 = true; // 失効時は Tier 1 扱い
         }
         else
         {
             p.value = strings::statusNone;
             p.tone = Tone::neutral;
         }
-        p.priority = 6;
+        p.priority = 3;
         next.push_back (p);
     }
 
@@ -187,7 +187,7 @@ void StatusStrip::update()
         {
             p.value = strings::statusNone;
         }
-        p.priority = 8;
+        p.priority = 11; // Tier 3（狭い幅で先に畳む）
         next.push_back (p);
     }
 
@@ -204,9 +204,8 @@ void StatusStrip::update()
         {
             p.value = juce::String (u8"⚠ ") + strings::statusNotCalibrated; // "SPL未校正"
             p.tone = Tone::warn;
-            p.isTier1 = true; // 未校正は Tier 1 扱い
         }
-        p.priority = 7;
+        p.priority = 4;
         next.push_back (p);
     }
 
@@ -223,7 +222,7 @@ void StatusStrip::update()
             p.value = juce::String (rate / 1000.0, rate == std::floor (rate / 1000.0) * 1000.0 ? 0 : 1) + " kHz · "
                     + juce::String (engine.getCurrentBufferSize());
         }
-        p.priority = 3;
+        p.priority = 13; // Tier 3（狭い幅で最初に畳む）
         next.push_back (p);
     }
 
@@ -246,7 +245,7 @@ void StatusStrip::update()
             p.value = strings::statusClockSeparate;
             p.tone = Tone::neutral;
         }
-        p.priority = 5;
+        p.priority = 12; // Tier 3
         next.push_back (p);
     }
 
@@ -293,7 +292,7 @@ void StatusStrip::resized()
 void StatusStrip::layoutPills()
 {
     // 幅に収まるまで優先度の低い項目から隠す（Tier 1 は絶対に隠さない）
-    const juce::Font titleFont (juce::FontOptions (11.0f));
+    const juce::Font titleFont (juce::FontOptions (12.0f));
     const juce::Font valueFont (juce::FontOptions (13.5f));
 
     auto widthOf = [&] (const Pill& p)
@@ -361,11 +360,11 @@ void StatusStrip::paint (juce::Graphics& g)
         auto r = contextArea;
         // contextArea 高さ 56px に 2 行収めるためフォントサイズを少し下げ、
         // singleLine=true であふれをクリッピングする
-        const float venueFontSize = 10.5f;
-        const float systemFontSize = 12.5f;
-        const int topPadding = 4;
-        const int bottomPadding = 4;
-        const int lineGap = 2;
+        const float venueFontSize = 12.0f; // 最小 12.0pt（仕様 §5）
+        const float systemFontSize = 13.0f;
+        const int topPadding = 3;
+        const int bottomPadding = 3;
+        const int lineGap = 1;
 
         auto topHalf = r.removeFromTop (r.getHeight() / 2);
         auto bottomHalf = r;
@@ -390,8 +389,15 @@ void StatusStrip::paint (juce::Graphics& g)
 
         const auto colour = toneColour (p.tone);
         const auto r = p.bounds.toFloat();
+        const auto isOutputOn = p.tone == Tone::danger && p.title == strings::statusOutput;
 
-        if (p.tone == Tone::danger || p.tone == Tone::warn)
+        if (isOutputOn)
+        {
+            // 発振中は赤地＋白文字（onDanger）で絶対に見落とさない（仕様 §2.1 / §5）
+            g.setColour (theme::get (theme::ColourId::danger));
+            g.fillRoundedRectangle (r, 6.0f);
+        }
+        else if (p.tone == Tone::danger || p.tone == Tone::warn)
         {
             g.setColour (colour.withAlpha (0.12f));
             g.fillRoundedRectangle (r, 6.0f);
@@ -400,19 +406,15 @@ void StatusStrip::paint (juce::Graphics& g)
         }
 
         auto inner = p.bounds.reduced (12, 3);
-        g.setColour (theme::get (theme::ColourId::textDim));
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
+        g.setColour (isOutputOn ? theme::get (theme::ColourId::onDanger).withAlpha (0.85f)
+                                : theme::get (theme::ColourId::textDim));
+        g.setFont (juce::Font (juce::FontOptions (12.0f)));
         g.drawText (p.title, inner.removeFromTop (16), juce::Justification::bottomLeft);
 
-        // 出力 ON のときは onDanger 色（白）で文字を描く
-        if (p.tone == Tone::danger && p.title == strings::statusOutput)
-        {
+        if (isOutputOn)
             g.setColour (theme::get (theme::ColourId::onDanger));
-        }
         else
-        {
             g.setColour (p.tone == Tone::neutral ? theme::get (theme::ColourId::text) : colour);
-        }
         g.setFont (juce::Font (juce::FontOptions (13.5f)));
         g.drawText (p.value, inner, juce::Justification::centredLeft);
     }

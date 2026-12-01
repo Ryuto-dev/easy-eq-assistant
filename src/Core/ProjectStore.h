@@ -192,7 +192,7 @@ public:
 
     /** システム補正（ループバック校正）の保存・復元（仕様 6.1） */
     void setSystemCorrection (const eeq::core::SystemCorrection& correction);
-    void setSystemCorrectionFrame (const eeq::dsp::SpectrumFrame& frame, double delaySamples);
+    void setSystemCorrectionFrame (const eeq::dsp::SpectrumFrame& frame, double delaySamples, int referenceMode = 0);
     void restoreSystemCorrection (eeq::core::SystemCorrection& outCorrection) const;
 
 private:
@@ -209,8 +209,8 @@ private:
     static ReverbRecord reverbRecordFromVar (const juce::var& v);
     static juce::var frameToVar (const eeq::dsp::SpectrumFrame& frame);
     static eeq::dsp::SpectrumFrame frameFromVar (const juce::var& v);
-    static juce::var correctionToVar (const eeq::dsp::SpectrumFrame& frame, double delaySamples, const juce::Time& measuredAt, bool active);
-    static void correctionFromVar (const juce::var& v, eeq::dsp::SpectrumFrame& outFrame, double& outDelaySamples, juce::Time& outMeasuredAt, bool& outActive);
+    static juce::var correctionToVar (const eeq::dsp::SpectrumFrame& frame, double delaySamples, const juce::Time& measuredAt, bool active, int referenceMode);
+    static void correctionFromVar (const juce::var& v, eeq::dsp::SpectrumFrame& outFrame, double& outDelaySamples, juce::Time& outMeasuredAt, bool& outActive, int& outReferenceMode);
 
     std::vector<Venue> venues_;
     int loadedVersion = formatVersion;
@@ -222,6 +222,7 @@ private:
     double correctionDelaySamples_ = 0.0;
     juce::Time correctionMeasuredAt_;
     bool correctionActive_ = false;
+    int correctionReferenceMode_ = 0;
 };
 
 } // namespace eeq::core

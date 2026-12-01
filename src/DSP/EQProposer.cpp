@@ -75,9 +75,9 @@ BumpShape estimateBumpShape (const std::vector<WeightedPoint>& points, int cente
     return { juce::jlimit (0.1, 20.0, q), bandwidthOctaves };
 }
 
-// 補正範囲内（weight>0）の「測定 − ターゲット」の加重中央値（#109）。
+// 補正範囲内（weight>0）の「カーブ − ターゲット」の加重中央値（#109）。
 // 平均ではなく中央値にして、深いノッチや鋭いピークに引っ張られないようにする
-double estimateLevelOffset (const EQProposalInput& input)
+double estimateLevelOffsetFor (const EQProposalInput& input, const std::vector<double>& curveDb)
 {
     const auto n = input.frequency.size();
     std::vector<std::pair<double, double>> values; // (差, 重み)
@@ -86,7 +86,7 @@ double estimateLevelOffset (const EQProposalInput& input)
     {
         const auto f = input.frequency[i];
         const auto w = input.weight.size() == n ? input.weight[i] : 1.0;
-        const auto diff = input.measuredDb[i] - input.targetDb[i];
+        const auto diff = curveDb[i] - input.targetDb[i];
 
         if (! (w > 0.0) || f < input.minFrequency || f > input.maxFrequency || ! std::isfinite (diff))
             continue;
@@ -123,12 +123,21 @@ double estimateLevelOffset (const EQProposalInput& input)
     return values.back().first;
 }
 
-// 帯域が既存帯域と最小間隔より近いか（仕様 4.3）
-bool tooClose (const std::vector<peq::Band>& bands, double freq, double minSpacingOctaves)
+double estimateLevelOffset (const EQProposalInput& input)
 {
-    for (const auto& band : bands)
+    return estimateLevelOffsetFor (input, input.measuredDb);
+}
+
+// 帯域が既存帯域と最小間隔より近いか（仕様 4.3）。skipIndex >= 0 のときはその帯域を除外して判定
+bool tooClose (const std::vector<peq::Band>& bands, double freq, double minSpacingOctaves, int skipIndex = -1)
+{
+    for (int i = 0; i < (int) bands.size(); ++i)
     {
-        const auto ratio = std::max (freq, band.frequency) / std::max (1.0, std::min (freq, band.frequency));
+        if (i == skipIndex)
+            continue;
+
+        const auto ratio = std::max (freq, bands[(size_t) i].frequency)
+                         / std::max (1.0, std::min (freq, bands[(size_t) i].frequency));
 
         if (std::log2 (ratio) < minSpacingOctaves)
             return true;
@@ -240,17 +249,21 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
             if (tooClose (result.bands, freq, input.minSpacingOctaves))
                 continue;
 
+            // 重み付き誤差で優先度を決める（連続コヒーレンス重み時に低信頼点へ引っ張られないようにする）
+            const auto weightedAbs = std::abs (error) * weight;
+            if (weightedAbs <= bestAbs)
+                continue;
+
             best = i;
-            bestAbs = std::abs (error);
+            bestAbs = weightedAbs;
         }
 
         if (best < 0)
             break;
 
-        // 置ける点の残差がすでに許容値以内なら収束として終了する（D-6）。
-        // ただし最大残差点が既存帯域と近すぎて best に選べなかっただけの場合は、
-        // 別の点に帯域を置けば残差を下げられるので反復を続ける。
-        if (bestAbs <= input.residualToleranceDb)
+        // 置ける点の残差がすでに許容値以内なら、これ以上置いても意味がないので終了する（D-6）。
+        // （tooClose で置けない点に残差が残っていても、許容内の別点へゴミバンドを増やさない）
+        if (std::abs (result.residualDb[(size_t) best]) <= input.residualToleranceDb)
         {
             double maxPlaceable = 0.0;
 
@@ -259,14 +272,14 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
                 if (excluded[(size_t) i] || ! inRange (input.frequency[(size_t) i]) || weightAt (i) <= 0.0)
                     continue;
 
+                if (tooClose (result.bands, input.frequency[(size_t) i], input.minSpacingOctaves))
+                    continue;
+
                 maxPlaceable = std::max (maxPlaceable, std::abs (result.residualDb[(size_t) i]));
             }
 
             if (maxPlaceable <= input.residualToleranceDb)
-            {
-                result.converged = true;
                 break;
-            }
         }
 
         for (int i = 0; i < n; ++i)
@@ -322,6 +335,147 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
             result.predictedDb[(size_t) i] = input.measuredDb[(size_t) i]
                                            + cascade.magnitudeDbAt (input.frequency[(size_t) i], input.sampleRate);
 
+        updateResidual();
+    }
+
+    // 同時最適化（Coordinate Refinement）: Greedy で置いた全バンドの (freq, gain, Q) と
+    // 全体レベルオフセットをまとめて微調整し、バンド間干渉と中央値ドリフトを 1 パス内で解消する
+    if (! result.bands.empty())
+    {
+        const auto numBands = (int) result.bands.size();
+        std::vector<std::vector<double>> bandResp ((size_t) numBands, std::vector<double> ((size_t) n, 0.0));
+        std::vector<double> totalEq ((size_t) n, 0.0);
+
+        auto evalBand = [&] (int b, const peq::Band& cand, std::vector<double>& out)
+        {
+            const auto c = peq::coeffsFor (cand, input.sampleRate);
+            for (int i = 0; i < n; ++i)
+                out[(size_t) i] = peq::magnitudeDb (c, input.frequency[(size_t) i], input.sampleRate);
+        };
+
+        for (int b = 0; b < numBands; ++b)
+        {
+            evalBand (b, result.bands[(size_t) b], bandResp[(size_t) b]);
+            for (int i = 0; i < n; ++i)
+                totalEq[(size_t) i] += bandResp[(size_t) b][(size_t) i];
+        }
+
+        auto activePoint = [&] (int i)
+        {
+            return ! excluded[(size_t) i] && inRange (input.frequency[(size_t) i])
+                && weightAt (i) > 0.0 && std::isfinite (result.predictedDb[(size_t) i]);
+        };
+
+        auto costWith = [&] (const std::vector<double>& eqSum, double offset)
+        {
+            double loss = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                if (! activePoint (i))
+                    continue;
+                const auto err = (input.targetDb[(size_t) i] + offset) - (input.measuredDb[(size_t) i] + eqSum[(size_t) i]);
+                loss += weightAt (i) * err * err;
+            }
+            return loss;
+        };
+
+        std::vector<double> trialResp ((size_t) n, 0.0);
+        std::vector<double> trialTotal ((size_t) n, 0.0);
+        std::vector<double> baseTotal ((size_t) n, 0.0);
+
+        for (int sweep = 0; sweep < 3; ++sweep)
+        {
+            const double freqSteps[] = { std::pow (2.0, 1.0 / 12.0), std::pow (2.0, 1.0 / 24.0), std::pow (2.0, 1.0 / 48.0) };
+            const double gainSteps[] = { 2.0, 0.8, 0.3 };
+            const double qFactors[] = { 1.35, 1.15, 1.06 };
+            const auto fStep = freqSteps[sweep];
+            const auto gStep = gainSteps[sweep];
+            const auto qFac = qFactors[sweep];
+
+            for (int b = 0; b < numBands; ++b)
+            {
+                auto bestBand = result.bands[(size_t) b];
+                for (int i = 0; i < n; ++i)
+                    baseTotal[(size_t) i] = totalEq[(size_t) i] - bandResp[(size_t) b][(size_t) i];
+
+                double bestLoss = costWith (totalEq, result.appliedLevelOffsetDb);
+
+                auto tryCandidate = [&] (const peq::Band& cand)
+                {
+                    if (tooClose (result.bands, cand.frequency, input.minSpacingOctaves, b))
+                        return;
+
+                    evalBand (b, cand, trialResp);
+                    for (int i = 0; i < n; ++i)
+                        trialTotal[(size_t) i] = baseTotal[(size_t) i] + trialResp[(size_t) i];
+
+                    const auto loss = costWith (trialTotal, result.appliedLevelOffsetDb);
+                    if (loss + 1.0e-9 < bestLoss)
+                    {
+                        bestLoss = loss;
+                        bestBand = cand;
+                        bandResp[(size_t) b] = trialResp;
+                        totalEq = trialTotal;
+                    }
+                };
+
+                // ゲイン・Q・周波数の順に局所探索
+                for (const auto dg : { -gStep, gStep, -gStep * 0.5, gStep * 0.5 })
+                {
+                    auto cand = bestBand;
+                    const double minG = (! input.allowValleyBoost && bestBand.gainDb <= 0.0) ? input.cutLimitDb : input.cutLimitDb;
+                    cand.gainDb = juce::jlimit (minG, input.boostLimitDb, bestBand.gainDb + dg);
+                    if (! input.allowValleyBoost && bestBand.gainDb < 0.0 && cand.gainDb > 0.0)
+                        continue; // カット用バンドを勝手にブーストへ反転させない
+                    tryCandidate (cand);
+                }
+
+                for (const auto qm : { 1.0 / qFac, qFac })
+                {
+                    auto cand = bestBand;
+                    cand.q = juce::jlimit (input.qMin, input.qMax, bestBand.q * qm);
+                    // 狭い谷ブースト禁止時は Q が上がりすぎないよう制限（半値幅 >= 0.25 oct → Q <= 5.77）
+                    if (! input.allowValleyBoost && cand.gainDb > 0.0)
+                        cand.q = std::min (cand.q, 5.7);
+                    tryCandidate (cand);
+                }
+
+                for (const auto fm : { 1.0 / fStep, fStep })
+                {
+                    auto cand = bestBand;
+                    cand.frequency = juce::jlimit (input.minFrequency, input.maxFrequency, bestBand.frequency * fm);
+                    tryCandidate (cand);
+                }
+
+                result.bands[(size_t) b] = bestBand;
+            }
+
+            if (input.autoLevelAlign)
+            {
+                for (int i = 0; i < n; ++i)
+                    result.predictedDb[(size_t) i] = input.measuredDb[(size_t) i] + totalEq[(size_t) i];
+                const auto newOffset = estimateLevelOffsetFor (input, result.predictedDb);
+                if (std::isfinite (newOffset))
+                    result.appliedLevelOffsetDb = newOffset;
+            }
+        }
+
+        for (int i = 0; i < n; ++i)
+        {
+            targetDb[(size_t) i] = input.targetDb[(size_t) i] + result.appliedLevelOffsetDb;
+            result.predictedDb[(size_t) i] = input.measuredDb[(size_t) i] + totalEq[(size_t) i];
+        }
+
+        // 無意味に小さいゲイン（< 0.15 dB）になったバンドは取り除く
+        result.bands.erase (std::remove_if (result.bands.begin(), result.bands.end(),
+                                            [] (const peq::Band& b) { return std::abs (b.gainDb) < 0.15; }),
+                            result.bands.end());
+
+        peq::Cascade cascade;
+        cascade.setBands (result.bands, input.sampleRate);
+        for (int i = 0; i < n; ++i)
+            result.predictedDb[(size_t) i] = input.measuredDb[(size_t) i]
+                                           + cascade.magnitudeDbAt (input.frequency[(size_t) i], input.sampleRate);
         updateResidual();
     }
 

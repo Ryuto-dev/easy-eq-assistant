@@ -98,6 +98,8 @@ public:
 
     /** 入出力のクロック差の補正（ClockDriftCompensator）。既定で有効 */
     void setClockDriftCompensation (bool enabled) noexcept { driftCompensationEnabled.store (enabled, std::memory_order_relaxed); }
+    /** デバイス切替・サンプルレート変更時にクロックドリフト推定と遅延線を完全リセットする */
+    void requestDriftReset() noexcept { driftResetRequested.store (true, std::memory_order_release); }
     /** 補正中のクロック差（ppm）。補正していなければ 0 */
     float getCompensatedDriftPpm() const noexcept { return compensatedDriftPpm.load (std::memory_order_relaxed); }
     /** 推定したクロック差（ppm。補正の有無にかかわらず。未推定なら 0） */
@@ -116,6 +118,7 @@ private:
     std::atomic<bool> measuring { false };
     std::atomic<bool> measurementReady { false };
     std::atomic<bool> resetRequested { false };
+    std::atomic<bool> driftResetRequested { false };
     std::atomic<std::uint64_t> measurementGeneration { 0 };
 
     std::vector<float> readRef, readMeas, delayedRef;

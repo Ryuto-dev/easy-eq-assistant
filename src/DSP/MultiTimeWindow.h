@@ -135,7 +135,9 @@ public:
             const auto f = (double) k * binHz;
 
             // 各境目でのクロスフェード（その境目より上の割合）から、どの窓をどれだけ使うかを決める
-            std::complex<double> h = 0.0;
+            // 振幅（パワー）とアンラップ位相を別々に補間し、複素加算による偽ノッチを防ぐ
+            double magSqSum = 0.0, phaseSum = 0.0, refPhase = 0.0;
+            bool havePhase = false;
             double coherence = 0.0, refDb = 0.0, measDb = 0.0, used = 0.0;
 
             // weight[w+1] = 境目 w（短い窓 w の受け持ち開始）より上にある割合。1/6 oct で 0→1
@@ -185,7 +187,19 @@ public:
                     mi = lerp (r.measPowerDb) + toMain;
                 }
 
-                h += hi * s;
+                magSqSum += std::norm (hi) * s;
+                const auto p = std::arg (hi);
+                if (! havePhase)
+                {
+                    refPhase = p;
+                    havePhase = true;
+                    phaseSum += p * s;
+                }
+                else
+                {
+                    const auto delta = std::remainder (p - refPhase, 2.0 * juce::MathConstants<double>::pi);
+                    phaseSum += (refPhase + delta) * s;
+                }
                 coherence += ci * s;
                 refDb += ri * s;
                 measDb += mi * s;
@@ -195,7 +209,7 @@ public:
             if (used <= 1.0e-9)
                 continue;
 
-            h /= used;
+            const auto h = std::polar (std::sqrt (magSqSum / used), phaseSum / used);
             out.transfer[k] = { (float) h.real(), (float) h.imag() };
             if (k < out.magnitudeDb.size())
                 out.magnitudeDb[k] = (float) (20.0 * std::log10 (std::max (std::abs (h), 1.0e-12)));

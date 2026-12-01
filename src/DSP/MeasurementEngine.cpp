@@ -74,13 +74,18 @@ void MeasurementEngine::setReferenceDelaySamples (int samples) noexcept
 void MeasurementEngine::configure (int fftSizePoints, double sampleRate, const AveragingConfig& averaging,
                                    juce::dsp::WindowingFunction<float>::WindowingMethod windowMethod)
 {
+    const auto prevRate = analysisSampleRate.load (std::memory_order_relaxed);
+    const auto nextRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+    if (std::abs (nextRate - prevRate) > 0.5)
+        driftResetRequested.store (true, std::memory_order_release);
+
     accumulator.configure (fftSizePoints, sampleRate, averaging, windowMethod);
     configuredFftSize.store (fftSizePoints, std::memory_order_relaxed);
     {
         const juce::SpinLock::ScopedLockType sl (mtwLock);
         mtw.configure (fftSizePoints, sampleRate, averaging, windowMethod);
     }
-    analysisSampleRate.store (sampleRate > 0.0 ? sampleRate : 48000.0, std::memory_order_relaxed);
+    analysisSampleRate.store (nextRate, std::memory_order_relaxed);
 }
 
 void MeasurementEngine::copyLatestResult (SpectrumFrame& resultOut) const
@@ -263,6 +268,20 @@ void MeasurementEngine::run()
 
     while (! threadShouldExit())
     {
+        if (driftResetRequested.exchange (false, std::memory_order_acq_rel))
+        {
+            drift.reset();
+            nextDriftObservationAt = 0;
+            driftProcessed.store (0, std::memory_order_relaxed);
+            driftIntercept.store (0.0, std::memory_order_relaxed);
+            driftRateAtomic.store (0.0, std::memory_order_relaxed);
+            driftFitActive.store (false, std::memory_order_release);
+            estimatedDriftPpm.store (0.0f, std::memory_order_relaxed);
+            compensatedDriftPpm.store (0.0f, std::memory_order_relaxed);
+            driftRealignments.store (0, std::memory_order_relaxed);
+            resetAllAverages();
+        }
+
         // Ref の遅延補償量が変わったら、古い時間合わせで溜めた平均は捨てる（issue #106）
         if (const auto wanted = requestedRefDelay.load (std::memory_order_relaxed); wanted != activeRefDelay)
         {

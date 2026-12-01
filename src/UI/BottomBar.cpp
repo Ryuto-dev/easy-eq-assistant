@@ -12,6 +12,23 @@
 namespace eeq::ui
 {
 
+// 発振ボタンのラベル用: 現在の励起ソース名（短縮表記。仕様 §2.3 の例に合わせる）
+static juce::String shortSourceName (eeq::audio::AudioEngine::ExcitationSource source)
+{
+    using Source = eeq::audio::AudioEngine::ExcitationSource;
+
+    switch (source)
+    {
+        case Source::sweep:       return juce::String (u8"スイープ");
+        case Source::wavFile:     return juce::String (u8"WAV");
+        case Source::external:    return juce::String (u8"外部入力");
+        case Source::tone1k:      return juce::String (u8"1kHzトーン");
+        case Source::bandNoise1k: return juce::String (u8"1kHz帯域");
+        case Source::pinkNoise:
+        default:                  return juce::String (u8"ピンクノイズ");
+    }
+}
+
 BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     : engine (engineIn)
 {
@@ -69,7 +86,11 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     // 全停止（Esc と同じ。どの画面でも右下の同じ位置にある）
     styleDangerButton (stopAllButton);
     stopAllButton.setButtonText (strings::stopAllButton);
-    stopAllButton.onClick = [this] { engine.emergencyStop(); };
+    stopAllButton.onClick = [this]
+    {
+        resetOverLimitConfirmation(); // 停止後は上限確認からやり直す
+        engine.emergencyStop();
+    };
     addAndMakeVisible (stopAllButton);
 
     // 励起信号（仕様 3.2）: ピンクノイズ（既定）/ スイープ / WAV / 外部入力のみ
@@ -124,7 +145,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     oscillatorActiveLabel.setText (strings::oscillatorActiveLabel, juce::dontSendNotification);
     oscillatorActiveLabel.setColour (juce::Label::textColourId, juce::Colours::white);
     oscillatorActiveLabel.setColour (juce::Label::backgroundColourId, theme::get (theme::ColourId::danger));
-    oscillatorActiveLabel.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+    oscillatorActiveLabel.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
     oscillatorActiveLabel.setJustificationType (juce::Justification::centred);
     oscillatorActiveLabel.setInterceptsMouseClicks (false, false);
     oscillatorActiveLabel.setVisible (false);
@@ -133,7 +154,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     // ショートカットヒント
     shortcutsLabel.setText (strings::shortcutsHint, juce::dontSendNotification);
     shortcutsLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    shortcutsLabel.setFont (juce::Font (juce::FontOptions (10.0f)));
+    shortcutsLabel.setFont (juce::Font (juce::FontOptions (12.0f)));
     shortcutsLabel.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (shortcutsLabel);
 
@@ -148,6 +169,7 @@ void BottomBar::applyExcitationSource (int comboId)
 {
     // 同じ項目の選び直しも受け付ける（表示とエンジンがずれていても選べば必ず反映される）
     lastExcitationId = comboId;
+    resetOverLimitConfirmation(); // ソース切替後は出力レベル上限の確認からやり直す
 
     switch (comboId)
     {
@@ -234,22 +256,10 @@ void BottomBar::update()
     const auto audible = engine.isNoiseAudible();
 
     // 発振ボタンのラベルに現在の励起ソース名を反映（仕様 §2.3）
-    using Source = eeq::audio::AudioEngine::ExcitationSource;
-    juce::String sourceName;
-    switch (engine.getExcitationSource())
-    {
-        case Source::sweep:       sourceName = strings::excitationSweep; break;
-        case Source::wavFile:     sourceName = strings::excitationWav; break;
-        case Source::external:    sourceName = strings::excitationExternal; break;
-        case Source::tone1k:      sourceName = strings::excitationCalTone; break;
-        case Source::bandNoise1k: sourceName = strings::excitationCalBandNoise; break;
-        case Source::pinkNoise:
-        default:                  sourceName = strings::excitationPinkNoise; break;
-    }
+    const auto sourceName = shortSourceName (engine.getExcitationSource());
 
     const auto noiseButtonText = loadingWav ? strings::transportWavLoading
-                                           : (audible ? (juce::String (u8"発振中 ") + sourceName + " N")
-                                                     : (juce::String (u8"発振 ") + sourceName + " N"));
+                                           : sourceName + juce::String (u8"  N");
     noiseButton.setButtonText (noiseButtonText);
     noiseButton.setEnabled (! loadingWav);
     noiseButton.setToggleState (audible, juce::dontSendNotification); // ON の間はアクセント色で塗る
@@ -322,22 +332,8 @@ int BottomBar::comboIdForSource (eeq::audio::AudioEngine::ExcitationSource sourc
 
 juce::String BottomBar::outputStatusText (const eeq::audio::AudioEngine& engine)
 {
-    using Source = eeq::audio::AudioEngine::ExcitationSource;
-    juce::String name;
-
-    switch (engine.getExcitationSource())
-    {
-        case Source::sweep:       name = strings::excitationSweep; break;
-        case Source::wavFile:     name = strings::excitationWav; break;
-        case Source::external:    name = strings::excitationExternal; break;
-        case Source::tone1k:      name = strings::excitationCalTone; break;
-        case Source::bandNoise1k: name = strings::excitationCalBandNoise; break;
-        case Source::pinkNoise:
-        default:                  name = strings::excitationPinkNoise; break;
-    }
-
     return juce::String (u8"● ") + strings::oscillatorActiveLabel + "  " + juce::String (engine.getNoiseLevelDb(), 1)
-         + " dBFS  " + name;
+         + " dBFS  " + shortSourceName (engine.getExcitationSource());
 }
 
 void BottomBar::resized()
@@ -366,15 +362,8 @@ void BottomBar::resized()
     place (excitationCombo, w (132), 8);
     place (noiseButton, w (132), 12);
 
-    // levelSlider 最小幅 140px を保証（1100px 時は通知テキストを優先縮小）
+    // levelSlider 最小幅 140px を保証（1100px 時は右側の通知テキストを優先縮小）
     const int minSliderWidth = 140;
-    // statusLabel はまだレイアウトされていないため getWidth() は 0。
-    // 推定幅（フォント 12pt × 24 文字 ≈ 200px）を予約幅として使用。
-    const int estimatedStatusWidth = 200;
-    auto availableForSlider = row.getWidth() - w (22) - w (96) - 8 - w (96) - 16 - estimatedStatusWidth;
-    if (availableForSlider < minSliderWidth)
-        availableForSlider = minSliderWidth;
-
     const auto sliderWidth = juce::jmax (minSliderWidth, getWidth() >= 1400 ? 250 : w (190));
     levelSlider.setBounds (row.removeFromLeft (sliderWidth).withSizeKeepingCentre (sliderWidth, h));
     row.removeFromLeft (w (22));

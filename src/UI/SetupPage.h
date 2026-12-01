@@ -77,8 +77,8 @@ private:
     TopBar devicePanel;
     std::vector<Check> checks;
     juce::OwnedArray<juce::TextButton> actionButtons;
+    ChecklistContent checklistContent;      // Viewport 内のコンテンツ（viewedComponent より先に宣言して後に破棄）
     juce::Viewport checklistViewport;       // 縦スクロール用
-    ChecklistContent checklistContent;      // Viewport 内のコンテンツ
     juce::Rectangle<int> checklistArea;
     juce::TextButton startButton;
     juce::String signature;

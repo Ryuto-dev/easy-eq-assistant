@@ -46,6 +46,7 @@ public:
         const juce::ScopedLock sl (lock);
         frame = {};
         delaySamples = 0.0;
+        referenceMode_ = ReferenceMode::internal;
         active = false;
         generationCounter.fetch_add (1, std::memory_order_release);
     }
@@ -89,22 +90,23 @@ public:
         if (restored.fftSize < 256)
             return false;
 
-        setCorrection (restored, (double) o->getProperty ("delaySamples"));
+        // 旧形式の保存データには referenceMode がない（= 0 / 内部参照とみなす。後方互換）
+        const auto mode = (ReferenceMode) (int) o->getProperty ("referenceMode");
+        setCorrection (restored, (double) o->getProperty ("delaySamples"), mode);
 
         if (const auto ms = (juce::int64) o->getProperty ("measuredAt"); ms != 0)
+        {
+            const juce::ScopedLock sl (lock);
             measuredAt = juce::Time (ms);
-
-        // 旧形式の保存データには referenceMode がない（= 0 / 内部参照とみなす。後方互換）
-        referenceMode_ = (ReferenceMode) (int) o->getProperty ("referenceMode");
+        }
 
         return true;
     }
 
     /** ループバックの FFTサイズ/サンプルレート/参照モードが現在の測定と一致しているか。
         変わっていたら再測定を促す（仕様 6.1）。
-        referenceMode は現在の測定の参照モード。既定 0 = 内部参照（既存の呼び出しと後方互換） */
-    bool matches (const eeq::dsp::SpectrumFrame& current,
-                  ReferenceMode referenceMode = ReferenceMode::internal) const
+        呼び出し元で現在の参照モードを必ず明示する */
+    bool matches (const eeq::dsp::SpectrumFrame& current, ReferenceMode referenceMode) const
     {
         const juce::ScopedLock sl (lock);
         return active && frame.fftSize == current.fftSize

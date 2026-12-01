@@ -813,13 +813,13 @@ void DelayIrTab::timerTick()
     // クロスオーバー入力欄を会場メモの値へ同期（会場タブで編集された場合。入力中は触らない）
     syncCrossoverEditorFromVenue();
 
-    // ループバック校正の鮮度（仕様 6.1: 接続・レート・ゲインが変わったら促す）
+    // ループバック校正の鮮度（仕様 6.1: 接続・レート・ゲイン・参照モードが変わったら促す）
     if (ctx.correction.isActive())
     {
         auto framePtr = ctx.engine.getMeasurement().getLatestFrame();
         if (framePtr)
         {
-            const auto stale = ! ctx.correction.matches (*framePtr);
+            const auto stale = ! ctx.correction.matches (*framePtr, ctx.currentReferenceMode());
             loopbackStatusLabel.setColour (juce::Label::textColourId,
                                            stale ? theme::get (theme::ColourId::warn)
                                                  : theme::get (theme::ColourId::textDim));
@@ -1121,11 +1121,44 @@ void DelayIrTab::setAppliedDelayMs (double ms, const juce::String& reason)
 
 void DelayIrTab::mouseDown (const juce::MouseEvent& event)
 {
-    // IR グラフのクリックで、その時刻を遅延として適用する（issue #142）
+    // IR グラフのクリックで、近傍のピーク（サブサンプル補間済み）へスナップして遅延を適用する（issue #142）
     if (lastIrArea.contains (event.position) && lastIrT1 > lastIrT0)
     {
         const auto t = (event.position.x - lastIrArea.getX()) / juce::jmax (1.0f, lastIrArea.getWidth());
-        const auto ms = lastIrT0 + (double) t * (lastIrT1 - lastIrT0);
+        auto ms = lastIrT0 + (double) t * (lastIrT1 - lastIrT0);
+
+        const auto* irToSnap = (irClipHold && heldIr && ! heldIr->samples.empty()) ? heldIr.get()
+                             : (cachedIr && ! cachedIr->samples.empty()) ? cachedIr.get()
+                             : nullptr;
+
+        if (irToSnap != nullptr && irToSnap->sampleRate > 0.0)
+        {
+            const auto n = (int) irToSnap->samples.size();
+            const auto sr = irToSnap->sampleRate;
+            const auto halfWindowMs = juce::jlimit (0.5, 3.0, (lastIrT1 - lastIrT0) * 0.04);
+            const auto centerIdx = (int) std::lround (ms * sr / 1000.0);
+            const auto halfIdx = (int) std::ceil (halfWindowMs * sr / 1000.0);
+            const auto lo = juce::jlimit (0, n - 1, centerIdx - halfIdx);
+            const auto hi = juce::jlimit (0, n - 1, centerIdx + halfIdx);
+
+            int bestIdx = -1;
+            float bestAbs = 0.0f;
+            for (int i = lo; i <= hi; ++i)
+            {
+                const auto a = std::abs (irToSnap->samples[(size_t) i]);
+                if (a > bestAbs)
+                {
+                    bestAbs = a;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx >= 0 && bestAbs > 0.0f)
+            {
+                const auto frac = eeq::dsp::subsamplePeakOffset (irToSnap->samples.data(), n, bestIdx);
+                ms = ((double) bestIdx + (double) frac) * 1000.0 / sr;
+            }
+        }
 
         if (ms >= 0.0)
             setAppliedDelayMs (ms, "set from IR click");
@@ -1322,7 +1355,8 @@ void DelayIrTab::finishLoopbackMeasurement()
     }
 
     const auto estimate = measurement.estimateCurrentDelay (false);
-    ctx.correction.setCorrection (frame, estimate.valid ? estimate.delaySamples : 0.0);
+    const auto refMode = ctx.currentReferenceMode();
+    ctx.correction.setCorrection (frame, estimate.valid ? estimate.delaySamples : 0.0, refMode);
 
     // 補正をアプリ設定へ保存する（issue #21: 再起動で消えない）。
     // どの配線・レートで測ったかも一緒に残す。fftSize/レートが変わった場合は
@@ -1335,7 +1369,7 @@ void DelayIrTab::finishLoopbackMeasurement()
 
     // ProjectStore にも frame と delay を保存（.eea プロジェクトファイル永続化用）
     ctx.project.setSystemCorrection (ctx.correction);
-    ctx.project.setSystemCorrectionFrame (frame, estimate.valid ? estimate.delaySamples : 0.0);
+    ctx.project.setSystemCorrectionFrame (frame, estimate.valid ? estimate.delaySamples : 0.0, (int) refMode);
 
     // ループバック校正でも位相（複素応答）を実測しているので「遅延・位相」の完了マークを立てる
     ctx.project.currentSession().notePhaseFrame (frame);

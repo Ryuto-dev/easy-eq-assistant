@@ -26,6 +26,7 @@ public:
         bool applyCorrection = false;
         std::uint64_t correctionGeneration = 0;
         eeq::core::SystemCorrection* correction = nullptr;
+        eeq::core::SystemCorrection::ReferenceMode referenceMode = eeq::core::SystemCorrection::ReferenceMode::internal;
         std::shared_ptr<const eeq::core::MicCalibration> micCalibration;
     };
 
@@ -96,7 +97,7 @@ private:
 
             if (request.applyCorrection && request.correction != nullptr
                 && request.correction->getGeneration() == request.correctionGeneration
-                && request.correction->matches (*request.frame))
+                && request.correction->matches (*request.frame, request.referenceMode))
             {
                 auto corrected = std::make_shared<eeq::dsp::SpectrumFrame>();
                 request.correction->apply (*request.frame, *corrected, true);
@@ -746,6 +747,7 @@ void TransferFunctionTab::timerTick()
             request.applyCorrection = applyCorrection;
             request.correctionGeneration = correctionGeneration;
             request.correction = &ctx.correction;
+            request.referenceMode = ctx.currentReferenceMode();
             request.micCalibration = ctx.state.micCalibration;
             liveSmoothingWorker->submit (std::move (request));
 
@@ -804,7 +806,7 @@ void TransferFunctionTab::timerTick()
         }
 
         if (ctx.correction.isActive() && ctx.state.loopbackEnabled.load())
-            if (const auto latest = measurement.getLatestFrame(); latest != nullptr && ! ctx.correction.matches (*latest))
+            if (const auto latest = measurement.getLatestFrame(); latest != nullptr && ! ctx.correction.matches (*latest, ctx.currentReferenceMode()))
                 notices.add (strings::noticeCorrectionStale);
 
         graph.setNotices (notices);
@@ -1346,7 +1348,7 @@ void TransferFunctionTab::showSaveSnapshotDialog()
             // 表示・EQ案・保存データの3つが同じものを指すようにする。
             // 補正済みであることも .eea に記録する
             if (safeThis->ctx.correction.isActive() && safeThis->ctx.state.loopbackEnabled.load()
-                && safeThis->ctx.correction.matches (snapshot.frame))
+                && safeThis->ctx.correction.matches (snapshot.frame, safeThis->ctx.currentReferenceMode()))
             {
                 eeq::dsp::SpectrumFrame corrected;
                 safeThis->ctx.correction.apply (snapshot.frame, corrected, true);

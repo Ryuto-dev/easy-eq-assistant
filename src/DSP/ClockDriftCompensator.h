@@ -165,6 +165,8 @@ public:
     {
         resetTracking();
 
+        // resetTracking() が active→false 遷移で立てた alignmentChanged を消す（完全リセット直後に古い変更通知を返さない）
+        alignmentChanged = false;
         intercept = 0.0;
         lockDelay = 0.0;
         offset = 0.0;

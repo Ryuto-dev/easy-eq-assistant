@@ -350,7 +350,13 @@ TEST (EndToEnd, Spec72VirtualRigWithDelayAndNoiseRecoversPeq)
         << "Delay estimation error: " << delayErrorMs << " ms (tolerance ±0.2 ms)";
 
     // ---- 7. 遅延補正してデュアルFFT測定（TransferFunctionAccumulator）----
-    // refDelaySamples を推定遅延に合わせる（MeasurementEngine と同等の効果）
+    // Meas が estDelayInt サンプル遅れているので、Ref を同じ量だけ遅らせて時間合わせする
+    // （MeasurementEngine の setReferenceDelaySamples と同じ向き・同じ長さ）
+    const int estDelayInt = std::max (0, (int) std::round (delayEst.delaySamples));
+    std::vector<float> refAligned ((size_t) count, 0.0f);
+    for (int i = estDelayInt; i < count; ++i)
+        refAligned[(size_t) i] = ref[(size_t) (i - estDelayInt)];
+
     eeq::dsp::TransferFunctionAccumulator accumulator;
     eeq::dsp::AveragingConfig config;
     config.mode = eeq::dsp::AveragingConfig::Mode::cumulative;
@@ -361,16 +367,7 @@ TEST (EndToEnd, Spec72VirtualRigWithDelayAndNoiseRecoversPeq)
     for (size_t start = 0; start < ref.size(); start += (size_t) blockSize)
     {
         const auto n = (int) std::min ((size_t) blockSize, ref.size() - start);
-        // 遅延補正: ref を推定遅延分だけ遅らせて feed する（MeasurementEngine の setReferenceDelaySamples と同じ原理）
-        // ここでは単純化のため、測定ウィンドウの先頭から推定遅延分ずらして読む
-        // （実際の MeasurementEngine は内部遅延線で処理する）
-        const int estDelayInt = (int) std::round (delayEst.delaySamples);
-        const int refStart = (int) start + estDelayInt;
-        const float* refPtr = (refStart < (int) ref.size() && refStart >= 0)
-                            ? ref.data() + refStart
-                            : ref.data() + start; // 境界では元の位置で代用（影響微小）
-        const float* measPtr = meas.data() + start;
-        accumulator.feedSamples (refPtr, measPtr, n);
+        accumulator.feedSamples (refAligned.data() + start, meas.data() + start, n);
     }
 
     eeq::dsp::SpectrumFrame frame;
@@ -451,7 +448,7 @@ TEST (EndToEnd, Spec72VirtualRigWithDelayAndNoiseRecoversPeq)
         proposalFilters.push_back (filter);
     }
 
-    std::vector<float> corrected ((size_t) count);
+    std::vector<float> filteredCorrected ((size_t) count);
     std::vector<TestBiquad> roomAgain = roomFilters; // 部屋の応答はそのまま
 
     for (int i = 0; i < count; ++i)
@@ -464,13 +461,16 @@ TEST (EndToEnd, Spec72VirtualRigWithDelayAndNoiseRecoversPeq)
         for (auto& filter : proposalFilters)
             sample = filter.processSample (sample);
 
-        corrected[(size_t) i] = sample;
+        filteredCorrected[(size_t) i] = sample;
     }
 
     // 補正後の再測定（同じ遅延・同じノイズ条件）
-    std::vector<float> ref2 ((size_t) count);
+    std::vector<float> corrected ((size_t) count);
     for (int i = 0; i < count; ++i)
-        ref2[(size_t) i] = source[(size_t) i];
+    {
+        const auto delayed = (i >= trueDelaySamples ? filteredCorrected[(size_t) (i - trueDelaySamples)] : 0.0f);
+        corrected[(size_t) i] = delayed + envNoise[(size_t) i] * noiseGain;
+    }
 
     // 再測定も同じく遅延補正ありで実行
     eeq::dsp::TransferFunctionAccumulator accumulator2;
@@ -479,16 +479,10 @@ TEST (EndToEnd, Spec72VirtualRigWithDelayAndNoiseRecoversPeq)
     config2.maxAverages = 300;
     accumulator2.configure (32768, sr, config2, juce::dsp::WindowingFunction<float>::hann);
 
-    for (size_t start = 0; start < ref2.size(); start += (size_t) blockSize)
+    for (size_t start = 0; start < refAligned.size(); start += (size_t) blockSize)
     {
-        const auto n = (int) std::min ((size_t) blockSize, ref2.size() - start);
-        const int estDelayInt = (int) std::round (delayEst.delaySamples);
-        const int refStart = (int) start + estDelayInt;
-        const float* refPtr = (refStart < (int) ref2.size() && refStart >= 0)
-                            ? ref2.data() + refStart
-                            : ref2.data() + start;
-        const float* measPtr = corrected.data() + start;
-        accumulator2.feedSamples (refPtr, measPtr, n);
+        const auto n = (int) std::min ((size_t) blockSize, refAligned.size() - start);
+        accumulator2.feedSamples (refAligned.data() + start, corrected.data() + start, n);
     }
 
     eeq::dsp::SpectrumFrame frameAfter;

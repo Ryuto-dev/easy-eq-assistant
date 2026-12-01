@@ -70,6 +70,12 @@ struct UiContext
         const bool aligned = std::abs (state.appliedDelaySamples.load()) >= 0.5 && ! state.suspendReferenceDelay.load();
         return measurement.isMtwEnabled() && aligned ? measurement.getLatestMtwFrame() : measurement.getLatestFrame();
     }
+
+    eeq::core::SystemCorrection::ReferenceMode currentReferenceMode() const noexcept
+    {
+        return engine.isRefInternal() ? eeq::core::SystemCorrection::ReferenceMode::internal
+                                      : eeq::core::SystemCorrection::ReferenceMode::external;
+    }
 };
 
 } // namespace eeq::ui

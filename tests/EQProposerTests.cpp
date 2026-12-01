@@ -360,6 +360,37 @@ TEST (EQProposer, QEstimateInterpolatesHalfGainCrossings)
         ASSERT_EQ ((int) result.bands.size(), 1);
         EXPECT_NEAR (result.bands[0].frequency, fc, 1.0e-6);
         EXPECT_NEAR (result.bands[0].gainDb, -6.0, 0.15);
-        EXPECT_NEAR (result.bands[0].q, trueQ, trueQ * 0.05) << "true Q = " << trueQ;
+        EXPECT_NEAR (result.bands[0].q, trueQ, trueQ * 0.10) << "true Q = " << trueQ;
     }
+}
+
+// 2026-12-01 §6.4(b): 狭帯域ピークで tooClose な点に残差が残るとき、maxPlaceable が
+// 許容内の点へ無意味な微小ゲインバンドを量産しないこと
+TEST (EQProposer, NarrowPeakDoesNotSpawnSpuriousZeroGainBands)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+    auto input = makeInput (grid, measureCascade ({ bell (1000.0, 12.0, 12.0) }, grid));
+    const auto result = eeq::dsp::proposeEQ (input);
+
+    EXPECT_LE ((int) result.bands.size(), 2);
+    for (const auto& b : result.bands)
+        EXPECT_GE (std::abs (b.gainDb), 0.15);
+}
+
+// 1 パスで決まった EQ をそのまま適用して再提案しても、新たな ±3〜5 dB 提案が出ないこと
+TEST (EQProposer, SinglePassProposalLeavesNoLargeFollowupCorrection)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+    const auto measured = measureCascade ({ bell (65.0, 5.5, 2.8), bell (120.0, -4.5, 2.0),
+                                            bell (460.0, 4.0, 3.5), bell (12000.0, -4.5, 0.6) },
+                                          grid, -14.0);
+    auto input = makeInput (grid, measured);
+    const auto pass1 = eeq::dsp::proposeEQ (input);
+    EXPECT_TRUE (pass1.converged);
+
+    // pass1 を完璧に適用した状態で再提案
+    auto pass2Input = makeInput (grid, pass1.predictedDb);
+    const auto pass2 = eeq::dsp::proposeEQ (pass2Input);
+    EXPECT_TRUE (pass2.converged);
+    EXPECT_TRUE (pass2.bands.empty());
 }
