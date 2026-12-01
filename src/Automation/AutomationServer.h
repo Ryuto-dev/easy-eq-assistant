@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 
 namespace eeq::automation
 {
@@ -44,6 +45,11 @@ private:
     juce::String expectedToken;
     std::atomic<bool> running { false };
     std::atomic<int> port { 0 };
+
+    // dispatch() の callAsync ラムダが寿命をまたいで参照するための共有トークン。
+    // stop() / デストラクタで false にし、破棄済みオブジェクトへは絶対に触らない。
+    // start() のたびに新しいトークンへ差し替え、前回のラムダが再開後も有効にならないようにする。
+    std::shared_ptr<std::atomic<bool>> alive;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutomationServer)
 };

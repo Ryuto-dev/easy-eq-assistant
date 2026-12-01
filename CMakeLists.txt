@@ -265,12 +265,14 @@ if(EASYEQ_BUILD_TESTS)
         tests/TransferFunctionRegressionTests.cpp
         tests/MeasurementRegressionTests.cpp
         tests/RoomReportTests.cpp
+        tests/AutomationServerTests.cpp
         src/Audio/AudioEngine.cpp
         src/Audio/AggregateDevicePair.cpp
         src/Audio/BuiltInSpeakerKeepAlive.cpp
         src/Core/Log.cpp
         src/Core/ProjectStore.cpp
         src/Core/Exporters.cpp
+        src/Automation/AutomationServer.cpp
         src/Core/RoomReport.cpp
         src/DSP/TransferFunctionAccumulator.cpp
         src/DSP/MeasurementEngine.cpp
