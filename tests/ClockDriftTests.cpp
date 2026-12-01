@@ -189,3 +189,46 @@ TEST (ClockDrift, OutlierObservationsDoNotOverwriteAnEstablishedFit)
 
     EXPECT_NEAR (c.getDriftPpm(), 83.0, 0.5);
 }
+
+// D-9: サンプルレート変更・デバイス切替用の完全リセット。
+// reset() のあとは前回のドリフト推定（ppm・当てはめた直線）も、補正の状態
+// （累積オフセット・ゼロ点・サンプルカウンタ・履歴・カウンタ類）も残らない
+TEST (ClockDrift, ResetClearsDriftEstimateAndAllState)
+{
+    ClockDriftCompensator c (1 << 15);
+    c.setMinimumSpan (48000.0 * 2.0);
+
+    double t = 0.0;
+    for (int i = 0; i < 24; ++i, t += 24000.0)
+        c.addObservation (t, 2000.0 + 83.0e-6 * t);
+
+    ASSERT_NEAR (c.getDriftPpm(), 83.0, 0.5);
+
+    // process() の最後の updateState で補正が始まり、オフセットが積算される
+    std::vector<float> in (512, 0.1f), refOut (512), measOut (512);
+    c.process (in.data(), in.data(), refOut.data(), measOut.data(), 512, 2000);
+    ASSERT_TRUE (c.isActive());
+    c.consumeAlignmentChanged();
+    ASSERT_GE (c.getAlignmentChangeCount(), 1);
+    ASSERT_GT (c.getSamplesProcessed(), 0u);
+
+    c.reset();
+
+    EXPECT_FALSE (c.isActive());
+    EXPECT_DOUBLE_EQ (c.getDriftPpm(), 0.0);
+    EXPECT_DOUBLE_EQ (c.getIntercept(), 0.0);
+    EXPECT_DOUBLE_EQ (c.getRate(), 0.0);
+    EXPECT_DOUBLE_EQ (c.predictForTest (123456.0), 0.0);
+    EXPECT_DOUBLE_EQ (c.getOffsetForTest(), 0.0);
+    EXPECT_EQ (c.getSamplesProcessed(), 0u);
+    EXPECT_EQ (c.getRelockCount(), 0);
+    EXPECT_EQ (c.getAlignmentChangeCount(), 0);
+
+    // リセット後は別の経路（別の傾き・切片）を汚染なしで当てはめられる
+    t = 0.0;
+    for (int i = 0; i < 24; ++i, t += 24000.0)
+        c.addObservation (t, 800.0 - 40.0e-6 * t);
+
+    EXPECT_NEAR (c.getDriftPpm(), -40.0, 0.5);
+    EXPECT_NEAR (c.getIntercept(), 800.0, 0.5);
+}

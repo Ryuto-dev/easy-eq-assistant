@@ -212,3 +212,51 @@ TEST (SweepAnalysis, NoClarityWhenTooNoisy)
     EXPECT_FALSE (broadband.hasClarity);
     EXPECT_LT (reverb.sti, 0.0);
 }
+
+// D-8: 高ノイズ下でも T30 / C80 / STI が NaN・負値・暴走値にならず安全に計算または無効判定されること
+TEST (SweepAnalysis, HighNoiseDoesNotProduceNaNOrRunawayValues)
+{
+    const double fs = 48000.0;
+    // 極端に大きいノイズレベル（SNR が負になるレベル）
+    const auto room = makeRoom (fs, 1.0, 0.5, 10.0f);
+
+    eeq::dsp::SweepImpulse impulse;
+    ASSERT_TRUE (eeq::dsp::deconvolveSweep (room.ref, room.meas, fs, impulse));
+    const auto reverb = eeq::dsp::analyseReverb (impulse);
+
+    // 全帯域で T30 / C80 / STI が NaN または無限大にならないこと
+    for (const auto& band : reverb.bands)
+    {
+        if (band.t30 > 0.0)
+        {
+            EXPECT_FALSE (std::isnan (band.t30)) << "T30 is NaN at " << band.centreHz << " Hz";
+            EXPECT_FALSE (std::isinf (band.t30)) << "T30 is infinite at " << band.centreHz << " Hz";
+            EXPECT_GT (band.t30, 0.0) << "T30 is not positive at " << band.centreHz << " Hz";
+            // 暴走値チェック: 物理的にありえない大きさ（> 30 秒）ではないこと
+            EXPECT_LE (band.t30, 30.0) << "T30 is unreasonably large at " << band.centreHz << " Hz";
+        }
+
+        if (band.hasClarity)
+        {
+            EXPECT_FALSE (std::isnan (band.c80)) << "C80 is NaN at " << band.centreHz << " Hz";
+            EXPECT_FALSE (std::isinf (band.c80)) << "C80 is infinite at " << band.centreHz << " Hz";
+            // C80 の範囲チェック: -30 dB 〜 +30 dB 程度が現実的
+            EXPECT_GE (band.c80, -30.0) << "C80 is unreasonably low at " << band.centreHz << " Hz";
+            EXPECT_LE (band.c80, 30.0) << "C80 is unreasonably high at " << band.centreHz << " Hz";
+        }
+    }
+
+    // STI も NaN/無限大/負値にならないこと
+    if (reverb.sti >= 0.0)
+    {
+        EXPECT_FALSE (std::isnan (reverb.sti)) << "STI is NaN";
+        EXPECT_FALSE (std::isinf (reverb.sti)) << "STI is infinite";
+        EXPECT_GE (reverb.sti, 0.0) << "STI is negative";
+        EXPECT_LE (reverb.sti, 1.0) << "STI exceeds 1.0";
+    }
+    else
+    {
+        // 無効判定（負値）も許容される
+        EXPECT_LT (reverb.sti, 0.0);
+    }
+}

@@ -96,8 +96,26 @@ inline bool deconvolveSweep (const std::vector<float>& ref, const std::vector<fl
     if (length < 4096 || ! (sampleRate > 0.0))
         return false;
 
+    // Ref の中でスイープが鳴っていた区間（雑音区間の決定と折り返し保護のマージンに使う）。
+    // FFT のサイズを決める前に検出して、パディング長の算出に反映させる
+    float refPeak = 0.0f;
+    for (int i = 0; i < length; ++i)
+        refPeak = std::max (refPeak, std::abs (ref[(size_t) i]));
+    int first = 0, last = length - 1;
+    while (first < length && std::abs (ref[(size_t) first]) < refPeak * 1.0e-3f) ++first;
+    while (last > first && std::abs (ref[(size_t) last]) < refPeak * 1.0e-3f) --last;
+    out.sweepStart = first;
+    out.sweepLength = juce::jmax (1, last - first + 1);
+
+    // 巡回畳み込みの折り返し保護（D-8）。対数スイープの高調波歪みは IR の負の時間
+    // （バッファの末尾）に現れる。k 次高調波は正の応答より T·ln(k)/ln(f2/f1) 早く到達するので
+    // （Farina 法。仕様 3.7）、帯域比 1000 の 4 次まで見ても約 0.2·T_sweep。末尾の歪み領域と
+    // 正の時間の応答（直接音＋残響テール）が重ならないよう「録音長 + 0.25·スイープ + 余裕」
+    // を下限にする（スイープ開始前のプリロール無音もこの余裕に含まれる）
+    const auto wrapGuard = (int) std::lround ((double) out.sweepLength * 0.25) + 1024;
+
     // 循環の折り返しで残響と高調波が重ならないよう、録音長の 1.5 倍以上の 2 の冪にする
-    auto n = nextPow2 (length);
+    auto n = nextPow2 (length + wrapGuard);
     if (n < length + length / 2)
         n *= 2;
 
@@ -133,16 +151,6 @@ inline bool deconvolveSweep (const std::vector<float>& ref, const std::vector<fl
     out.sampleRate = sampleRate;
     out.recordedLength = length;
 
-    // Ref の中でスイープが鳴っていた区間（雑音区間を決めるのに使う）
-    float refPeak = 0.0f;
-    for (int i = 0; i < length; ++i)
-        refPeak = std::max (refPeak, std::abs (ref[(size_t) i]));
-    int first = 0, last = length - 1;
-    while (first < length && std::abs (ref[(size_t) first]) < refPeak * 1.0e-3f) ++first;
-    while (last > first && std::abs (ref[(size_t) last]) < refPeak * 1.0e-3f) --last;
-    out.sweepStart = first;
-    out.sweepLength = juce::jmax (1, last - first + 1);
-
     // 直接音: 正の時間側（前半）で最大の |h|
     out.peakIndex = 0;
     out.peakValue = 0.0;
@@ -171,7 +179,10 @@ inline juce::Range<int> sweepNoiseWindow (const SweepImpulse& impulse, double up
     return { impulse.peakIndex + span * 6 / 10, impulse.peakIndex + span * 95 / 100 };
 }
 
-/** IR の一部（start から fftSize 点。start より前の pre 点は末尾に回す）を FFT して伝達関数にする */
+/** IR の一部（start から fftSize 点。start より前の pre 点は末尾に回す）を FFT して伝達関数にする。
+    バッファの範囲外（start の直前が負・末尾を越える）は折り返さず 0 にする:
+    循環バッファの末尾は対数スイープの高調波歪みが現れる領域なので、折り返し読みすると
+    直接音の解析窓や雑音床の推定に混入してしまう（D-8） */
 namespace sweepdetail
 {
     inline std::vector<std::complex<float>> segmentSpectrum (const std::vector<float>& ir, int start, int fftSize)
@@ -184,18 +195,28 @@ namespace sweepdetail
 
         for (int i = 0; i < post; ++i)
         {
+            const auto idx = start + i;
+
+            if (idx < 0 || idx >= n)
+                continue; // バッファの外は無音として扱う（折り返さない）
+
             auto w = 1.0f;
             if (i >= post - fadeOut)
                 w = 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * (float) (i - (post - fadeOut)) / (float) fadeOut);
-            segment[(size_t) i] = ir[(size_t) (((start + i) % n + n) % n)] * w;
+            segment[(size_t) i] = ir[(size_t) idx] * w;
         }
 
         for (int i = 0; i < pre; ++i)
         {
+            const auto idx = start - pre + i;
+
+            if (idx < 0 || idx >= n)
+                continue; // start の直前がバッファの外（＝末尾の歪み領域）なら無音として扱う
+
             auto w = 1.0f;
             if (i < fadeIn)
                 w = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * (float) i / (float) fadeIn);
-            segment[(size_t) (post + i)] = ir[(size_t) (((start - pre + i) % n + n) % n)] * w;
+            segment[(size_t) (post + i)] = ir[(size_t) idx] * w;
         }
 
         return forward (segment, fftSize);
@@ -392,6 +413,16 @@ namespace sweepdetail
                 if (stays) { cross = i; break; }
             }
 
+        // Lundeby 相当の安全打ち切り（D-8）: 平滑化した包絡が雑音床 +10 dB を下げた点でも
+        // 積分を止める。+5 dB の交点が雑音の揺らぎで見つからないときでも、床に近い領域
+        // （信号 − 雑音の引き算でほぼ 0）を Schroeder 積分に入れて減衰の当てはめが暴走するのを防ぐ
+        for (int i = 10; i < (int) blocks.size(); ++i)
+            if (smooth[(size_t) i] < noise * 10.0)
+            {
+                cross = std::min (cross, i);
+                break;
+            }
+
         // Schroeder 逆積分（雑音のエネルギーを差し引いてから）
         std::vector<double> edc ((size_t) cross, 0.0);
         double acc = 0.0;
@@ -460,7 +491,10 @@ namespace sweepdetail
         }
 
         double value = 0.0;
-        if (fitDecay (edcDb, stepSeconds, -0.01, -10.0, value)) band.edt = value;
+        // S/N（ダイナミックレンジ）が 20 dB に満たない帯域は減衰の当てはめ自体をしない
+        // （D-8: 雑音床の引き算の残りで EDT が非現実的な値になるのを防ぐ。T20/T30 は
+        // さらに 35 / 45 dB を要求する）。fitDecay は負値・NaN・30 s 超を弾く
+        if (band.dynamicRangeDb >= 20.0 && fitDecay (edcDb, stepSeconds, -0.01, -10.0, value)) band.edt = value;
         if (band.dynamicRangeDb >= 35.0 && fitDecay (edcDb, stepSeconds, -5.0, -25.0, value)) band.t20 = value;
         if (band.dynamicRangeDb >= 45.0 && fitDecay (edcDb, stepSeconds, -5.0, -35.0, value)) band.t30 = value;
         return band;

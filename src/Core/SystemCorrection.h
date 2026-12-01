@@ -18,12 +18,24 @@ namespace eeq::core
 class SystemCorrection
 {
 public:
+    /** ループバック校正を測ったときの参照モード。
+        内部参照（アプリの出力信号を Ref にする）と外部参照ではループバックの位相が違うので、
+        補正は同じモードの測定にしか使えない。数値 ID は保存・シリアライズに使う。
+        既定 0 = 内部参照（従来どおり・後方互換） */
+    enum class ReferenceMode : int
+    {
+        internal = 0,
+        external = 1,
+    };
+
     /** ループバック測定の結果を保存する */
-    void setCorrection (const eeq::dsp::SpectrumFrame& loopbackFrame, double roundtripDelaySamples)
+    void setCorrection (const eeq::dsp::SpectrumFrame& loopbackFrame, double roundtripDelaySamples,
+                        ReferenceMode referenceMode = ReferenceMode::internal)
     {
         const juce::ScopedLock sl (lock);
         frame = loopbackFrame;
         delaySamples = roundtripDelaySamples;
+        referenceMode_ = referenceMode;
         active = true;
         measuredAt = juce::Time::getCurrentTime();
         generationCounter.fetch_add (1, std::memory_order_release);
@@ -42,6 +54,11 @@ public:
     std::uint64_t getGeneration() const noexcept { return generationCounter.load (std::memory_order_acquire); }
     double getRoundtripDelaySamples() const noexcept { return delaySamples.load (std::memory_order_relaxed); }
     juce::Time getMeasuredAt() const { return measuredAt; }
+    ReferenceMode getReferenceMode() const
+    {
+        const juce::ScopedLock sl (lock);
+        return referenceMode_;
+    }
 
     /** アプリ設定へ保存するためのシリアライズ（issue #21: 再起動でも補正を残す） */
     [[nodiscard]] juce::var toVar() const
@@ -52,6 +69,7 @@ public:
         const juce::ScopedLock sl (lock);
         o->setProperty ("delaySamples", delaySamples.load (std::memory_order_relaxed));
         o->setProperty ("measuredAt", (juce::int64) measuredAt.toMilliseconds());
+        o->setProperty ("referenceMode", (int) referenceMode_); // scoped enum は var に暗黙変換されないので int へ明示的に
         o->setProperty ("frame", ProjectStore::spectrumFrameToVar (frame));
 
         return object;
@@ -76,15 +94,22 @@ public:
         if (const auto ms = (juce::int64) o->getProperty ("measuredAt"); ms != 0)
             measuredAt = juce::Time (ms);
 
+        // 旧形式の保存データには referenceMode がない（= 0 / 内部参照とみなす。後方互換）
+        referenceMode_ = (ReferenceMode) (int) o->getProperty ("referenceMode");
+
         return true;
     }
 
-    /** ループバックの FFTサイズ/サンプルレートが現在の測定と一致しているか。
-        変わっていたら再測定を促す（仕様 6.1） */
-    bool matches (const eeq::dsp::SpectrumFrame& current) const
+    /** ループバックの FFTサイズ/サンプルレート/参照モードが現在の測定と一致しているか。
+        変わっていたら再測定を促す（仕様 6.1）。
+        referenceMode は現在の測定の参照モード。既定 0 = 内部参照（既存の呼び出しと後方互換） */
+    bool matches (const eeq::dsp::SpectrumFrame& current,
+                  ReferenceMode referenceMode = ReferenceMode::internal) const
     {
         const juce::ScopedLock sl (lock);
-        return active && frame.fftSize == current.fftSize && std::abs (frame.sampleRate - current.sampleRate) < 0.5;
+        return active && frame.fftSize == current.fftSize
+            && std::abs (frame.sampleRate - current.sampleRate) < 0.5
+            && referenceMode_ == referenceMode;
     }
 
     /** 測定結果へ補正を適用する。H_corr = H / H_loopback。
@@ -136,6 +161,7 @@ private:
     std::atomic<double> delaySamples { 0.0 };
     std::atomic<bool> active { false };
     std::atomic<std::uint64_t> generationCounter { 0 };
+    ReferenceMode referenceMode_ = ReferenceMode::internal; // lock で保護（matches/toVar/getReferenceMode から読む）
     juce::Time measuredAt;
 };
 

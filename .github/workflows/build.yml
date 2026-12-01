@@ -11,12 +11,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ macos-latest, windows-latest ]
-    runs-on: ${{ matrix.os }}
+  # macOS Release (arm64) - 既存
+  macos-release:
+    runs-on: macos-latest
     timeout-minutes: 90
 
     steps:
@@ -24,22 +21,16 @@ jobs:
         with:
           submodules: recursive
 
-      # issue #70: JUCE モジュールは毎回同じなので ccache で再利用する（macOS が 60 分で打ち切られていた）
       - name: ccache
-        if: runner.os == 'macOS'
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: ${{ runner.os }}-${{ hashFiles('.gitmodules', 'CMakeLists.txt') }}
           max-size: 2G
 
       - name: Install Ninja
-        if: runner.os == 'macOS'
         run: brew install ninja
 
-      # macOS の CI はネイティブ（arm64）のみ。ユニバーサル（arm64 + x86_64）はコンパイルが2倍になるため、
-      # 配布ビルドはローカルで行う。Windows は従来どおり Visual Studio ジェネレータ
-      - name: Configure (macOS)
-        if: runner.os == 'macOS'
+      - name: Configure (macOS Release)
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
@@ -47,16 +38,94 @@ jobs:
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
-      - name: Configure (Windows)
-        if: runner.os == 'Windows'
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: ccache stats
+        run: ccache --show-stats || true
+
+  # macOS Debug + ASan/UBSan - 新規追加
+  macos-debug-asan:
+    runs-on: macos-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ runner.os }}-${{ hashFiles('.gitmodules', 'CMakeLists.txt') }}-asan
+          max-size: 2G
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure (macOS Debug + ASan/UBSan)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_OSX_ARCHITECTURES=arm64
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test (ASan/UBSan)
+        run: |
+          # ASan/UBSan 実行時のオプション
+          # macOS arm64 では LeakSanitizer (detect_leaks=1) が非対応のため detect_leaks=0 にする
+          export ASAN_OPTIONS=halt_on_error=1:detect_leaks=0:allocator_may_return_null=1
+          export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+          ctest --test-dir build --output-on-failure
+
+      - name: ccache stats
+        run: ccache --show-stats || true
+
+  # Windows Debug - 既存
+  windows-debug:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure (Windows Debug)
         run: cmake -S . -B build
 
       - name: Build
-        run: cmake --build build --parallel ${{ runner.os == 'Windows' && '--config Debug' || '' }}
+        run: cmake --build build --parallel --config Debug
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure ${{ runner.os == 'Windows' && '-C Debug' || '' }}
+        run: ctest --test-dir build --output-on-failure -C Debug
 
-      - name: ccache stats
-        if: runner.os == 'macOS'
-        run: ccache --show-stats || true
+  # Windows Release - 新規追加
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure (Windows Release)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel --config Release
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -C Release

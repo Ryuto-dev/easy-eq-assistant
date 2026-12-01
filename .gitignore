@@ -21,3 +21,6 @@ libs/asio_sdk/
 
 # オーケストレーション worktree
 .worktrees/
+
+# オーケストレーション作業ディレクトリ
+.claude/

@@ -366,6 +366,45 @@ TEST (MeasurementRegression, CorrectionAndAppliedDelayGiveFlatPhase)
         EXPECT_NEAR (p.phaseDeg, 0.0f, 0.5f) << "f=" << p.freq;
 }
 
+// ---- D-7: ループバック補正は参照モードが同じときだけ一致する（外部参照 vs 内部参照） ----
+// 外部参照で校正した補正は内部参照の測定に適用すると位相がずれるので、matches() は
+// 参照モードも照合して「要再測定」にする。既定引数（0 = 内部参照）で既存の呼び出しは
+// 従来どおり動く。
+TEST (MeasurementRegression, CorrectionMatchesOnlyTheSameReferenceMode)
+{
+    auto frame = makeDelayFrame (8192, 48000.0, 240.0);
+
+    // 外部参照で校正した補正は、既定（内部参照）の呼び出しとは一致しない
+    eeq::core::SystemCorrection external;
+    external.setCorrection (frame, 240.0, eeq::core::SystemCorrection::ReferenceMode::external);
+    EXPECT_TRUE (external.matches (frame, eeq::core::SystemCorrection::ReferenceMode::external));
+    EXPECT_FALSE (external.matches (frame));
+    EXPECT_FALSE (external.matches (frame, eeq::core::SystemCorrection::ReferenceMode::internal));
+    EXPECT_EQ (external.getReferenceMode(), eeq::core::SystemCorrection::ReferenceMode::external);
+
+    // 既定（0 = 内部参照）で保存した補正は従来どおり既定の呼び出しと一致する（後方互換）
+    eeq::core::SystemCorrection internal;
+    internal.setCorrection (frame, 240.0);
+    EXPECT_TRUE (internal.matches (frame));
+    EXPECT_FALSE (internal.matches (frame, eeq::core::SystemCorrection::ReferenceMode::external));
+
+    // シリアライズで参照モードが保存・復元される
+    const auto saved = external.toVar();
+    eeq::core::SystemCorrection restored;
+    ASSERT_TRUE (restored.fromVar (saved));
+    EXPECT_TRUE (restored.matches (frame, eeq::core::SystemCorrection::ReferenceMode::external));
+    EXPECT_FALSE (restored.matches (frame));
+
+    // 旧形式（referenceMode プロパティがない保存データ）は内部参照とみなす
+    auto oldFormat = internal.toVar();
+    if (auto* o = oldFormat.getDynamicObject())
+        o->removeProperty ("referenceMode");
+    eeq::core::SystemCorrection legacy;
+    ASSERT_TRUE (legacy.fromVar (oldFormat));
+    EXPECT_EQ (legacy.getReferenceMode(), eeq::core::SystemCorrection::ReferenceMode::internal);
+    EXPECT_TRUE (legacy.matches (frame));
+}
+
 // ---- D-5: 帯域内で位相が 360°〜720° 回っても 180° 反転しない ----
 // 2 kHz・1/3 oct・2.5 ms 未補正遅延（帯域内で約 415° 回転）で、中心位相が真値と
 // ±10° 以内になる。旧実装はアンラップ後に sin/cos の円平均を取っていたため

@@ -155,6 +155,31 @@ public:
         }
     }
 
+    /** 完全リセット（サンプルレート変更・デバイス切替用。D-9）。
+        推定（直線の切片・傾き = ドリフト ppm）、補正のゼロ点と累積オフセット（位相分）、
+        サンプルカウンタ、観測履歴に加えて、遅延線に残った前のデバイスの音と
+        書き込み位置・カウンタ類まで初期状態に戻す。resetTracking は補正の当てはめだけを
+        捨てるが、この reset() はクラスを生成した直後と同じ状態にする。
+        minSpan（設定値）と補間テーブルは保持する。ロックは持たない（解析スレッド専用クラス） */
+    void reset() noexcept
+    {
+        resetTracking();
+
+        intercept = 0.0;
+        lockDelay = 0.0;
+        offset = 0.0;
+        activeBias = positiveDriftBias;
+        rebasePending = false;
+        baseTime = 0.0;
+        relocks = 0;
+        alignmentChanges = 0;
+        samplesProcessed = 0;
+        writePos = 0;
+
+        std::fill (refLine.begin(), refLine.end(), 0.0f);
+        std::fill (measLine.begin(), measLine.end(), 0.0f);
+    }
+
 private:
     struct Observation
     {
