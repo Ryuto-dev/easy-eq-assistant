@@ -28,6 +28,7 @@ public:
     int getSmoothingOctaveDenominator() const noexcept;
     /** MTW（帯域ごとに窓長を変える）を使うか（ロードマップ B-2） */
     bool isMtwEnabled() const noexcept { return resolutionCombo.getSelectedId() != 2; }
+    void setResolutionDisplay (bool mtw) { resolutionCombo.setSelectedId (mtw ? 1 : 2, juce::dontSendNotification); }
     void setAverageCountDisplay (int averages);
 
     void paint (juce::Graphics&) override;

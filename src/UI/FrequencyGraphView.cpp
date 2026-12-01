@@ -847,15 +847,15 @@ void FrequencyGraphView::paint (juce::Graphics& g)
     {
         const juce::Font font (juce::FontOptions (11.5f));
         g.setFont (font);
-        float maxTextWidth = 0.0f;
-
-        for (const auto& entry : legend)
-            maxTextWidth = juce::jmax (maxTextWidth, juce::GlyphArrangement::getStringWidth (font, entry.name));
-
         constexpr float lineLen = 24.0f, rowHeight = 17.0f;
-        const auto boxWidth = juce::jmin (ampArea.getWidth() * 0.5f, lineLen + maxTextWidth + 26.0f);
-        const auto maxRows = juce::jmax (1, (int) ((ampArea.getHeight() - 12.0f) / rowHeight));
+        const auto maxRows = juce::jlimit (1, 4, (int) ((ampArea.getHeight() * 0.35f - 8.0f) / rowHeight));
         const auto rows = juce::jmin ((int) legend.size(), maxRows);
+        const bool truncated = rows < (int) legend.size();
+        const auto moreText = juce::String (u8"… ほか ") + juce::String ((int) legend.size() - rows + 1) + juce::String (u8" 件");
+        float contentWidth = truncated ? juce::GlyphArrangement::getStringWidth (font, moreText) : 0.0f;
+        for (int i = 0; i < rows - (truncated ? 1 : 0); ++i)
+            contentWidth = juce::jmax (contentWidth, lineLen + 6.0f + juce::GlyphArrangement::getStringWidth (font, legend[(size_t) i].name));
+        const auto boxWidth = juce::jmin (ampArea.getWidth() * 0.5f, contentWidth + 20.0f);
         const juce::Rectangle<float> box (ampArea.getX() + 6.0f, ampArea.getY() + 6.0f, boxWidth, rows * rowHeight + 8.0f);
 
         g.setColour (overlayBoxColour (0.82f));
@@ -869,6 +869,13 @@ void FrequencyGraphView::paint (juce::Graphics& g)
             const auto y = box.getY() + 4.0f + (float) i * rowHeight + rowHeight * 0.5f;
             const auto x = box.getX() + 6.0f;
 
+            if (i == rows - 1 && truncated)
+            {
+                g.setColour (theme::get (theme::ColourId::text));
+                g.drawText (moreText,
+                            (int) x, (int) (y - rowHeight * 0.5f), (int) boxWidth - 12, (int) rowHeight, juce::Justification::centredLeft);
+                break;
+            }
             g.setColour (entry.colour);
 
             if (entry.dashed)
@@ -880,10 +887,7 @@ void FrequencyGraphView::paint (juce::Graphics& g)
                 g.drawLine (x, y, x + lineLen, y, 2.0f);
 
             g.setColour (theme::get (theme::ColourId::text));
-            const auto text = (i == rows - 1 && rows < (int) legend.size())
-                                  ? juce::String (u8"… ほか ") + juce::String ((int) legend.size() - rows + 1)
-                                  : entry.name;
-            g.drawText (text, (int) (x + lineLen + 6.0f), (int) (y - rowHeight * 0.5f),
+            g.drawText (entry.name, (int) (x + lineLen + 6.0f), (int) (y - rowHeight * 0.5f),
                         (int) (box.getRight() - x - lineLen - 10.0f), (int) rowHeight, juce::Justification::centredLeft);
         }
     }

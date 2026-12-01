@@ -7,6 +7,7 @@
 #include "../Core/Exporters.h"
 #include "../Core/Log.h"
 #include "../Core/Utilities.h"
+#include "../DSP/SystemAlignment.h"
 #include "Buttons.h"
 #include "Strings.h"
 #include "Theme.h"
@@ -952,6 +953,8 @@ void DelayIrTab::runDelayMeasurement (bool forceApply)
 {
     usePhat = phatToggle.getToggleState();
     lastEstimate = ctx.engine.getMeasurement().estimateCurrentDelay (usePhat);
+    if (lastEstimate.valid)
+        ctx.project.currentSession().phaseMeasured = true;
     hasEstimate = true;
     updateDelayReadout();
 
@@ -979,6 +982,8 @@ void DelayIrTab::trackDelayStep()
     const auto newMs = eeq::acoustics::delayMsForSamples (estimate.delaySamples, sampleRate);
     const auto oldMs = eeq::acoustics::delayMsForSamples (ctx.state.appliedDelaySamples.load(), sampleRate);
     const auto result = tracker.feed (estimate.valid, newMs, oldMs);
+    if (estimate.valid)
+        ctx.project.currentSession().phaseMeasured = true;
     const auto confidence = juce::String (u8"（確からしさ ") + juce::String (estimate.confidence, 0)
                           + juce::String (u8"、") + juce::String (result.stableReadings) + "/" + juce::String (tracker.stableCount)
                           + juce::String (u8" 回一致）");
@@ -1044,6 +1049,8 @@ void DelayIrTab::setAppliedDelayMs (double ms, const juce::String& reason)
 
     ctx.state.appliedDelaySamples.store (eeq::acoustics::samplesForDelayMs (ms, sampleRate));
     tempAtDelayApply = ctx.state.airTemperatureC.load();
+    // 測定済みの IR から遅延を決めた時点で「遅延・位相」の完了マークを立てる
+    ctx.project.currentSession().phaseMeasured = true;
     manualDelayEditor.setText (juce::String (ms, 2), juce::dontSendNotification);
     refreshDistanceFromManualDelay();
     eeq::log::write ("delay: " + reason + " " + juce::String (ms, 3) + " ms");
@@ -1139,6 +1146,8 @@ void DelayIrTab::applyDelay()
 
     ctx.state.appliedDelaySamples.store (lastEstimate.delaySamples);
     tempAtDelayApply = ctx.state.airTemperatureC.load(); // 温度ずれ予測の基準（仕様 3.8）
+    // 測定で得た有効な推定遅延を適用したので「遅延・位相」の完了マークを立てる
+    ctx.project.currentSession().phaseMeasured = true;
     eeq::log::write (juce::String ("delay: applied ") + juce::String (lastEstimate.delaySamples, 2) + " samples");
 
     // 手動入力欄に値を反映する（ms）
@@ -1251,6 +1260,9 @@ void DelayIrTab::finishLoopbackMeasurement()
     ctx.project.setSystemCorrection (ctx.correction);
     ctx.project.setSystemCorrectionFrame (frame, estimate.valid ? estimate.delaySamples : 0.0);
 
+    // ループバック校正でも位相（複素応答）を実測しているので「遅延・位相」の完了マークを立てる
+    ctx.project.currentSession().notePhaseFrame (frame);
+
     eeq::log::write (juce::String ("loopback correction measured: delay=")
                      + juce::String (ctx.correction.getRoundtripDelaySamples(), 2) + " samples, averages="
                      + juce::String (frame.averages));
@@ -1354,6 +1366,7 @@ void DelayIrTab::autoDelayStep()
 
     autoDelayPending = false;
     lastEstimate = estimate;
+    ctx.project.currentSession().phaseMeasured = true;
     hasEstimate = true;
     updateDelayReadout();
     applyDelay();
@@ -1487,8 +1500,8 @@ void DelayIrTab::updateCompare()
     const auto sampleRate = snapshotA.frame.sampleRate;
 
     // 到達時間差（Aから見てBが遅れる量。ms）
-    const auto arrivalDiffSamples = irB.peakTimeSamples - irA.peakTimeSamples;
-    const auto arrivalDiffMs = eeq::acoustics::delayMsForSamples (arrivalDiffSamples, sampleRate);
+    const auto arrivalDiffMs = irB.peakTimeMs() - irA.peakTimeMs();
+    const auto arrivalDiffSamples = arrivalDiffMs * sampleRate / 1000.0;
     const auto temperature = ctx.state.airTemperatureC.load();
     const auto arrivalDiffMetres = eeq::acoustics::distanceMetresForDelay (arrivalDiffMs, temperature);
 
@@ -1593,48 +1606,24 @@ void DelayIrTab::updateCompare()
 
     if (crossoverHz > 0.0)
     {
-        // スナップショットごとに自分の binWidth を使う（FFTサイズ/レートが違っても安全に）
-        const auto binWidthA = snapshotA.frame.sampleRate / (double) snapshotA.frame.fftSize;
-        const auto binWidthB = snapshotB.frame.sampleRate / (double) snapshotB.frame.fftSize;
+        // 提案した遅延を入れた後の極性を、測定用 Ref 遅延を戻して比較する。
+        const auto pair = dsp::align::makePair (snapshotA.frame, snapshotB.frame,
+                                                crossoverHz / std::sqrt (2.0), crossoverHz * std::sqrt (2.0));
+        dsp::align::SumParams params;
+        params.relDelayMs = arrivalDiffSamples < -0.5 ? proposalDelayMs : -proposalDelayMs;
+        const auto normal = dsp::align::evaluateSum (pair, params, crossoverHz, 0.5);
+        params.invertB = true;
+        const auto inverted = dsp::align::evaluateSum (pair, params, crossoverHz, 0.5);
 
-        // 片方でも実データがなければ極性の推定はできない
-        if (snapshotA.frame.transfer.size() < 2 || snapshotB.frame.transfer.size() < 2)
+        if (! snapshotA.frame.hasReliableCoherence() || ! snapshotB.frame.hasReliableCoherence()
+            || ! normal.valid || normal.lowCoherence || ! inverted.valid)
         {
             comparePolarityLabel.setText (strings::comparePolarity + ": " + juce::String (u8"データ不足で推定できません"),
                                           juce::dontSendNotification);
             return;
         }
 
-        auto sumAt = [&] (bool inverted)
-        {
-            double sum = 0.0;
-            int count = 0;
-
-            // クロスオーバー ±1/2 オクターブで合成振幅を予測
-            for (double f = crossoverHz / std::sqrt (2.0); f <= crossoverHz * std::sqrt (2.0); f *= std::pow (2.0, 1.0 / 12.0))
-            {
-                const auto ka = juce::jlimit (1, (int) snapshotA.frame.transfer.size() - 1, (int) std::round (f / binWidthA));
-                const auto kb = juce::jlimit (1, (int) snapshotB.frame.transfer.size() - 1, (int) std::round (f / binWidthB));
-
-                const std::complex<double> ha (snapshotA.frame.transfer[(size_t) ka].real(),
-                                               snapshotA.frame.transfer[(size_t) ka].imag());
-                std::complex<double> hb (snapshotB.frame.transfer[(size_t) kb].real(),
-                                         snapshotB.frame.transfer[(size_t) kb].imag());
-
-                if (inverted)
-                    hb = -hb;
-
-                sum += std::abs (ha + hb);
-                ++count;
-            }
-
-            return count > 0 ? sum / count : 0.0;
-        };
-
-        const auto normalSum = sumAt (false);
-        const auto invertedSum = sumAt (true);
-
-        const auto recommendInvert = invertedSum > normalSum * 1.15; // 15%以上持ち上がるときだけ提案
+        const auto recommendInvert = inverted.efficiency > normal.efficiency * 1.15;
         proposalPolarityValid = true;
         proposalInvert = recommendInvert;
         comparePolarityLabel.setText (juce::String (strings::comparePolarity) + ": "
@@ -1642,6 +1631,8 @@ void DelayIrTab::updateCompare()
                                                              : strings::comparePolarityKeep),
                                       juce::dontSendNotification);
     }
+    else
+        comparePolarityLabel.setText ({}, juce::dontSendNotification);
 }
 
 void DelayIrTab::resized()

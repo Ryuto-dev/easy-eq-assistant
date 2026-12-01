@@ -203,6 +203,19 @@ EQTab::EQTab (UiContext& context)
                 return;
 
             ctx.state.proposedBands[(size_t) selected].frequency = juce::jlimit (10.0, ctx.engine.getCurrentSampleRate() * 0.45, value);
+            // 編集中の帯域を追従させる。同じ周波数なら元の順番を保つ。
+            auto& bands = ctx.state.proposedBands;
+            const auto frequency = bands[(size_t) selected].frequency;
+            int newRow = 0;
+            for (int i = 0; i < (int) bands.size(); ++i)
+                if (bands[(size_t) i].frequency < frequency || (i < selected && bands[(size_t) i].frequency == frequency))
+                    ++newRow;
+            if (newRow != selected)
+            {
+                eeq::dsp::peq::sortByFrequency (bands);
+                bandList.selectRow (newRow);
+                selectedLabel.setText (juce::String (u8"帯域 ") + juce::String (newRow + 1) + juce::String (u8" を編集"), juce::dontSendNotification);
+            }
             updatePrediction();
         }
     };
@@ -481,6 +494,7 @@ void EQTab::runProposal()
 
     // 提案を共有する（TFタブが予測カーブを重ね描きする。仕様 4.4）
     ctx.state.proposedBands = lastResult.bands;
+    eeq::dsp::peq::sortByFrequency (ctx.state.proposedBands);
     updatePrediction();
 
     convergenceLabel.setText (lastResult.converged ? strings::eqConverged : strings::eqNotConverged,

@@ -1348,6 +1348,7 @@ void TransferFunctionTab::showSaveSnapshotDialog()
             ctx.state.applyMicCalibration (snapshot.frame);
 
             auto& snapshots = ctx.project.snapshots();
+            ctx.project.currentSession().notePhaseFrame (snapshot.frame);
             snapshots.push_back (std::move (snapshot));
             ctx.state.snapshotVersion.fetch_add (1);
             snapshotList.selectRow ((int) snapshots.size() - 1);

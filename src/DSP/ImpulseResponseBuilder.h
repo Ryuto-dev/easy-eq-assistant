@@ -16,6 +16,8 @@ struct ImpulseResponse
     std::vector<float> samples;      // 長さ fftSize。フラットな H=1 なら t=0 に単位インパルス
     double peakTimeSamples = 0.0;    // 最大ピークの位置（放物線補間済みのサンプル位置）
     double peakValue = 0.0;          // ピークの振幅
+
+    [[nodiscard]] double peakTimeMs() const noexcept { return peakTimeSamples * 1000.0 / sampleRate; }
 };
 
 // IR 生成時の bin の扱い（#115）。

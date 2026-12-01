@@ -220,7 +220,8 @@ inline std::vector<double> smoothedMagnitudeDb (const SpectrumFrame& frame, cons
 }
 
 /** 帯域 [f/2^oct, f·2^oct] の bin（コヒーレンス ≥ minCoherence）。足りなければしきい値を外す */
-inline std::vector<size_t> bandBins (const PairData& pair, double fLo, double fHi, double minCoherence, bool* lowCoherence = nullptr)
+inline std::vector<size_t> bandBins (const PairData& pair, double fLo, double fHi, double minCoherence, bool* lowCoherence = nullptr,
+                                     int* usableBins = nullptr, int* totalBins = nullptr)
 {
     std::vector<size_t> all, good;
 
@@ -233,6 +234,8 @@ inline std::vector<size_t> bandBins (const PairData& pair, double fLo, double fH
         }
 
     const bool enough = good.size() >= 4 && good.size() * 4 >= all.size();
+    if (usableBins != nullptr) *usableBins = (int) good.size();
+    if (totalBins != nullptr) *totalBins = (int) all.size();
 
     if (lowCoherence != nullptr)
         *lowCoherence = ! enough;
@@ -323,9 +326,10 @@ struct AlignResult
     double efficiency = 0.0;   // その条件での合成の良さ（0..1）
     bool lowCoherence = false;
     int candidates = 0;        // ほぼ同じ良さの候補（2π のあいまいさ）の数
+    int usableBins = 0, totalBins = 0;
 };
 
-/** クロスオーバー付近の位相合わせ。centerMs（IR ピーク差から求めた B−A の遅延）の ±rangeMs で、
+/** クロスオーバー付近の位相合わせ。centerMs（到達差を打ち消す追加遅延 B−A）の ±rangeMs で、
     両極性について合成のエネルギー（コヒーレンス重み付き）が最大になる遅延を探す。
     帯域が狭いと 1 周期（1/f）ずれた解もほぼ同じ良さになる（2π のあいまいさ）ので、
     最良の 99% 以内の候補のうち centerMs に最も近いものを選ぶ */
@@ -338,7 +342,8 @@ inline AlignResult alignByPhase (const PairData& pair, double crossoverHz, doubl
         return result;
 
     const auto span = std::pow (2.0, octaves);
-    const auto bins = bandBins (pair, crossoverHz / span, crossoverHz * span, minCoherence, &result.lowCoherence);
+    const auto bins = bandBins (pair, crossoverHz / span, crossoverHz * span, minCoherence,
+                                &result.lowCoherence, &result.usableBins, &result.totalBins);
 
     if (bins.size() < 2)
         return result;

@@ -302,7 +302,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
     auto getString = [args] (const char* key) { return args != nullptr ? args->getProperty (key).toString() : juce::String(); };
     auto getDouble = [args] (const char* key, double fallback = 0.0)
     {
-        return args != nullptr ? (double) args->getProperty (key) : fallback;
+        return args != nullptr && args->hasProperty (key) ? (double) args->getProperty (key) : fallback;
     };
 
     auto& measurement = engine.getMeasurement();
@@ -733,8 +733,8 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             const eeq::core::Snapshot* best = nullptr;
 
             for (const auto& snapshot : project.snapshots())
-                if (snapshot.name == name || snapshot.name.containsIgnoreCase (name))
-                    if (best == nullptr || snapshot.timestamp > best->timestamp)
+                if (snapshot.name == name)
+                    if (best == nullptr || snapshot.timestamp >= best->timestamp)
                         best = &snapshot;
 
             return best;
@@ -754,6 +754,12 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         if (snapshotB == nullptr)
             return makeError (juce::String (u8"スナップショットが見つかりません: ") + nameB);
 
+        if (snapshotA == snapshotB || snapshotA->micPoint != snapshotB->micPoint)
+            return makeError (juce::String (u8"同じ測定点の異なる単体測定を指定してください"));
+
+        if (! snapshotA->frame.hasReliableCoherence() || ! snapshotB->frame.hasReliableCoherence())
+            return makeError (juce::String (u8"位相合わせにはコヒーレンスを評価できる平均測定が必要です"));
+
         auto pair = eeq::dsp::align::makePair (snapshotA->frame, snapshotB->frame);
 
         if (pair.freq.empty())
@@ -768,21 +774,22 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         if (crossover <= 0.0)
             return makeError (juce::String (u8"クロスオーバーを決められませんでした。crossoverHz を指定してください"));
 
-        // 粗い遅延差: それぞれの IR の到達（IR ピーク + 測定時に取り除いた Ref 遅延）の差
-        auto arrivalMs = [] (const eeq::core::Snapshot& s)
-        {
-            const auto ir = eeq::dsp::buildImpulseResponse (s.frame);
-            return (ir.peakTimeSamples + s.frame.refDelaySamples) * 1000.0 / juce::jmax (1.0, s.frame.sampleRate);
-        };
+        // IR はすでに測定用 Ref 遅延を戻した実時間のピーク。
+        const auto irA = eeq::dsp::buildImpulseResponse (snapshotA->frame);
+        const auto irB = eeq::dsp::buildImpulseResponse (snapshotB->frame);
+        if (irA.peakValue == 0.0 || irB.peakValue == 0.0)
+            return makeError (juce::String (u8"IR のピークを検出できませんでした"));
 
-        const auto centerMs = arrivalMs (*snapshotB) - arrivalMs (*snapshotA);
+        const auto arrivalDiffMs = irB.peakTimeMs() - irA.peakTimeMs();
         const auto rangeMs = has ("rangeMs") ? getDouble ("rangeMs")
                                              : juce::jmax (20.0, 1000.0 / crossover * 0.75);
+        if (rangeMs <= 0.0 || rangeMs > 1000.0)
+            return makeError (juce::String (u8"rangeMs は 0 より大きく 1000 以下で指定してください"));
 
-        const auto align = eeq::dsp::align::alignByPhase (pair, crossover, centerMs, rangeMs, 1.0, 0.5,
+        const auto align = eeq::dsp::align::alignByPhase (pair, crossover, -arrivalDiffMs, rangeMs, 1.0, 0.5,
                                                           getDouble ("trimADb"), getDouble ("trimBDb"));
 
-        if (! align.valid)
+        if (! align.valid || align.lowCoherence)
             return makeError (juce::String (u8"位相を合わせられませんでした（コヒーレンスが足りない可能性）"));
 
         const auto level = eeq::dsp::align::levelDifference (pair, crossover * 0.5, crossover * 2.0, 0.5);
@@ -791,19 +798,20 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         params.relDelayMs = align.relDelayMs;
         params.invertB = align.invertB;
         params.trimADb = getDouble ("trimADb");
-        params.trimBDb = level.valid ? level.recommendedTrimBDb : getDouble ("trimBDb");
+        params.trimBDb = getDouble ("trimBDb");
         const auto quality = eeq::dsp::align::evaluateSum (pair, params, crossover, 1.0, 0.5);
 
         // 遅延の割り当て（A に今入っている値を保ちながら B−A を作る）
-        const auto baseAMs = has ("baseDelayMs") ? getDouble ("baseDelayMs")
-                                                 : snapshotA->frame.refDelaySamples * 1000.0 / juce::jmax (1.0, snapshotA->frame.sampleRate);
+        const auto baseAMs = getDouble ("baseDelayMs");
         const auto assignment = eeq::dsp::align::assignDelays (baseAMs, align.relDelayMs);
 
         auto* o = new juce::DynamicObject();
         o->setProperty ("a", snapshotA->name);
         o->setProperty ("b", snapshotB->name);
         o->setProperty ("crossoverHz", crossover);
-        o->setProperty ("arrivalDiffMs", centerMs);
+        o->setProperty ("arrivalDiffMs", arrivalDiffMs);
+        o->setProperty ("usableBins", align.usableBins);
+        o->setProperty ("bandBins", align.totalBins);
         o->setProperty ("relDelayMs", align.relDelayMs);
         o->setProperty ("invertB", align.invertB);
         o->setProperty ("efficiency", align.efficiency);
@@ -821,6 +829,8 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         if (quality.valid)
         {
             auto* q = new juce::DynamicObject();
+            q->setProperty ("trimADb", params.trimADb);
+            q->setProperty ("trimBDb", params.trimBDb);
             q->setProperty ("sumAtCrossoverDb", quality.sumAtCrossoverDb);
             q->setProperty ("idealAtCrossoverDb", quality.idealAtCrossoverDb);
             q->setProperty ("worstDipDb", quality.worstDipDb);
@@ -850,6 +860,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         if (! estimate.valid)
             return makeError (juce::String (u8"遅延を検出できませんでした（励起が鳴っているか、Ref/Meas の割り当てを確認してください）"));
 
+        project.currentSession().phaseMeasured = true;
         bool applied = false;
 
         if (has ("apply") && (bool) args->getProperty ("apply"))
@@ -1076,6 +1087,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         uiState.applyMicCalibration (snapshot.frame);
 
         auto& snapshots = project.snapshots();
+        project.currentSession().notePhaseFrame (snapshot.frame);
         snapshots.push_back (std::move (snapshot));
         uiState.snapshotVersion.fetch_add (1);
 
@@ -1097,7 +1109,10 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
     if (command == "snapshotDelete")
     {
         auto& snapshots = project.snapshots();
-        const auto index = (int) getDouble ("index", -1);
+        const auto indexValue = request.getProperty ("index", juce::var());
+        if (! indexValue.isInt() && ! indexValue.isInt64())
+            return makeError (juce::String (u8"削除する index を整数で指定してください"));
+        const auto index = (juce::int64) indexValue;
 
         if (index < 0 || index >= (int) snapshots.size())
             return makeError (juce::String (u8"index が範囲外です（0〜") + juce::String ((int) snapshots.size() - 1) + "）");
@@ -1162,7 +1177,10 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         // MTW（帯域ごとに窓長を変えた表示）の ON/OFF。系統合わせの材料にするスナップショットは
         // 単一 FFT の方が位相の取り扱いが素直なので、測定前に off にできるようにしている
         if (has ("enabled"))
+        {
             measurement.setMtwEnabled ((bool) args->getProperty ("enabled"));
+            measurementPanel.setResolutionDisplay (measurement.isMtwEnabled());
+        }
 
         auto* o = new juce::DynamicObject();
         o->setProperty ("enabled", measurement.isMtwEnabled());
@@ -1496,7 +1514,10 @@ void MainComponent::timerCallback()
     if (active (pageApply)) applyPage.timerTick();
     limitTab.timerTick();
     venueTab.timerTick();
+    const auto previousSweepVersion = sweepSession.getResultVersion();
     sweepSession.timerTick(); // スイープ測定の進行（どのページからでも）
+    if (sweepSession.getResultVersion() != previousSweepVersion)
+        project.currentSession().phaseMeasured = true;
     if (active (pageReverb)) reverbTab.timerTick();
     if (active (pageLog)) logTab.timerTick();
 
@@ -1507,7 +1528,7 @@ void MainComponent::timerCallback()
         applySummary.update();
 
     // 作業ナビの完了マーク: 準備 = 確認リストが OK / 測定 = 遅延が決まって平均が溜まった /
-    // EQ = 補正案がある / 入れる値 = 全系統が卓に入力済み
+    // 遅延・位相 = 遅延または位相を測定済み / EQ = 補正案がある / 入れる値 = 全系統が卓に入力済み
     if (! active (pageSetup))
         setupPage.timerTick(); // 判定だけは常に回す（軽い）
     {
@@ -1519,6 +1540,23 @@ void MainComponent::timerCallback()
         sideNav.setStepState (pageSetup, setupPage.isReady(), setupPage.needsAttention());
         sideNav.setStepState (pageMeasure, std::abs (uiState.appliedDelaySamples.load()) >= 0.5
                                                && engine.getMeasurement().getAverages() >= 8, false);
+        auto& session = project.currentSession();
+
+        // 位相の完了マークは「測定中」に限って拾う。無条件にすると、セッションを切り替えた直後に
+        // 停止済みの古い publishedFrame で勝手に点灯してしまう
+        //（ProjectFormat.PhaseMeasurementSurvivesStopAndReloadOnlyInItsSession の意図を保つ）。
+        // MTW（帯域ごとに窓長を変えた解析）が有効ならそのフレームを使う
+        if (! session.phaseMeasured && engine.getMeasurement().isMeasuring())
+        {
+            const auto& measurement = engine.getMeasurement();
+            const auto frame = measurement.isMtwEnabled() ? measurement.getLatestMtwFrame()
+                                                          : measurement.getLatestFrame();
+
+            if (frame != nullptr && frame->averages > 0)
+                session.notePhaseFrame (*frame);
+        }
+
+        sideNav.setStepState (pageDelay, session.phaseMeasured, false);
         sideNav.setStepState (pageEq, ! uiState.proposedBands.empty(), false);
         sideNav.setStepState (pageApply, allEntered, false);
     }

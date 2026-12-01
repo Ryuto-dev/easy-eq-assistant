@@ -2,6 +2,7 @@
 
 #include <juce_dsp/juce_dsp.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <vector>
@@ -20,6 +21,12 @@ struct Band
     double q = 0.7071;
     bool enabled = true;
 };
+
+inline void sortByFrequency (std::vector<Band>& bands)
+{
+    std::stable_sort (bands.begin(), bands.end(),
+                      [] (const Band& a, const Band& b) { return a.frequency < b.frequency; });
+}
 
 // RBJ Audio EQ Cookbook（仕様 4.4）のバイクアッド係数（a0 正規化済み）。
 struct Coeffs

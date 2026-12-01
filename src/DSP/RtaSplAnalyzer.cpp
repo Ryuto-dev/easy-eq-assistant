@@ -471,7 +471,8 @@ void RtaSplAnalyzer::processSplSample (double sample)
     mediumEnergy += (energy - mediumEnergy) * mediumAlpha;
 
     pendingEnergy += energy;
-    hasSignal = true;
+    // ゼロ埋めされた入力だけでは校正基準にならない。無音時間は Leq に含める。
+    hasSignal = hasSignal || energy > 1.e-30;
 
     if (++pendingSamples >= splSliceSamples)
     {

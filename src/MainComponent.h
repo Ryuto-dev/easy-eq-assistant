@@ -150,7 +150,8 @@ private:
 
     static constexpr int bottomBarHeight = 60;
     static constexpr int inspectorWidth = 244;
-    static constexpr int applySummaryHeight = 214;
+    // 外側20 + 内側20 + 見出し42 + 状態4行×22 + 余白8 + ボタン62
+    static constexpr int applySummaryHeight = 240;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };

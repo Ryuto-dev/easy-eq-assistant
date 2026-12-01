@@ -58,6 +58,21 @@ TEST (RtaSpl, AWeightingMatchesIecTable)
     EXPECT_NEAR (RtaSplAnalyzer::aWeightingDb (16000.0), -6.6, 0.4);
 }
 
+TEST (RtaSpl, DigitalSilenceIsNotACalibrationSignal)
+{
+    eeq::dsp::RtaSplAnalyzer analyzer;
+    analyzer.configure (sampleRate, 3, 0.5);
+    analyzer.setCalibrationOffsetDb (99.0);
+    feed (analyzer, std::vector<float> (48000, 0.0f));
+    eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
+    analyzer.copySpl (spl);
+    EXPECT_FALSE (spl.hasSignal);
+    feed (analyzer, makeSine (1000.0, 0.01, 0.5));
+    analyzer.copySpl (spl);
+    EXPECT_TRUE (spl.hasSignal);
+    EXPECT_NEAR (spl.sessionSeconds, 1.5, 0.01);
+}
+
 TEST (RtaSpl, CWeightingMatchesIecTable)
 {
     using namespace eeq::dsp;

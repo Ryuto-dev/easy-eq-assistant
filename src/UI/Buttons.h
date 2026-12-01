@@ -75,6 +75,7 @@ inline void styleTextEditor (juce::TextEditor& editor)
     editor.setColour (juce::TextEditor::backgroundColourId, theme::get (theme::ColourId::control));
     editor.setColour (juce::TextEditor::outlineColourId, theme::get (theme::ColourId::controlOutline));
     editor.setColour (juce::TextEditor::textColourId, theme::get (theme::ColourId::text));
+    editor.applyColourToAllText (theme::get (theme::ColourId::text));
     editor.setColour (juce::TextEditor::highlightedTextColourId, theme::get (theme::ColourId::text));
     editor.setWantsKeyboardFocus (true);
 

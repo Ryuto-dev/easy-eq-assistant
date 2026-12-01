@@ -36,6 +36,26 @@ eeq::dsp::EQProposalInput makeInput (const std::vector<double>& grid, const std:
 }
 } // namespace
 
+TEST (EQProposer, FieldProposalInConsoleOrderPreservesPrediction)
+{
+    std::vector<eeq::dsp::peq::Band> bands;
+    for (const auto frequency : { 87.06, 130.31, 2322.50, 346.98, 490.25, 6551.08 })
+    {
+        eeq::dsp::peq::Band band;
+        band.frequency = frequency;
+        band.gainDb = frequency > 500.0 ? -5.0 : 3.0;
+        bands.push_back (band);
+    }
+    eeq::dsp::peq::Cascade before, after;
+    before.setBands (bands, sampleRate);
+    eeq::dsp::peq::sortByFrequency (bands);
+    after.setBands (bands, sampleRate);
+    for (size_t i = 1; i < bands.size(); ++i)
+        EXPECT_LE (bands[i - 1].frequency, bands[i].frequency);
+    for (const auto f : makeGrid (40.0, 16000.0))
+        EXPECT_NEAR (before.magnitudeDbAt (f, sampleRate), after.magnitudeDbAt (f, sampleRate), 1.e-8);
+}
+
 TEST (EQProposer, RecoversKnownPeqWithinTolerance)
 {
     // 既知のPEQで作った歪み（仕様 7.2 の「意図的な変化」）

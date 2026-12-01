@@ -67,7 +67,8 @@ private:
 
     // ---- ゲインアシスト（仕様 3.6）----
     juce::Label gainTitle, gainTargetLabel, gainMessageLabel, gainMetersLabel, gainProceedLabel;
-    juce::TextEditor gainTargetEditor;
+    juce::TextEditor gainTargetEditor, showSplEditor;
+    juce::Label showSplLabel;
     juce::TextButton gainStartButton;
 
     // SPL表示のキャッシュ
@@ -80,6 +81,7 @@ private:
 
     // 校正オフセット計算用（重み付け切替後のリセット待ち）
     bool calibrationOffsetPending = false;
+    std::uint32_t calibrationStartClipEvents = 0;
     double calibrationMeterValue = 0.0;
     juce::Time calibrationDeadline;
     // 比較校正は、切り替え直後の値が落ち着くのを待ってから数秒ぶんをエネルギー平均する

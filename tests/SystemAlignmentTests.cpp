@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "DSP/SystemAlignment.h"
+#include "DSP/ImpulseResponseBuilder.h"
 
 #include <cmath>
 
@@ -16,7 +17,7 @@ eeq::dsp::SpectrumFrame toneFrame (double rate, double f, double gain, double ph
     frame.fftSize = fftSize;
     frame.sampleRate = rate;
     frame.averages = 8;
-    const auto bins = (size_t) (fftSize / 2);
+    const auto bins = (size_t) (fftSize / 2 + 1);
     frame.transfer.assign (bins, {});
     frame.coherence.assign (bins, 1.0f);
     frame.magnitudeDb.assign (bins, -200.0f);
@@ -34,6 +35,29 @@ eeq::dsp::SpectrumFrame toneFrame (double rate, double f, double gain, double ph
     return frame;
 }
 } // namespace
+
+// Ref で到達差を取り除いた単体測定でも、合成では早い A 側にだけ遅延を足す。
+TEST (SystemAlignment, CompensatesDifferentReferenceDelaysOnce)
+{
+    auto a = toneFrame (48000, 125, 1.0, 0.0);
+    std::fill (a.transfer.begin(), a.transfer.end(), std::complex<float> { 1, 0 });
+    auto b = a;
+    a.refDelaySamples = 480;
+    b.refDelaySamples = 720;
+    const auto arrival = eeq::dsp::buildImpulseResponse (b).peakTimeMs()
+                       - eeq::dsp::buildImpulseResponse (a).peakTimeMs();
+    ASSERT_NEAR (arrival, 5.0, 0.01);
+    const auto pair = eeq::dsp::align::makePair (a, b);
+    const auto result = eeq::dsp::align::alignByPhase (pair, 125, -arrival, 1.0);
+    ASSERT_TRUE (result.valid);
+    EXPECT_NEAR (result.relDelayMs, -5.0, 0.02);
+    EXPECT_FALSE (result.invertB);
+    EXPECT_GT (result.usableBins, 0);
+    EXPECT_EQ (result.usableBins, result.totalBins);
+    const auto assignment = eeq::dsp::align::assignDelays (0, result.relDelayMs);
+    EXPECT_NEAR (assignment.delayAMs, 5.0, 0.02);
+    EXPECT_EQ (assignment.delayBMs, 0);
+}
 
 // 同じ信号を B が 5 ms 遅らせて出すと、位相合わせは 5 ms・正相を見つける
 TEST (SystemAlignment, AlignsEqualSignalsToTheirDelayDifference)

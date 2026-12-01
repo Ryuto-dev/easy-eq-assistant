@@ -108,6 +108,8 @@ struct Session
     juce::String name;
     juce::Time startedAt;
     std::vector<Snapshot> snapshots;
+    bool phaseMeasured = false;
+    void notePhaseFrame (const eeq::dsp::SpectrumFrame& frame);
 };
 
 // 会場（仕様 6.4）。会場 → 測定セッション → スナップショットの階層で1つの .eea に保存する

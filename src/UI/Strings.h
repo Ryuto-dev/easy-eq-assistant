@@ -202,7 +202,7 @@ inline const juce::String gainAssistTooHot { u8"クリップの恐れがあり�
 inline const juce::String gainAssistPeak { u8"ピーク" };
 inline const juce::String gainAssistRms { u8"RMS" };
 inline const juce::String gainAssistHeadroom { u8"ピーク余裕" };
-inline const juce::String gainAssistToCalibration { u8"このままSPL校正へ進む" };
+inline const juce::String gainAssistToCalibration { u8"騒音計を基準音圧に合わせて判定。ゲイン変更後は再校正。" };
 inline const juce::String gainAssistRefNote { u8"Ref入力も同じ手順でレベル確認ができます" };
 inline const juce::String gainAssistRecalibrate { u8"ゲインを変えたときはSPLの再校正を促します" };
 
@@ -618,8 +618,8 @@ inline const juce::String checkInputTitle { u8"マイクの入力レベル" };
 inline const juce::String checkInputClip { u8"クリップしています。インターフェースのゲインを下げてください" };
 inline const juce::String checkInputPlayNoise { u8"N でピンクノイズを出すと確認できます（目標ピーク −30〜−6 dBFS）" };
 inline const juce::String checkInputHot { u8"大きすぎます（ゲインを下げる）: ピーク " };
-inline const juce::String checkInputLow { u8"小さすぎます（ゲインを上げる）: ピーク " };
-inline const juce::String checkInputOk { u8"ちょうどよい範囲です: ピーク " };
+inline const juce::String checkInputLow { u8"入力が小さめ。ゲインアシストで本番余裕を確認: " };
+inline const juce::String checkInputOk { u8"現在クリップなし（本番余裕は別確認）: " };
 inline const juce::String checkOpenGainAssist { u8"ゲイン設定アシスト" };
 inline const juce::String checkRefTitle { u8"Ref（基準信号）" };
 inline const juce::String checkRefInternal { u8"内部参照（アプリが出している信号をそのまま使います）" };

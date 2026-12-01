@@ -3,6 +3,7 @@
 #include <limits>
 
 #include "Core/Acoustics.h"
+#include "Core/GainHeadroom.h"
 
 namespace
 {
@@ -125,3 +126,11 @@ TEST (Acoustics, TemperatureFromDelayDistance)
     EXPECT_NEAR (calcTemp, temp, 0.1);
 }
 } // namespace
+TEST (GainHeadroom, AllowsForTheShowLevelBeforeSuggestingMoreGain)
+{
+    const auto rise = eeq::gain::expectedRiseDb (85.0, 100.0);
+    EXPECT_EQ (rise, 15.0);
+    EXPECT_EQ (eeq::gain::permittedGainIncrease (-21, -40, rise), 0.0);
+    EXPECT_EQ (eeq::gain::permittedGainIncrease (-24, -48, rise), 3.0);
+    EXPECT_EQ (eeq::gain::expectedRiseDb (105.0, 100.0), 0.0);
+}

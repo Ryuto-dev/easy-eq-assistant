@@ -199,6 +199,23 @@ ProjectStore::ProjectStore()
     venues_.front().date = juce::Time::getCurrentTime();
 }
 
+void Session::notePhaseFrame (const eeq::dsp::SpectrumFrame& frame)
+{
+    if (phaseMeasured || frame.averages <= 0)
+        return;
+
+    // ゼロ遅延・正相の測定も有効。位相角や手入力した遅延ではなく複素応答を見る。
+    for (size_t k = 1; k < frame.transfer.size(); ++k)
+    {
+        const auto power = std::norm (frame.transfer[k]);
+        if (power > 0.0f && std::isfinite (power))
+        {
+            phaseMeasured = true;
+            return;
+        }
+    }
+}
+
 Session& ProjectStore::currentSession()
 {
     auto& venue = currentVenue();
@@ -537,6 +554,7 @@ juce::var ProjectStore::venueToVar (const Venue& venue)
             juce::DynamicObject* so = new juce::DynamicObject();
             so->setProperty ("name", session.name);
             so->setProperty ("startedAt", timeToVar (session.startedAt));
+            so->setProperty ("phaseMeasured", session.phaseMeasured);
 
             juce::Array<juce::var> snapshots;
 
@@ -612,6 +630,7 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
                                 system.eqBands.push_back (band);
                             }
 
+                    eeq::dsp::peq::sortByFrequency (system.eqBands);
                     venue.systems.push_back (system);
                 }
             }
@@ -640,10 +659,14 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
                     Session session;
                     session.name = so->getProperty ("name").toString();
                     session.startedAt = timeFromVar (so->getProperty ("startedAt"));
+                    session.phaseMeasured = (bool) so->getProperty ("phaseMeasured");
 
                     if (const auto* snapshots = so->getProperty ("snapshots").getArray())
                         for (const auto& snapshotVar : *snapshots)
+                        {
                             session.snapshots.push_back (snapshotFromVar (snapshotVar));
+                            session.notePhaseFrame (session.snapshots.back().frame);
+                        }
 
                     venue.sessions.push_back (session);
                 }
