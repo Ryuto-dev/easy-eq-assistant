@@ -1271,6 +1271,38 @@ void DelayIrTab::clearDelay()
     ctx.state.appliedDelaySamples.store (0.0);
 }
 
+void DelayIrTab::clearDisplayedData()
+{
+    ctx.state.appliedDelaySamples.store (0.0);
+    ctx.state.manualDelayMs.store (0.0);
+    ctx.state.showRawPhase.store (false);
+    rawPhaseToggle.setToggleState (false, juce::dontSendNotification);
+
+    hasEstimate = false;
+    lastEstimate = {};
+    cachedIr.reset();
+    heldIr.reset();
+    irClipHold = false;
+    irHoldToggle.setToggleState (false, juce::dontSendNotification);
+    lastIrFramePointer = nullptr;
+    cachedIrAverages = -1;
+    tracker.reset();
+    trackFollowEnabled = false;
+    trackFollowToggle.setToggleState (false, juce::dontSendNotification);
+    autoDelayPending = false;
+    autoDelayTicks = 0;
+    wasMeasuringForAutoDelay = false;
+    tempAtDelayApply = 999.0;
+
+    manualDelayEditor.setText ("0.00", juce::dontSendNotification);
+    manualDistanceEditor.setText ("0.00", juce::dontSendNotification);
+    delayProposalLabel.setText ({}, juce::dontSendNotification);
+    distanceCheckLabel.setText ({}, juce::dontSendNotification);
+    trackStatusLabel.setText ({}, juce::dontSendNotification);
+    updateDelayReadout();
+    repaint();
+}
+
 void DelayIrTab::refreshDistanceFromManualDelay()
 {
     const auto ms = manualDelayEditor.getText().getDoubleValue();
@@ -1574,10 +1606,11 @@ void DelayIrTab::setExciteTarget (int index)
         ctx.state.currentSystemName = systems[(size_t) index].name;
     }
 
-    // 系統が1つもないときの「全体」は、出力chの割り当て（上部バー）どおりに鳴らす（issue #140:
-    // マスク 0 は無視されて表示だけ「全体」になっていた）
+    // 系統が1つもないときの「全体」は、現在の出力ルーティング（1+2 同時等）または出力chどおりに鳴らす（issue #140）
     if (mask == 0)
-        mask = (uint64_t) 1 << juce::jlimit (0, 63, juce::jmax (0, ctx.engine.getOutputChannel()));
+        mask = ctx.engine.getOutputRoutingMask() != 0
+                   ? ctx.engine.getOutputRoutingMask()
+                   : (uint64_t) 1 << juce::jlimit (0, 63, juce::jmax (0, ctx.engine.getOutputChannel()));
 
     ctx.engine.setOutputRoutingMask (mask);
     systemList.updateContent();

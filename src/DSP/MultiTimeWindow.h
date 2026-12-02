@@ -216,7 +216,21 @@ public:
             if (k < out.phaseDeg.size())
                 out.phaseDeg[k] = (float) (std::arg (h) * 180.0 / juce::MathConstants<double>::pi);
             if (k < out.coherence.size())
-                out.coherence[k] = (float) (coherence / used);
+            {
+                // 短い窓（2048/512点）は残響室で窓外の残響尾を無相関扱いして γ² が下がるため、
+                // 振幅・位相は MTW で反射を除去しつつ、線形相関の指標である γ² は
+                // メイン長窓の自由度バイアス補正後 γ² と比較して大きい方を採用する。
+                const auto mtwCoh = coherence / used;
+                double finalCoh = mtwCoh;
+                if (main.averages >= 4 && k < main.coherence.size())
+                {
+                    const auto nEff = (double) main.averages;
+                    const auto mainCohRaw = (double) main.coherence[k];
+                    const auto mainCohUnbiased = juce::jlimit (0.0, 1.0, (nEff * mainCohRaw - 1.0) / std::max (1.0, nEff - 1.0));
+                    finalCoh = std::max (mtwCoh, mainCohUnbiased);
+                }
+                out.coherence[k] = (float) finalCoh;
+            }
             if (k < out.refPowerDb.size())
                 out.refPowerDb[k] = (float) (refDb / used);
             if (k < out.measPowerDb.size())

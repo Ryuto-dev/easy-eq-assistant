@@ -121,6 +121,9 @@ public:
     /** 進行中のループバック測定を破棄して停止する（緊急停止の連動用。結果は保存しない） */
     void cancelLoopback();
 
+    /** 表示中の遅延推定・IR・追従状態を一括クリアする（保存済み会場系統・ループバック校正には触れない） */
+    void clearDisplayedData();
+
 private:
     // ---- 遅延 ----
     void updateDelayReadout();

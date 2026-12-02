@@ -8,6 +8,7 @@
 
 #include "Audio/AudioEngine.h"
 #include "Audio/PinkNoiseGenerator.h"
+#include "Core/SplCalibrationStore.h"
 #include "DSP/SweepGenerator.h"
 
 #include "VirtualRig.h" // AudioEngineCallbackTestAccess（コールバックの入口）はハーネスと共通
@@ -506,6 +507,73 @@ TEST (Audio, EmergencyStopDuringSwitchFadeIsMonotonicAndQuick)
     EXPECT_TRUE (reachedIdle);
     EXPECT_LE (samplesRendered, (int) (Engine::emergencyFadeOutSeconds * TwoOutputTestDevice::sampleRate)
                                     + TwoOutputTestDevice::blockSize);
+}
+
+TEST (Audio, DualOutput12RoutesBothChannelsAndFormatsLabel)
+{
+    using Engine = eeq::audio::AudioEngine;
+    using Access = eeq::audio::AudioEngineCallbackTestAccess;
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    TwoOutputTestDevice device;
+    Engine engine (nullptr);
+    Access::prepare (engine, device);
+
+    engine.setOutputDual12();
+    EXPECT_TRUE (engine.isOutputDual12());
+    EXPECT_EQ (engine.getOutputRoutingMask(), Engine::dualChannel12Mask);
+    EXPECT_EQ (Engine::formatOutputChannels (engine.getOutputRoutingMask()), "ch1+2");
+
+    engine.setExcitationSource (Engine::ExcitationSource::tone1k);
+    engine.setNoiseLevelDb (-20.0f);
+    engine.startExcitation();
+
+    std::vector<float> a (TwoOutputTestDevice::blockSize), b (TwoOutputTestDevice::blockSize);
+    for (int i = 0; i < 60; ++i)
+    {
+        engine.kickUiWatchdog();
+        Access::render2 (engine, a.data(), b.data(), (int) a.size());
+    }
+
+    EXPECT_GT (rmsOf (a, 0), 0.01);
+    EXPECT_NEAR (rmsOf (a, 0), rmsOf (b, 0), 1.0e-5);
+    for (size_t i = 0; i < a.size(); ++i)
+        EXPECT_FLOAT_EQ (a[i], b[i]);
+}
+
+TEST (Audio, SplCalibrationStorePersistsPerInputDevice)
+{
+    const auto tempFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                              .getChildFile ("eeq_spl_cal_test_" + juce::Uuid().toDashedString() + ".xml");
+    juce::PropertiesFile::Options opts;
+    opts.storageFormat = juce::PropertiesFile::storeAsXML;
+    juce::PropertiesFile props (tempFile, opts);
+
+    // 旧グローバルキーから一致するデバイスへだけ安全マイグレーション
+    props.setValue ("inputDeviceName", "MR18");
+    props.setValue ("splCalibrationOffsetDb", 117.96);
+    props.setValue ("splCalibrationSavedAt", "2026-12-02 08:25");
+
+    const auto mr18 = eeq::core::SplCalibrationStore::load (props, "MR18");
+    EXPECT_TRUE (mr18.isCalibrated());
+    EXPECT_NEAR (mr18.offsetDb, 117.96, 1.0e-4);
+
+    // 別デバイス（内蔵マイク等）は未校正として扱われ、MR18 の校正値は流用されない
+    const auto builtin = eeq::core::SplCalibrationStore::load (props, "MacBook Pro Mic");
+    EXPECT_FALSE (builtin.isCalibrated());
+    EXPECT_DOUBLE_EQ (builtin.offsetDb, 0.0);
+
+    // 内蔵マイク用に別の値を保存しても MR18 とは独立に保持される
+    eeq::core::SplCalibrationStore::save (props, "MacBook Pro Mic", 104.5, "2026-12-02 10:00");
+    EXPECT_NEAR (eeq::core::SplCalibrationStore::load (props, "MacBook Pro Mic").offsetDb, 104.5, 1.0e-4);
+    EXPECT_NEAR (eeq::core::SplCalibrationStore::load (props, "MR18").offsetDb, 117.96, 1.0e-4);
+
+    // 内蔵マイクをクリアしても MR18 は残る
+    eeq::core::SplCalibrationStore::clear (props, "MacBook Pro Mic");
+    EXPECT_FALSE (eeq::core::SplCalibrationStore::load (props, "MacBook Pro Mic").isCalibrated());
+    EXPECT_TRUE (eeq::core::SplCalibrationStore::load (props, "MR18").isCalibrated());
+
+    tempFile.deleteFile();
 }
 
 } // namespace

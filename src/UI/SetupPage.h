@@ -46,6 +46,7 @@ public:
 
     std::function<void (Destination)> onNavigate;
     std::function<void (const juce::String&)> onError;
+    std::function<void()> onResetDataRequested;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -80,9 +81,12 @@ private:
     ChecklistContent checklistContent;      // Viewport 内のコンテンツ（viewedComponent より先に宣言して後に破棄）
     juce::Viewport checklistViewport;       // 縦スクロール用
     juce::Rectangle<int> checklistArea;
-    juce::TextButton startButton;
+    juce::TextButton resetDataButton, startButton;
     juce::String signature;
     bool ready = false, attention = false, inputVerified = false;
+    float smoothedPeakDb = -100.0f;
+    bool smoothedPeakInit = false;
+    int optimalHoldTicks = 0;
 };
 
 } // namespace eeq::ui

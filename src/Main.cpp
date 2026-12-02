@@ -41,18 +41,35 @@ public:
         const auto args = juce::StringArray::fromTokens (commandLine, true);
         const bool headless = args.contains ("--screenshot") || args.contains ("--no-splash");
 
-        if (! headless)
-            eeq::ui::SplashWindow::show();
+        if (headless)
+        {
+            mainWindow = std::make_unique<MainWindow> (getApplicationName(), true);
 
-        mainWindow = std::make_unique<MainWindow> (getApplicationName());
+            // 画面の確認用: --screenshot <png> [--page N] [--size WxH] [--light] [--live] [--measure] [--sweep]
+            // 起動して数秒後に画面を PNG に保存して終了する（UI のゴールデン確認・資料用。ロードマップ A-5）
+            if (const auto index = args.indexOf ("--screenshot"); index >= 0 && index + 1 < args.size())
+                scheduleScreenshot (args, juce::File (args[index + 1].unquoted()));
+            return;
+        }
 
-        // メインウィンドウ（とデバイスを開く処理）が一巡してからスプラッシュを閉じる
-        juce::MessageManager::callAsync ([] { eeq::ui::SplashWindow::finish(); });
+        // 起動直後にスプラッシュを出し、OS に初回描画を済ませてから背面でメインウィンドウを初期化。
+        // 2 秒経過後にメインウィンドウを表に出してからスプラッシュをフェードアウトさせる
+        eeq::ui::SplashWindow::show();
+        juce::Timer::callAfterDelay (40, [this, alive = appAlive]
+        {
+            if (! alive->load())
+                return;
 
-        // 画面の確認用: --screenshot <png> [--page N] [--size WxH] [--light] [--live] [--measure] [--sweep]
-        // 起動して数秒後に画面を PNG に保存して終了する（UI のゴールデン確認・資料用。ロードマップ A-5）
-        if (const auto index = args.indexOf ("--screenshot"); index >= 0 && index + 1 < args.size())
-            scheduleScreenshot (args, juce::File (args[index + 1].unquoted()));
+            mainWindow = std::make_unique<MainWindow> (getApplicationName(), false);
+            eeq::ui::SplashWindow::finish ([this, alive]
+            {
+                if (! alive->load() || mainWindow == nullptr)
+                    return;
+
+                mainWindow->setVisible (true);
+                mainWindow->toFront (true);
+            });
+        });
     }
 
     void scheduleScreenshot (const juce::StringArray& args, juce::File target)
@@ -88,14 +105,19 @@ public:
         });
     }
 
-    void shutdown() override                            { mainWindow = nullptr; }
+    void shutdown() override
+    {
+        appAlive->store (false);
+        eeq::ui::SplashWindow::closeImmediately();
+        mainWindow = nullptr;
+    }
     void systemRequestedQuit() override                 { quit(); }
     void anotherInstanceStarted (const juce::String&) override {}
 
     class MainWindow : public juce::DocumentWindow
     {
     public:
-        explicit MainWindow (const juce::String& name)
+        explicit MainWindow (const juce::String& name, bool showImmediately = true)
             : DocumentWindow (name,
                               juce::Desktop::getInstance()
                                   .getDefaultLookAndFeel()
@@ -108,7 +130,8 @@ public:
             // 最小 1100x700、既定 1360x820（仕様 2026-12 §2）
             setResizeLimits (1100, 700, 8192, 8192);
             centreWithSize (1360, 820);
-            setVisible (true);
+            if (showImmediately)
+                setVisible (true);
         }
 
         void closeButtonPressed() override
@@ -121,6 +144,7 @@ public:
     };
 
 private:
+    std::shared_ptr<std::atomic<bool>> appAlive { std::make_shared<std::atomic<bool>> (true) };
     std::unique_ptr<MainWindow> mainWindow;
 };
 

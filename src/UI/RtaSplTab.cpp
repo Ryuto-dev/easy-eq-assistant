@@ -2,6 +2,7 @@
 
 #include "../Core/Log.h"
 #include "../Core/GainHeadroom.h"
+#include "../Core/SplCalibrationStore.h"
 #include "../Core/Utilities.h"
 #include "Buttons.h"
 #include "Strings.h"
@@ -16,8 +17,6 @@ constexpr const char* settingsWeightingKey = "splWeightingId";
 constexpr const char* settingsTimeConstantKey = "splTimeConstantId2"; // 2026-11: 0.5 s を既定にしたので鍵を変えた
 constexpr const char* settingsBandsKey = "rtaBandsId";
 constexpr const char* settingsAvgTimeKey = "rtaAvgTimeId";
-constexpr const char* settingsOffsetKey = "splCalibrationOffsetDb";
-constexpr const char* settingsCalibrationSavedAtKey = "splCalibrationSavedAt";
 constexpr const char* settingsTargetSplKey = "gainAssistTargetSpl";
 constexpr const char* settingsShowSplKey = "gainAssistShowSpl";
 constexpr const char* settingsFloorKey = "splNoiseFloorDb";
@@ -39,13 +38,15 @@ double avgTimeSecondsForId (int id)
     return (id >= 1 && id <= 7) ? values[id - 1] : 1.0;
 }
 
-// 校正済みのときの表示（P-3）。オフセットと校正日時、再校正の注意をまとめて出す。
-// 未校正（offset == 0）のときは呼び出し側が従来の「未校正」表示にする
-juce::String calibrationSummaryText (double offsetDb, const juce::String& savedAt)
+// 校正済みのときの表示（P-3）。入力デバイス名・オフセット・校正日時・再校正注意をまとめて出す。
+juce::String calibrationSummaryText (double offsetDb, const juce::String& savedAt, const juce::String& inputDeviceName)
 {
-    juce::String text = juce::String (u8"前回校正: ")
-                      + (offsetDb > 0.0 ? juce::String ("+") : juce::String())
-                      + juce::String (offsetDb, 1) + juce::String (u8" dB");
+    juce::String text = juce::String (u8"前回校正");
+    if (inputDeviceName.isNotEmpty())
+        text << juce::String (u8"（") << inputDeviceName << juce::String (u8"）");
+    text << ": "
+         << (offsetDb > 0.0 ? juce::String ("+") : juce::String())
+         << juce::String (offsetDb, 1) << juce::String (u8" dB");
 
     if (savedAt.isNotEmpty())
         text << juce::String (u8"（") << savedAt << juce::String (u8"）");
@@ -89,37 +90,53 @@ RtaSplTab::RtaSplTab (UiContext& context)
     splResetButton.onClick = [this] { ctx.engine.getSplAnalyzer().resetSpl(); };
     addAndMakeVisible (splResetButton);
 
+    // 右カラムのスクロールコンテナ
+    rightContent.paintCards = [this] (juce::Graphics& g)
+    {
+        for (const auto& card : rightCardRects)
+        {
+            g.setColour (theme::get (theme::ColourId::raised));
+            g.fillRoundedRectangle (card.toFloat(), 10.0f);
+            g.setColour (theme::get (theme::ColourId::controlOutline));
+            g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 10.0f, 1.0f);
+        }
+    };
+    rightViewport.setViewedComponent (&rightContent, false);
+    rightViewport.setScrollBarsShown (true, false);
+    rightViewport.setScrollBarThickness (8);
+    addAndMakeVisible (rightViewport);
+
     // ---- SPL ----
     splTitle.setText (strings::splSection, juce::dontSendNotification);
     styleLabel (splTitle, 13.0f, false);
-    addAndMakeVisible (splTitle);
+    rightContent.addAndMakeVisible (splTitle);
 
     splValueLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::text));
     splValueLabel.setFont (juce::Font (juce::FontOptions (34.0f, juce::Font::bold)));
-    addAndMakeVisible (splValueLabel);
+    rightContent.addAndMakeVisible (splValueLabel);
 
     leqLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::text));
-    addAndMakeVisible (leqLabel);
+    rightContent.addAndMakeVisible (leqLabel);
     peakLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    addAndMakeVisible (peakLabel);
+    rightContent.addAndMakeVisible (peakLabel);
 
     weightingCombo.addItem ("Z", 1);
     weightingCombo.addItem ("C", 2);
     weightingCombo.addItem ("A", 3);
     weightingCombo.setSelectedId (3, juce::dontSendNotification); // 既定 A（仕様 3.4）
     styleCombo (weightingCombo);
-    addAndMakeVisible (weightingCombo);
+    rightContent.addAndMakeVisible (weightingCombo);
 
     timeConstantCombo.addItem (strings::splMedium, 3);
     timeConstantCombo.addItem (strings::splFast, 1);
     timeConstantCombo.addItem (strings::splSlow, 2);
     timeConstantCombo.setSelectedId (3, juce::dontSendNotification);
     styleCombo (timeConstantCombo);
-    addAndMakeVisible (timeConstantCombo);
+    rightContent.addAndMakeVisible (timeConstantCombo);
 
     uncalibratedLabel.setText (strings::splUncalibrated, juce::dontSendNotification);
     styleLabelWithColour (uncalibratedLabel, theme::ColourId::warn, 11.0f);
-    addAndMakeVisible (uncalibratedLabel);
+    rightContent.addAndMakeVisible (uncalibratedLabel);
 
     // ---- S/N（仕様 3.5.1）----
     snTitle.setText (strings::snrSection, juce::dontSendNotification);
@@ -146,7 +163,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
     // ---- 校正 ----
     calibrationTitle.setText (strings::calibrationSection, juce::dontSendNotification);
     styleLabel (calibrationTitle, 13.0f, false);
-    addAndMakeVisible (calibrationTitle);
+    rightContent.addAndMakeVisible (calibrationTitle);
 
     calibrationGuideLabel.setText (juce::String (strings::calibrationComparatorGuide) + "\n"
                                        + strings::calibrationCalibratorGuide + "\n"
@@ -154,14 +171,14 @@ RtaSplTab::RtaSplTab (UiContext& context)
                                    juce::dontSendNotification);
     calibrationGuideLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     calibrationGuideLabel.setFont (juce::Font (juce::FontOptions (11.5f)));
-    addAndMakeVisible (calibrationGuideLabel);
+    rightContent.addAndMakeVisible (calibrationGuideLabel);
 
     styleCombo (calibrationSignalCombo);
     calibrationSignalCombo.addItem (strings::calibrationSignalBandNoise, 1);
     calibrationSignalCombo.addItem (strings::calibrationSignalTone, 2);
     calibrationSignalCombo.addItem (strings::calibrationSignalPink, 3);
     calibrationSignalCombo.setSelectedId (1, juce::dontSendNotification);
-    addAndMakeVisible (calibrationSignalCombo);
+    rightContent.addAndMakeVisible (calibrationSignalCombo);
 
     styleAccentButton (calibrationStartButton);
     calibrationStartButton.setButtonText (calibrationSoundStartText);
@@ -181,20 +198,20 @@ RtaSplTab::RtaSplTab (UiContext& context)
             calibrationStartButton.setButtonText (calibrationSoundStopText);
         }
     };
-    addAndMakeVisible (calibrationStartButton);
+    rightContent.addAndMakeVisible (calibrationStartButton);
 
     calibrationMeterLabel.setText (strings::calibrationNoiseMeterLabel, juce::dontSendNotification);
     styleLabel (calibrationMeterLabel);
-    addAndMakeVisible (calibrationMeterLabel);
+    rightContent.addAndMakeVisible (calibrationMeterLabel);
 
     styleTextEditor (calibrationMeterEditor);
     calibrationMeterEditor.setInputRestrictions (8, "0123456789.");
-    addAndMakeVisible (calibrationMeterEditor);
+    rightContent.addAndMakeVisible (calibrationMeterEditor);
 
     styleButton (calibrationApplyButton);
     calibrationApplyButton.setButtonText (strings::calibrationApplyButton);
     calibrationApplyButton.onClick = [this] { applyCalibrationOffset(); };
-    addAndMakeVisible (calibrationApplyButton);
+    rightContent.addAndMakeVisible (calibrationApplyButton);
 
     styleButton (calibrationResetButton);
     calibrationResetButton.setButtonText (strings::calibrationClearButton);
@@ -205,25 +222,23 @@ RtaSplTab::RtaSplTab (UiContext& context)
                      strings::okButton, strings::cancelButton, [this]
                      {
                          ctx.engine.getSplAnalyzer().setCalibrationOffsetDb (0.0);
-                         ctx.settings.setValue (settingsOffsetKey, 0.0);
-                         ctx.settings.setValue (settingsCalibrationSavedAtKey, juce::String());
-                         ctx.settings.saveIfNeeded();
-                         refreshFromSettings();
+                         eeq::core::SplCalibrationStore::clear (ctx.settings, ctx.engine.getSelectedInputDeviceName());
+                         syncCalibrationForCurrentDevice();
                      });
     };
-    addAndMakeVisible (calibrationResetButton);
+    rightContent.addAndMakeVisible (calibrationResetButton);
 
     calibrationOffsetLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::text));
-    addAndMakeVisible (calibrationOffsetLabel);
+    rightContent.addAndMakeVisible (calibrationOffsetLabel);
 
-    // ---- ゲインアシスト（仕様 3.6）----
+    // ---- ゲインアシスト（仕様 3.6 / Yamaha TF GainFinder 風）----
     gainTitle.setText (strings::gainAssistSection, juce::dontSendNotification);
     styleLabel (gainTitle, 13.0f, false);
-    addAndMakeVisible (gainTitle);
+    rightContent.addAndMakeVisible (gainTitle);
 
     gainTargetLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::text));
     gainTargetLabel.setFont (juce::Font (juce::FontOptions (14.0f, juce::Font::bold)));
-    addAndMakeVisible (gainTargetLabel);
+    rightContent.addAndMakeVisible (gainTargetLabel);
 
     styleTextEditor (gainTargetEditor);
     gainTargetEditor.setInputRestrictions (6, "0123456789.");
@@ -239,7 +254,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
 
         updateGainAssist();
     };
-    addAndMakeVisible (gainTargetEditor);
+    rightContent.addAndMakeVisible (gainTargetEditor);
     styleTextEditor (showSplEditor);
     showSplEditor.setInputRestrictions (6, "0123456789.");
     showSplEditor.onTextChange = [this]
@@ -252,9 +267,9 @@ RtaSplTab::RtaSplTab (UiContext& context)
         }
         updateGainAssist();
     };
-    addAndMakeVisible (showSplEditor);
+    rightContent.addAndMakeVisible (showSplEditor);
     showSplLabel.setText (juce::String (u8"本番想定 dB(A)"), juce::dontSendNotification);
-    addAndMakeVisible (showSplLabel);
+    rightContent.addAndMakeVisible (showSplLabel);
     gainTargetEditor.setTooltip (juce::String (u8"騒音計で確認した基準音圧 dB(A) Fast"));
 
     styleButton (gainStartButton);
@@ -273,18 +288,40 @@ RtaSplTab::RtaSplTab (UiContext& context)
             gainStartButton.setButtonText (strings::stopNoiseButton);
         }
     };
-    addAndMakeVisible (gainStartButton);
+    rightContent.addAndMakeVisible (gainStartButton);
+
+    styleButton (gainConfirmButton, {}, "primary");
+    gainConfirmButton.onClick = [this]
+    {
+        const bool next = ! ctx.state.gainConfigured.load();
+        ctx.state.gainConfigured.store (next);
+        if (! next)
+            gainFinderMeter.resetLatch();
+        syncGainConfirmButton();
+    };
+    rightContent.addAndMakeVisible (gainConfirmButton);
+    syncGainConfirmButton();
+
+    gainFinderMeter.onStableOptimal = [this]
+    {
+        if (! ctx.state.gainConfigured.load())
+        {
+            ctx.state.gainConfigured.store (true);
+            syncGainConfirmButton();
+        }
+    };
+    rightContent.addAndMakeVisible (gainFinderMeter);
 
     gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::text));
-    gainMessageLabel.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)));
-    addAndMakeVisible (gainMessageLabel);
+    gainMessageLabel.setFont (juce::Font (juce::FontOptions (14.0f, juce::Font::bold)));
+    rightContent.addAndMakeVisible (gainMessageLabel);
 
     gainMetersLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    addAndMakeVisible (gainMetersLabel);
+    rightContent.addAndMakeVisible (gainMetersLabel);
 
     gainProceedLabel.setText (strings::gainAssistToCalibration, juce::dontSendNotification);
     gainProceedLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
-    addAndMakeVisible (gainProceedLabel);
+    rightContent.addAndMakeVisible (gainProceedLabel);
 
     bandsCombo.onChange = [this] { applyAnalyzerConfig(); };
     avgTimeCombo.onChange = [this] { applyAnalyzerConfig(); };
@@ -325,12 +362,8 @@ void RtaSplTab::refreshFromSettings()
     gainTargetEditor.setText (juce::String (ctx.settings.getDoubleValue (settingsTargetSplKey, 85.0), 1),
                               juce::dontSendNotification);
 
-    // SPL 校正オフセットは起動時に消さず、保存済みの値を復元する（P-3）。
-    // マイク・ゲイン・会場は毎回違うので、表示側で「前回校正」と再校正の注意を必ず出す。
-    // 壊れた設定（NaN/Inf）だけは 0 として扱う
-    const auto savedOffset = ctx.settings.getDoubleValue (settingsOffsetKey, 0.0);
-    const auto restoredOffset = std::isfinite (savedOffset) ? savedOffset : 0.0;
-    ctx.engine.getSplAnalyzer().setCalibrationOffsetDb (restoredOffset);
+    // SPL 校正オフセットは入力デバイスごとに保持する（別感度のマイクへの誤流用を防止）
+    syncCalibrationForCurrentDevice();
 
     // ノイズフロアの復元（仕様 3.5.1: 測って保存する）
     const auto centersVar = ctx.settings.getValue (settingsFloorCentersKey);
@@ -365,13 +398,23 @@ void RtaSplTab::refreshFromSettings()
 
     weightingCombo.onChange();
     timeConstantCombo.onChange();
-    const auto currentOffset = ctx.engine.getSplAnalyzer().getCalibrationOffsetDb();
-    const auto calibrated = std::abs (currentOffset) >= 1.0e-9;
-    calibrationOffsetLabel.setText (calibrated ? calibrationSummaryText (currentOffset, ctx.settings.getValue (settingsCalibrationSavedAtKey))
-                                               : strings::calibrationOffsetLabel + ": " + juce::String (currentOffset, 1) + " dB",
+    syncCalibrationForCurrentDevice();
+}
+
+void RtaSplTab::syncCalibrationForCurrentDevice()
+{
+    const auto inputDevice = ctx.engine.getSelectedInputDeviceName();
+    const auto entry = eeq::core::SplCalibrationStore::load (ctx.settings, inputDevice);
+    ctx.engine.getSplAnalyzer().setCalibrationOffsetDb (entry.offsetDb);
+
+    const auto calibrated = entry.isCalibrated();
+    calibrationOffsetLabel.setText (calibrated
+                                        ? calibrationSummaryText (entry.offsetDb, entry.savedAt, inputDevice)
+                                        : (strings::calibrationOffsetLabel + ": 0.0 dB"
+                                           + (inputDevice.isNotEmpty() ? " (" + inputDevice + ")" : juce::String())),
                                     juce::dontSendNotification);
-    // 「未校正」警告はオフセットが 0 のときだけ出す（校正済みなら消す）
     uncalibratedLabel.setVisible (! calibrated);
+    rightContent.repaint();
 }
 
 void RtaSplTab::applyAnalyzerConfig()
@@ -568,15 +611,15 @@ void RtaSplTab::processCalibrationPending()
         analyzer.setCalibrationOffsetDb (offset);
         uncalibratedLabel.setVisible (std::abs (offset) < 1.0e-9);
         const auto savedAt = now.formatted ("%Y-%m-%d %H:%M");
-        ctx.settings.setValue (settingsOffsetKey, offset);
-        ctx.settings.setValue (settingsCalibrationSavedAtKey, savedAt);
-        ctx.settings.saveIfNeeded();
+        const auto inputDevice = ctx.engine.getSelectedInputDeviceName();
+        eeq::core::SplCalibrationStore::save (ctx.settings, inputDevice, offset, savedAt);
 
         calibrationOffsetLabel.setText (std::abs (offset) < 1.0e-9
                                             ? strings::calibrationOffsetLabel + ": " + juce::String (offset, 1) + " dB"
-                                            : calibrationSummaryText (offset, savedAt),
+                                            : calibrationSummaryText (offset, savedAt, inputDevice),
                                         juce::dontSendNotification);
-        eeq::log::write (juce::String ("SPL calibration: meter=") + juce::String (calibrationMeterValue, 1)
+        eeq::log::write (juce::String ("SPL calibration: device=\"") + inputDevice + "\" meter="
+                         + juce::String (calibrationMeterValue, 1)
                          + " app(3 s energy average)=" + juce::String (appDb, 2) + " over "
                          + juce::String (calibrationSamples) + " readings (previous offset "
                          + juce::String (previousOffset, 2) + ") offset=" + juce::String (offset, 2));
@@ -678,39 +721,64 @@ void RtaSplTab::updateGainAssist()
                                  + " dB   (Meas)",
                              juce::dontSendNotification);
 
-    // 状態に応じたメッセージ（仕様 3.6 (4)）: ピーク −6 dBFS 以下、RMS −24〜−18 dBFS
+    // 状態に応じたメッセージ（仕様 3.6 (4)）: GainFinder メーター＋ヒステリシス判定
     const auto rise = eeq::gain::expectedRiseDb (target, ctx.settings.getDoubleValue (settingsShowSplKey, 100.0));
     const auto projectedPeak = peakDb + rise;
-    if (! ctx.engine.isNoiseAudible())
+    const auto signalActive = ctx.engine.isNoiseAudible()
+                           || ctx.engine.getExcitationSource() == eeq::audio::AudioEngine::ExcitationSource::external;
+    gainFinderMeter.update (signalActive, peakDb, rmsDb, rise, meter.clip.load());
+    syncGainConfirmButton();
+
+    if (! signalActive)
     {
         gainMessageLabel.setText (juce::String (u8"基準音を出し、騒音計で音圧を確認してください"), juce::dontSendNotification);
         gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     }
-    else if (meter.clip.load() || projectedPeak > -6.0)
-    {
-        gainMessageLabel.setText (strings::gainAssistLower + juce::String (u8"：本番推定ピーク ") + juce::String (projectedPeak, 1) + " dBFS",
-                                  juce::dontSendNotification);
-        gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::danger));
-    }
-    else if (rmsDb < -60.0f)
-        gainMessageLabel.setText ({}, juce::dontSendNotification);
-    else if (rmsDb + rise < -24.0 && eeq::gain::permittedGainIncrease (peakDb, rmsDb, rise) >= 1.0)
-    {
-        const auto delta = eeq::gain::permittedGainIncrease (peakDb, rmsDb, rise);
-        gainMessageLabel.setText (strings::gainAssistRaise + juce::String ((int) std::floor (delta)) + juce::String (u8" dB）"),
-                                  juce::dontSendNotification);
-        gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::warn));
-    }
-    else if (rmsDb + rise > -18.0)
-    {
-        gainMessageLabel.setText (strings::gainAssistLower, juce::dontSendNotification);
-        gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::warn));
-    }
     else
     {
-        gainMessageLabel.setText (juce::String (u8"本番推定ピーク ") + juce::String (projectedPeak, 1) + juce::String (u8" dBFS（基準音と同じ波形の場合）"), juce::dontSendNotification);
-        gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::ok));
+        switch (gainFinderMeter.getZone())
+        {
+            case GainFinderMeter::Zone::clip:
+                gainMessageLabel.setText (strings::gainAssistLower + juce::String (u8"：本番推定ピーク ") + juce::String (projectedPeak, 1) + " dBFS",
+                                          juce::dontSendNotification);
+                gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::danger));
+                break;
+
+            case GainFinderMeter::Zone::low:
+            {
+                const auto delta = eeq::gain::permittedGainIncrease (peakDb, rmsDb, rise);
+                gainMessageLabel.setText (strings::gainAssistRaise + juce::String (juce::jmax (1, (int) std::floor (delta))) + juce::String (u8" dB）"),
+                                          juce::dontSendNotification);
+                gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::warn));
+                break;
+            }
+
+            case GainFinderMeter::Zone::high:
+                gainMessageLabel.setText (strings::gainAssistLower, juce::dontSendNotification);
+                gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::warn));
+                break;
+
+            case GainFinderMeter::Zone::optimal:
+                gainMessageLabel.setText (juce::String (u8"本番推定ピーク ") + juce::String (projectedPeak, 1) + juce::String (u8" dBFS（適正範囲）"),
+                                          juce::dontSendNotification);
+                gainMessageLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::ok));
+                break;
+
+            case GainFinderMeter::Zone::idle:
+            default:
+                gainMessageLabel.setText ({}, juce::dontSendNotification);
+                break;
+        }
     }
+}
+
+void RtaSplTab::syncGainConfirmButton()
+{
+    const bool done = ctx.state.gainConfigured.load (std::memory_order_relaxed);
+    const auto text = done ? juce::String (u8"✓ ゲイン設定済み") : juce::String (u8"ゲイン設定完了");
+    if (gainConfirmButton.getButtonText() != text)
+        gainConfirmButton.setButtonText (text);
+    gainConfirmButton.setToggleState (done, juce::dontSendNotification);
 }
 
 void RtaSplTab::updateSnHint()
@@ -950,20 +1018,22 @@ void RtaSplTab::resized()
     snArea.removeFromTop (4);
     noiseFloorButton.setBounds (snArea.removeFromTop (32).removeFromLeft (180));
 
-    // 右: Viewportでスクロール可能にする（1100pxで高さが足りない場合に対応）
-    auto rightColumn = bounds;
-    cardRects.push_back (rightColumn); // 右カラム全体のカード
-    
-    // 右カラムのコンテンツを作成しViewportに入れる
-    // Viewportを使わず、高さに応じて折り返すレイアウトに変更
-    // カードの高さは可変にして、内容に合わせる
-    
-    // ---- 右カラム全体のレイアウト（Viewportなしで、高さに応じて調整）----
-    auto rightPanel = rightColumn.reduced (14, 10);
-    
+    // 右: Viewport で縦スクロール可能にし、GainFinder・SPL・校正が 1100×700 でも崩れないようにする
+    rightViewport.setBounds (bounds);
+    rightCardRects.clear();
+
+    const int contentW = juce::jmax (300, bounds.getWidth() - 10);
+    const int splCardH = 152;
+    const int calCardH = 248;
+    const int gainCardH = 274;
+    const int contentH = juce::jmax (bounds.getHeight(), splCardH + calCardH + gainCardH + 28);
+    rightContent.setSize (contentW, contentH);
+
+    auto rightPanel = juce::Rectangle<int> (0, 0, contentW, contentH);
+
     // SPLカード
-    auto splCard = rightPanel.removeFromTop (176);
-    cardRects.push_back (splCard);
+    auto splCard = rightPanel.removeFromTop (splCardH);
+    rightCardRects.push_back (splCard);
     auto splPanel = splCard.reduced (14, 10);
     auto splHeader = splPanel.removeFromTop (22);
     splTitle.setBounds (splHeader);
@@ -978,23 +1048,22 @@ void RtaSplTab::resized()
     leqLabel.setBounds (splPanel.removeFromTop (22));
     peakLabel.setBounds (splPanel);
 
-    rightPanel.removeFromTop (14);
+    rightPanel.removeFromTop (12);
 
     // SPL 校正カード
-    auto calibrationCardHeight = juce::jmax (220, rightPanel.getHeight() / 2);
-    auto calibrationCard = rightPanel.removeFromTop (calibrationCardHeight);
-    cardRects.push_back (calibrationCard);
+    auto calibrationCard = rightPanel.removeFromTop (calCardH);
+    rightCardRects.push_back (calibrationCard);
     auto calibrationPanel = calibrationCard.reduced (14, 10);
     calibrationTitle.setBounds (calibrationPanel.removeFromTop (22));
     calibrationPanel.removeFromTop (4);
-    
-    // calRow1: 信号選択 + 開始ボタン（折り返し対応）
+
+    // calRow1: 信号選択 + 開始ボタン
     auto calRow1 = calibrationPanel.removeFromTop (34);
     calibrationSignalCombo.setBounds (calRow1.removeFromLeft (juce::jmin (190, calRow1.getWidth() - 8)));
     calRow1.removeFromLeft (8);
     calibrationStartButton.setBounds (calRow1.removeFromLeft (juce::jmin (150, calRow1.getWidth())));
     calibrationPanel.removeFromTop (8);
-    
+
     // calRow2: メーター入力 + 適用ボタン
     auto calRow2 = calibrationPanel.removeFromTop (34);
     calibrationMeterLabel.setBounds (calRow2.removeFromLeft (juce::jmin (140, calRow2.getWidth() - 8)));
@@ -1002,7 +1071,7 @@ void RtaSplTab::resized()
     calRow2.removeFromLeft (8);
     calibrationApplyButton.setBounds (calRow2.removeFromLeft (juce::jmin (130, calRow2.getWidth())));
     calibrationPanel.removeFromTop (8);
-    
+
     // calRow3: リセットボタン + オフセット表示
     auto calRow3 = calibrationPanel.removeFromTop (34);
     calibrationResetButton.setBounds (calRow3.removeFromLeft (juce::jmin (130, calRow3.getWidth())).withHeight (30));
@@ -1012,25 +1081,32 @@ void RtaSplTab::resized()
     calibrationPanel.removeFromTop (4);
     calibrationGuideLabel.setBounds (calibrationPanel);
 
-    rightPanel.removeFromTop (14);
+    rightPanel.removeFromTop (12);
 
-    // ゲイン設定アシストカード
-    auto gainCard = rightPanel;
-    cardRects.push_back (gainCard);
+    // ゲイン設定アシストカード（Yamaha TF GainFinder 風）
+    auto gainCard = rightPanel.removeFromTop (gainCardH);
+    rightCardRects.push_back (gainCard);
     auto gainPanel = gainCard.reduced (14, 10);
-    gainTitle.setBounds (gainPanel.removeFromTop (22));
-    gainPanel.removeFromTop (4);
-    
-    // gainRow1: 目標SPL入力 + 開始ボタン（ボタンがはみ出さないように幅を制限）
+    auto gainHeader = gainPanel.removeFromTop (26);
+    gainConfirmButton.setBounds (gainHeader.removeFromRight (146).withSizeKeepingCentre (146, 24));
+    gainHeader.removeFromRight (8);
+    gainTitle.setBounds (gainHeader);
+    gainPanel.removeFromTop (6);
+
+    // GainFinder メーター
+    gainFinderMeter.setBounds (gainPanel.removeFromTop (64));
+    gainPanel.removeFromTop (8);
+
+    // gainRow1: 目標SPL入力 + 開始ボタン
     auto gainRow1 = gainPanel.removeFromTop (34);
     gainTargetLabel.setBounds (gainRow1.removeFromLeft (juce::jmin (125, gainRow1.getWidth() - 8)));
     gainTargetEditor.setBounds (gainRow1.removeFromLeft (juce::jmin (64, gainRow1.getWidth() - 8)).withHeight (30));
     gainRow1.removeFromLeft (8);
     gainStartButton.setBounds (gainRow1.removeFromLeft (juce::jmin (150, gainRow1.getWidth())).withHeight (30));
-    
-    auto showRow = gainPanel.removeFromTop (26);
+
+    auto showRow = gainPanel.removeFromTop (28);
     showSplLabel.setBounds (showRow.removeFromLeft (juce::jmin (125, showRow.getWidth() - 8)));
-    showSplEditor.setBounds (showRow.removeFromLeft (juce::jmin (64, showRow.getWidth())));
+    showSplEditor.setBounds (showRow.removeFromLeft (juce::jmin (64, showRow.getWidth())).withHeight (26));
     gainPanel.removeFromTop (4);
     gainMessageLabel.setBounds (gainPanel.removeFromTop (24));
     gainMetersLabel.setBounds (gainPanel.removeFromTop (20));

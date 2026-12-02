@@ -309,8 +309,10 @@ public:
             if (channel >= 0 && channel < 64)
                 ctx.engine.setOutputRoutingMask ((std::uint64_t) 1 << channel);
             else
-                ctx.engine.setOutputRoutingMask ((std::uint64_t) 1
-                                                 << juce::jlimit (0, 63, juce::jmax (0, ctx.engine.getOutputChannel())));
+                ctx.engine.setOutputRoutingMask (
+                    ctx.engine.getOutputRoutingMask() != 0
+                        ? ctx.engine.getOutputRoutingMask()
+                        : (std::uint64_t) 1 << juce::jlimit (0, 63, juce::jmax (0, ctx.engine.getOutputChannel())));
 
             notify();
         };

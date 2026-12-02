@@ -59,6 +59,10 @@ public:
         const auto isSweep = engine.getExcitationSource() == Source::sweep;
         const auto audible = engine.isExcitationAudible();
 
+        // スイープ再生中や残響待ち・解析中は狭帯域の群遅延がドリフト観測を汚染するため一時停止する
+        engine.getMeasurement().setDriftObservationPaused (
+            isSweep && (audible || phase == Phase::playing || phase == Phase::tail || phase == Phase::analysing));
+
         // スイープ以外に切り替えたら、保持していたスイープの結果は外す（ノイズの平均を表示に戻す）
         if (! isSweep && heldPublished)
         {
@@ -125,6 +129,32 @@ public:
     int getResultVersion() const noexcept { return resultVersion; }
     juce::String getFailureText() const { return failureText; }
     bool isShowingResult() const noexcept { return heldPublished; }
+
+    /** 表示中のスイープ・残響結果を一括クリアする（保存済み会場データには触れない） */
+    void clearResult()
+    {
+        if (phase == Phase::playing || phase == Phase::tail)
+            engine.stopExcitation();
+
+        if (worker.joinable())
+            worker.join();
+
+        {
+            const std::lock_guard<std::mutex> lock (outputMutex);
+            output.reset();
+        }
+
+        impulse.reset();
+        reverb.reset();
+        heldPublished = false;
+        phase = Phase::idle;
+        sweepSamples = 0;
+        stoppedTicks = 0;
+        failureText.clear();
+        ++resultVersion;
+        engine.getMeasurement().setHeldResult (nullptr);
+        engine.getMeasurement().setDriftObservationPaused (false);
+    }
 
     double tailSeconds = 2.0; // 鳴り終わってから残響を待つ時間（大きいホールでも 2 秒あれば 60 dB 落ちる）
 
@@ -213,11 +243,16 @@ private:
         phase = Phase::done;
 
         juce::String summary;
+        double minDr = 999.0;
         for (const auto& band : reverb->bands)
+        {
             summary << (band.centreHz > 0 ? juce::String (juce::roundToInt (band.centreHz)) : juce::String ("all")) << "="
                     << juce::String (band.t20 > 0 ? band.t20 : band.edt, 2) << "s ";
+            if (band.centreHz > 0)
+                minDr = std::min (minDr, band.dynamicRangeDb);
+        }
         eeq::log::write ("sweep measurement: done, IR peak at " + juce::String (impulse->peakIndex)
-                         + " samples; RT " + summary);
+                         + " samples; RT " + summary + (minDr < 999.0 ? "DR_min=" + juce::String (minDr, 1) + "dB" : juce::String()));
     }
 
     void fail (const juce::String& text)

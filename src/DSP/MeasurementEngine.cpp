@@ -66,6 +66,24 @@ void MeasurementEngine::resetAverages()
     mtw.resetAverages();
 }
 
+void MeasurementEngine::clearAllData()
+{
+    stopMeasurement();
+    {
+        const juce::ScopedLock sl (framePublishLock);
+        heldFrame = nullptr;
+        publishedFrame = nullptr;
+        publishedMtwFrame = nullptr;
+    }
+    accumulator.resetAverages();
+    {
+        const juce::SpinLock::ScopedLockType sl (mtwLock);
+        mtw.resetAverages();
+    }
+    setReferenceDelaySamples (0);
+    requestDriftReset();
+}
+
 void MeasurementEngine::setReferenceDelaySamples (int samples) noexcept
 {
     requestedRefDelay.store (juce::jlimit (0, maxReferenceDelaySamples, samples), std::memory_order_relaxed);
@@ -223,7 +241,7 @@ void MeasurementEngine::observeDrift()
         return;
 
     nextDriftObservationAt = now + (std::uint64_t) (rate * 0.5);
-    drift.setMinimumSpan (rate * 3.0);
+    drift.setMinimumSpan (rate * 4.0);
 
     if (! driftCompensationEnabled.load (std::memory_order_relaxed))
     {
@@ -232,6 +250,9 @@ void MeasurementEngine::observeDrift()
         compensatedDriftPpm.store (0.0f, std::memory_order_relaxed);
         return;
     }
+
+    if (driftObservationPaused.load (std::memory_order_relaxed))
+        return;
 
     if (copyRecentSamples (window, driftRef, driftMeas) && (int) driftRef.size() == window)
     {

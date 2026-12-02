@@ -991,6 +991,28 @@ void EQTab::resized()
     bandContent.setSize (bandViewport.getViewWidth(), bandList.getRowHeight() * juce::jmax (1, getNumRows()) + 200);
 }
 
+void EQTab::clearDisplayedData()
+{
+    hasResult = false;
+    lastResult = {};
+    targetDisplayOffsetDb = 0.0;
+    gridFrequencies.clear();
+    measuredDb.clear();
+    weight.clear();
+
+    levelAlignLabel.setText ({}, juce::dontSendNotification);
+    convergenceLabel.setText ({}, juce::dontSendNotification);
+    selectedLabel.setText ({}, juce::dontSendNotification);
+    bandList.deselectAllRows();
+    bandList.updateContent();
+    exportCsvButton.setEnabled (false);
+    exportTextButton.setEnabled (false);
+    recordButton.setButtonText (strings::applyRecordEq);
+    recordButton.setEnabled (false);
+    updateEqGraph();
+    repaint();
+}
+
 // EQ専用グラフ（issue #149）: EQ案の計算に使った測定カーブ・ターゲット・予測を同じ周波数軸で重ねる
 void EQTab::updateEqGraph()
 {

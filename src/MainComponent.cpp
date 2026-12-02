@@ -48,6 +48,7 @@ MainComponent::MainComponent()
     juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel);
 
     setupPage.onError = [this] (const juce::String& message) { showError (message); };
+    setupPage.onResetDataRequested = [this] { resetDisplayedSessionData(); };
     statusStrip.onLiveModeRequested = [this]
     {
         liveOverlay.beginLiveMode();
@@ -92,6 +93,7 @@ MainComponent::MainComponent()
             case T::delay:   showPage (pageDelay); break;
             case T::apply:   showPage (pageApply); break;
             case T::venue:   showPage (pageVenue); break;
+            case T::rta:     showPage (pageRta); break;
             case T::none:
             default:         break;
         }
@@ -168,6 +170,7 @@ MainComponent::MainComponent()
     transferTab.setSettings (appPropertiesStorage.properties.getUserSettings());
     liveOverlay.setSettings (appPropertiesStorage.properties.getUserSettings());
     measurementPanel.onSettingsChanged = [this] { applyMeasurementSettings(); };
+    measurementPanel.onResetAllDataRequested = [this] { resetDisplayedSessionData(); };
 
     bottomBar.onSnapshotRequested = [this] { transferTab.showSaveSnapshotDialog(); };
     bottomBar.onDelayMeasureRequested = [this] { delayTab.runDelayMeasurement (true); };
@@ -275,6 +278,7 @@ MainComponent::MainComponent()
 
             eeq::log::write (granted ? "mic permission: granted" : "mic permission: DENIED by user");
             safeThis->engine.openInitialDevice();
+            safeThis->applySplCalibrationForCurrentInputDevice();
         });
     }
     else
@@ -288,6 +292,7 @@ MainComponent::MainComponent()
         }
 
         engine.openInitialDevice();
+        applySplCalibrationForCurrentInputDevice();
     }
 
     // 初回起動ウィザード（仕様 5.5）: 機材選択→ループバック校正→ゲイン調整→測定の順に案内
@@ -1792,12 +1797,13 @@ void MainComponent::timerCallback()
                              : status.isNotEmpty() ? juce::String() // 機器・クロックは上のステータス帯に出ている
                                                    : eeq::strings::noDeviceInfo);
 
-    // デバイスが開き直されたら測定設定（サンプルレート）を合わせ直し、ドリフト推定をリセットする
+    // デバイスが開き直されたら測定設定（サンプルレート）を合わせ直し、ドリフト推定・入力デバイス別SPL校正を更新する
     if (engine.getDeviceGeneration() != lastSeenGeneration)
     {
         lastSeenGeneration = engine.getDeviceGeneration();
         engine.getMeasurement().requestDriftReset();
         applyMeasurementSettings();
+        applySplCalibrationForCurrentInputDevice();
 
         // デバイス切替時に過大レベル確認をリセット（T012: §2.1）
         bottomBar.resetOverLimitConfirmation();
@@ -1841,6 +1847,18 @@ void MainComponent::timerCallback()
                        ? eeq::strings::deviceErrorMessage + "\n\n" + deviceError
                        : eeq::strings::deviceErrorMessage);
     }
+}
+
+void MainComponent::applySplCalibrationForCurrentInputDevice()
+{
+    const auto inputDevice = engine.getSelectedInputDeviceName();
+    if (inputDevice != lastSeenInputDeviceName)
+    {
+        if (lastSeenInputDeviceName.isNotEmpty())
+            uiState.gainConfigured.store (false, std::memory_order_relaxed);
+        lastSeenInputDeviceName = inputDevice;
+    }
+    rtaSplTab.syncCalibrationForCurrentDevice();
 }
 
 void MainComponent::applyMeasurementSettings()
@@ -1946,6 +1964,44 @@ bool MainComponent::keyPressed (const juce::KeyPress& key, juce::Component* orig
 
     // Esc / Shift+Esc 共通処理（本番モード・モーダル・緊急停止を一元化）
     return handleEscapeKey (key);
+}
+
+void MainComponent::resetDisplayedSessionData()
+{
+    juce::Component::SafePointer<MainComponent> safeThis { this };
+    eeq::ui::confirmThen (this,
+                          strings::resetSessionDataConfirmTitle,
+                          strings::resetSessionDataConfirmMessage,
+                          strings::okButton,
+                          strings::cancelButton,
+                          [safeThis]
+                          {
+                              if (safeThis == nullptr)
+                                  return;
+
+                              auto& self = *safeThis;
+                              self.engine.getMeasurement().clearAllData();
+                              self.engine.getSplAnalyzer().resetSpl();
+                              self.engine.getSplAnalyzer().resetPeakHold();
+                              self.engine.clearClipLatches();
+                              self.sweepSession.clearResult();
+
+                              self.uiState.appliedDelaySamples.store (0.0);
+                              self.uiState.manualDelayMs.store (0.0);
+                              self.uiState.showRawPhase.store (false);
+                              self.uiState.proposedBands.clear();
+                              self.uiState.targetPoints.clear();
+                              self.uiState.predictionPoints.clear();
+                              self.uiState.targetLevelOffsetDb = 0.0;
+                              self.uiState.eqVersion.fetch_add (1);
+
+                              self.transferTab.clearDisplayedData();
+                              self.delayTab.clearDisplayedData();
+                              self.eqTab.clearDisplayedData();
+                              self.reverbTab.repaint();
+                              self.applySummary.update();
+                              eeq::log::write ("session data reset (venue data preserved)");
+                          });
 }
 
 void MainComponent::showError (const juce::String& message)

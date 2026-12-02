@@ -35,6 +35,13 @@ public:
 
     void resetAverages();
 
+    /** 表示用の測定データ（保持結果・公開フレーム・平均・遅延補償・ドリフト）を一括リセットする */
+    void clearAllData();
+
+    /** スイープ再生中など、狭帯域信号で遅延観測が汚染される間はドリフト観測を一時停止する */
+    void setDriftObservationPaused (bool paused) noexcept
+    { driftObservationPaused.store (paused, std::memory_order_relaxed); }
+
     /** Ref の遅延補償（issue #106）: Meas との時間合わせのため、Ref をこのサンプル数だけ遅らせてから
         Welch 平均に入れる（Smaart の Delay Finder と同じ方式）。値が変わったら平均をリセットする。
         遅延推定用のキャプチャ（copyRecentSamples）は遅らせない生の信号のまま */
@@ -131,6 +138,7 @@ private:
     ClockDriftCompensator drift { maxReferenceDelaySamples + 1 };
     std::vector<float> delayedMeas;
     std::atomic<bool> driftCompensationEnabled { true };
+    std::atomic<bool> driftObservationPaused { false };
     std::atomic<float> compensatedDriftPpm { 0.0f }, estimatedDriftPpm { 0.0f };
     std::atomic<double> analysisSampleRate { 48000.0 };
     std::atomic<int> configuredFftSize { 16384 };

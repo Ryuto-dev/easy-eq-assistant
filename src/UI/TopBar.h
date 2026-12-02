@@ -48,14 +48,18 @@ private:
 
     juce::Label inputDeviceTitle, outputDeviceTitle, rateTitle, bufferTitle, refTitle, measTitle, outTitle;
     juce::ComboBox inputDeviceCombo, outputDeviceCombo, rateCombo, bufferCombo, refCombo, measCombo, outCombo;
-    juce::TextButton liveModeButton, themeButton;
+    juce::TextButton liveModeButton, themeButton, rescanButton;
 
     LevelMeter refMeter, measMeter, outMeter;
 
     uint32_t lastGeneration = 0;
+    uint32_t lastListGeneration = 0;
+    std::uint64_t lastOutputMask = 0;
     juce::Rectangle<int> devicesTitleArea, channelsTitleArea, levelsTitleArea;
     std::vector<int> dividerX;
     bool updating = false; // コンボ再構築中のイベントを無視するためのフラグ
+
+    static constexpr int dual12ComboId = 1000;
 
     // Ref コンボには「内部参照」を先頭に置く: id 1 = 内部参照(-2), id 2 = なし(-1), id 3+ = チャンネル 0..
     // それ以外のコンボ: id 1 = なし(-1), id 2+ = チャンネル 0..

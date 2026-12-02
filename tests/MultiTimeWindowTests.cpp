@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "DSP/MultiTimeWindow.h"
+#include "DSP/SweepAnalysis.h"
 
 #include <cmath>
 #include <random>
@@ -170,4 +171,72 @@ TEST (MultiTimeWindow, InterpolateTransferKeepsFlatMagnitudeUnderResidualDelay)
             EXPECT_LT (std::abs (db), 1.0) << "i0=" << i0 << " t=" << t;
         }
     }
+}
+
+TEST (MultiTimeWindow, ReverberantRoomKeepsHighCoherenceWhileNoiseLowersIt)
+{
+    constexpr double rate = 48000.0;
+    constexpr int mainSize = 16384;
+    const auto total = (int) (rate * 8.0);
+    const auto irLen = (int) (rate * 0.8);
+
+    std::mt19937 rng (19);
+    std::normal_distribution<float> gauss (0.0f, 1.0f);
+    std::vector<float> ref ((size_t) total);
+    for (auto& v : ref)
+        v = 0.2f * gauss (rng);
+
+    std::vector<float> ir ((size_t) irLen, 0.0f);
+    ir[0] = 1.0f;
+    const double decay = std::log (1000.0) / 0.5; // RT60 = 0.5 s
+    for (int i = (int) (rate * 0.005); i < irLen; ++i)
+        ir[(size_t) i] = 0.02f * gauss (rng) * (float) std::exp (-decay * (double) i / rate);
+
+    const int nConv = eeq::dsp::sweepdetail::nextPow2 (total + irLen);
+    auto X = eeq::dsp::sweepdetail::forward (ref, nConv);
+    const auto H = eeq::dsp::sweepdetail::forward (ir, nConv);
+    for (size_t k = 0; k < X.size(); ++k)
+        X[k] *= H[k];
+    const auto conv = eeq::dsp::sweepdetail::inverse (X, nConv);
+
+    auto measureCoherence = [&] (float noiseStd)
+    {
+        std::vector<float> meas ((size_t) total);
+        for (int i = 0; i < total; ++i)
+            meas[(size_t) i] = conv[(size_t) i] + (noiseStd > 0.0f ? noiseStd * gauss (rng) : 0.0f);
+
+        eeq::dsp::AveragingConfig averaging;
+        averaging.mode = eeq::dsp::AveragingConfig::Mode::fifo;
+        averaging.maxAverages = 16;
+
+        eeq::dsp::TransferFunctionAccumulator main;
+        main.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+        eeq::dsp::MultiTimeWindow mtw;
+        mtw.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+
+        for (int start = 0; start + 512 <= total; start += 512)
+        {
+            main.feedSamples (&ref[(size_t) start], &meas[(size_t) start], 512);
+            mtw.feedSamples (&ref[(size_t) start], &meas[(size_t) start], 512);
+        }
+
+        eeq::dsp::SpectrumFrame single, composite;
+        main.copyResult (single);
+        mtw.compose (single, composite);
+
+        const auto binHz = rate / mainSize;
+        double sum = 0.0;
+        int count = 0;
+        for (size_t k = (size_t) (1000.0 / binHz); k <= (size_t) (8000.0 / binHz) && k < composite.coherence.size(); ++k)
+        {
+            sum += composite.coherence[k];
+            ++count;
+        }
+        return count > 0 ? sum / count : 0.0;
+    };
+
+    const auto cleanCoh = measureCoherence (0.0f);
+    const auto noisyCoh = measureCoherence (0.35f);
+    EXPECT_GT (cleanCoh, 0.85);
+    EXPECT_LT (noisyCoh, 0.5);
 }

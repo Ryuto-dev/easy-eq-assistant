@@ -74,6 +74,95 @@ void StatusStrip::update()
         next.insert (next.begin(), p);
     }
 
+    // ゲイン設定後の過不足警告（1.2秒 EMA 平均 + ヒステリシス + 1.5秒持続判定でちらつき防止）
+    {
+        const auto rawPeakDb = toDb (engine.getMeasMeter().peakLinear.load (std::memory_order_relaxed));
+        if (! slowPeakInit)
+        {
+            slowPeakDb = rawPeakDb;
+            slowPeakInit = true;
+        }
+        else
+        {
+            slowPeakDb += 0.027f * (rawPeakDb - slowPeakDb);
+        }
+
+        const auto signalActive = engine.isNoiseAudible()
+                               || engine.getExcitationSource() == eeq::audio::AudioEngine::ExcitationSource::external;
+        if (! ctx.state.gainConfigured.load (std::memory_order_relaxed) || ! deviceOpen || ! signalActive)
+        {
+            gainWarning = GainWarn::none;
+            gainWarnEnterTicks = 0;
+            gainWarnExitTicks = 0;
+        }
+        else
+        {
+            if (gainWarning == GainWarn::none)
+            {
+                if (slowPeakDb > -3.0f)
+                {
+                    if (++gainWarnEnterTicks >= 45)
+                    {
+                        gainWarning = GainWarn::high;
+                        gainWarnEnterTicks = 0;
+                    }
+                }
+                else if (slowPeakDb < -42.0f)
+                {
+                    if (++gainWarnEnterTicks >= 45)
+                    {
+                        gainWarning = GainWarn::low;
+                        gainWarnEnterTicks = 0;
+                    }
+                }
+                else
+                {
+                    gainWarnEnterTicks = 0;
+                }
+            }
+            else if (gainWarning == GainWarn::high)
+            {
+                if (slowPeakDb < -5.5f)
+                {
+                    if (++gainWarnExitTicks >= 45)
+                    {
+                        gainWarning = GainWarn::none;
+                        gainWarnExitTicks = 0;
+                    }
+                }
+                else
+                {
+                    gainWarnExitTicks = 0;
+                }
+            }
+            else // GainWarn::low
+            {
+                if (slowPeakDb > -37.0f)
+                {
+                    if (++gainWarnExitTicks >= 45)
+                    {
+                        gainWarning = GainWarn::none;
+                        gainWarnExitTicks = 0;
+                    }
+                }
+                else
+                {
+                    gainWarnExitTicks = 0;
+                }
+            }
+        }
+
+        if (gainWarning != GainWarn::none && ! engine.getMeasMeter().clip.load())
+        {
+            Pill p { strings::statusInput,
+                     gainWarning == GainWarn::high ? juce::String (u8"⚠ 過大（クリップ注意）")
+                                                   : juce::String (u8"⚠ ゲイン不足"),
+                     Tone::warn, Target::rta };
+            p.priority = 0;
+            next.push_back (p);
+        }
+    }
+
     // 出力 ON - Tier 1: 絶対に消さない（ソース名＋dBFS＋ch、onDanger 文字）
     {
         Pill p { strings::statusOutput, {}, Tone::neutral, Target::measure };
@@ -91,10 +180,10 @@ void StatusStrip::update()
                 case Source::pinkNoise:
                 default:                  name = strings::excitationPinkNoise; break;
             }
-            // ch 情報を追加（出力チャンネルは AudioEngine から取得）
-            const auto outCh = engine.getOutputChannel(); // 実装に合わせて調整
+            // ch 情報を追加（出力ルーティングマスクから "ch1" / "ch1+2" などを整形）
+            const auto outLabel = eeq::audio::AudioEngine::formatOutputChannels (engine.getOutputRoutingMask());
             p.value = juce::String (u8"● ON  ") + juce::String (engine.getNoiseLevelDb(), 1) + " dBFS  " + name
-                    + (outCh >= 0 ? " ch" + juce::String (outCh + 1) : juce::String());
+                    + (outLabel.isNotEmpty() ? " " + outLabel : juce::String());
             p.tone = Tone::danger; // 赤背景
             p.isTier1 = true;
         }
@@ -191,10 +280,10 @@ void StatusStrip::update()
         next.push_back (p);
     }
 
-    // SPL 校正 - 未校正時は「⚠ SPL未校正」と文字明記
+    // SPL 校正 - 未校正時は「⚠ SPL未校正」と文字明記（入力デバイス別の校正値を見る）
     {
-        Pill p { strings::statusCalibration, {}, Tone::neutral, Target::setup };
-        const auto calibrated = std::abs (ctx.settings.getDoubleValue ("splCalibrationOffsetDb", 0.0)) > 1.0e-6;
+        Pill p { strings::statusCalibration, {}, Tone::neutral, Target::rta };
+        const auto calibrated = std::abs (engine.getSplAnalyzer().getCalibrationOffsetDb()) > 1.0e-6;
         if (calibrated)
         {
             p.value = strings::statusDone;

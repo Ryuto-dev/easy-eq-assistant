@@ -22,6 +22,7 @@ public:
     explicit EQTab (UiContext& context);
 
     void timerTick();
+    void clearDisplayedData();
     void paint (juce::Graphics&) override;
     void resized() override;
 

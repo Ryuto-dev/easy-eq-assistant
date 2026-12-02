@@ -31,8 +31,8 @@ public:
     // 負のドリフト（遅延が縮む）は Ref の遅延を基準より短くする必要があるので、Meas 側を余分に遅らせる
     static constexpr int positiveDriftBias = 2 * halfTaps;
     static constexpr int negativeDriftBias = 8192; // 83 ppm で約 33 分ぶん
-    static constexpr double engagePpm = 2.0;      // これ以上ずれていたら補正を始める
-    static constexpr double releasePpm = 1.0;     // これ未満になったら補正をやめる（ヒステリシス）
+    static constexpr double engagePpm = 8.0;      // 実クロック差（10〜100+ ppm）のみ補正。推定ノイズ床（±3〜4 ppm）での誤発動を防ぐ
+    static constexpr double releasePpm = 4.0;     // これ未満になったら補正をやめる（ヒステリシス）
     static constexpr int historySize = 24;        // 直線当てはめに使う観測数（0.5 秒ごとなら 12 秒分）
     static constexpr int minObservations = 6;
     static constexpr double outlierSamples = 3.0;  // 直線からこれ以上外れた観測は捨てる
@@ -146,6 +146,7 @@ public:
         retracking = false;
         rejectedInARow = 0;
         haveFit = false;
+        slopeSignificant = false;
         rate = 0.0;
 
         if (active)
@@ -332,6 +333,11 @@ private:
         if (std::sqrt (ss / n) > 0.75) // ばらつきが大きい（反射・騒音で推定が安定しない）ときは使わない
             return;
 
+        // 傾きが観測誤差に対して統計的に有意か（4σ超）。0 ppm 付近の揺らぎで誤発動・符号反転するのを防ぐ
+        const auto dof = std::max (1.0, n - 2.0);
+        const auto slopeStdErr = std::sqrt (std::max (0.0, (ss / dof) * n / denom));
+        const bool isSignificant = (slopeStdErr < 1.0e-12) || (std::abs (b) > 4.0 * slopeStdErr);
+
         const auto newIntercept = aLocal - b * t0;
 
         if (retracking && haveFit && active)
@@ -345,6 +351,7 @@ private:
         intercept = newIntercept;
         rate = b;
         haveFit = true;
+        slopeSignificant = isSignificant;
     }
 
     void updateState (int baseDelay) noexcept
@@ -355,12 +362,15 @@ private:
         const auto biasForRate = rate >= 0.0 ? positiveDriftBias : negativeDriftBias;
         const auto fitsInLine = (double) (baseDelay + biasForRate + negativeDriftBias + 2 * halfTaps) < (double) refLine.size();
 
-        if (! active && haveFit && ppm >= engagePpm && fitsInLine)
+        if (! active && haveFit && slopeSignificant && ppm >= engagePpm && fitsInLine)
         {
-            // ゼロ点は「基準遅延を設定した時刻」の実遅延。そこから今までのドリフトも一気に打ち消す
+            // ゼロ点は「基準遅延を設定した時刻」の実遅延（ただし観測窓外の古い baseTime への
+            // 危険な外挿ジャンプは防ぎ、観測範囲外なら現在時刻をゼロ点にする）
             active = true;
             activeBias = biasForRate;
-            lockDelay = predict (baseTime);
+            const auto oldestTime = history.empty() ? now : history.front().time;
+            const auto anchorTime = (baseTime >= oldestTime && baseTime <= now) ? baseTime : now;
+            lockDelay = predict (anchorTime);
             offset = predict (now) - lockDelay;
             rebasePending = false;
             alignmentChanged = true;
@@ -399,6 +409,7 @@ private:
 
     std::deque<Observation> history;
     bool haveFit = false;
+    bool slopeSignificant = false;
     bool retracking = false;
     int rejectedInARow = 0;
     double intercept = 0.0, rate = 0.0; // 生の遅延 ≈ intercept + rate · t（t = 処理済みサンプル数）

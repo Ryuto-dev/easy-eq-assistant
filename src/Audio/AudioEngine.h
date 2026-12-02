@@ -32,7 +32,8 @@ struct MeterState
 // オーディオI/Oの中心。デバイス管理、チャンネル割当（Ref/Meas/出力）、
 // ピンクノイズ出力（フェードイン/アウト付き）、レベルメーターを担う。
 // 設計方針（仕様 2.）: オーディオスレッド内ではメモリ確保・ロック・ファイルI/Oをしない。
-class AudioEngine : private juce::AudioIODeviceCallback
+class AudioEngine : private juce::AudioIODeviceCallback,
+                    private juce::AudioIODeviceType::Listener
 {
 public:
     explicit AudioEngine (juce::PropertiesFile* settingsToUse);
@@ -66,6 +67,11 @@ public:
 
     // デバイスが開いた/開き直されたら増える番号。UIは変化を検出してコンボを更新する
     uint32_t getDeviceGeneration() const noexcept { return deviceGeneration.load (std::memory_order_relaxed); }
+    // デバイス一覧（USB挿抜等）が変わったら増える番号
+    uint32_t getDeviceListGeneration() const noexcept { return deviceListGeneration.load (std::memory_order_relaxed); }
+
+    /** 接続中のオーディオデバイスを再スキャンし、抜線フォールバックや元の機器の自動復帰を行う */
+    void rescanDevices (bool forceNotify = true);
 
     /** 入力の健全性チェック（メッセージスレッドから定期的に呼ぶ）。
         コールバックが来ているか・入力が完全な無音（デジタル 0）でないかを約2秒ごとに判定し、
@@ -110,8 +116,37 @@ public:
 
     /** 出力の系統ルーティング（仕様 3.3.4）。ビット t が立っている出力chに励起信号を出す。
         「全体（合成）」は全系統分のビットを立てる */
+    static constexpr std::uint64_t dualChannel12Mask = 0x3ull;
     void setOutputRoutingMask (uint64_t mask) noexcept { outputMask.store (mask, std::memory_order_relaxed); }
     uint64_t getOutputRoutingMask() const noexcept { return outputMask.load (std::memory_order_relaxed); }
+    bool isOutputDual12() const noexcept { return outputMask.load (std::memory_order_relaxed) == dualChannel12Mask; }
+    void setOutputDual12() noexcept
+    {
+        outputChannel.store (0, std::memory_order_relaxed);
+        outputMask.store (dualChannel12Mask, std::memory_order_relaxed);
+    }
+
+    /** 出力ルーティングマスクを "ch1" / "ch1+2" のような短縮表記に整形する */
+    [[nodiscard]] static juce::String formatOutputChannels (std::uint64_t mask)
+    {
+        if (mask == 0)
+            return {};
+
+        juce::StringArray parts;
+        for (int ch = 0; ch < 64; ++ch)
+        {
+            if ((mask & (1ull << ch)) != 0)
+            {
+                if (parts.size() >= 3)
+                {
+                    parts.add ("...");
+                    break;
+                }
+                parts.add (juce::String (ch + 1));
+            }
+        }
+        return "ch" + parts.joinIntoString ("+");
+    }
 
     // ---- メーター ----
 
@@ -305,6 +340,7 @@ private:
     void audioDeviceAboutToStart (juce::AudioIODevice* device) override;
     void audioDeviceStopped() override;
     void audioDeviceError (const juce::String& errorMessage) override;
+    void audioDeviceListChanged() override;
 
     void restoreSavedAssignment (int numInputs, int numOutputs);
 
@@ -373,6 +409,14 @@ private:
     std::atomic<int> currentBufferSize { 512 };
     std::atomic<int> reportedInputLatency { 0 }, reportedOutputLatency { 0 };
     std::atomic<uint32_t> deviceGeneration { 0 };
+    std::atomic<uint32_t> deviceListGeneration { 0 };
+    std::atomic<bool> suppressListChangeEvents { false };
+    std::atomic<bool> rescanScheduled { false };
+    std::shared_ptr<std::atomic<bool>> aliveFlag { std::make_shared<std::atomic<bool>> (true) };
+    juce::AudioIODeviceType* listenedDeviceType = nullptr;
+    juce::StringArray lastPhysicalInputs, lastPhysicalOutputs;
+    juce::String preferredInputDeviceName, preferredOutputDeviceName;
+    bool usingFallbackDevice = false;
 
     // 入力の健全性（checkInputHealth 用）。オーディオスレッドが書き、メッセージスレッドが読んで戻す
     std::atomic<std::uint64_t> diagBlocks { 0 };

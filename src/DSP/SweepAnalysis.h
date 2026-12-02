@@ -318,6 +318,7 @@ struct ReverbBand
 {
     double centreHz = 0.0;
     double edt = 0.0, t20 = 0.0, t30 = 0.0; // 秒（0 は測れなかった）
+    double r2T20 = 0.0, r2T30 = 0.0;        // 直線回帰の決定係数 r²（信頼度指標）
     double dynamicRangeDb = 0.0;            // ピークと雑音床の差（T20 は 35 dB、T30 は 45 dB 以上ほしい）
     std::vector<float> edcDb;               // 減衰曲線（1 ms ごと、0 dB 始まり）
     std::vector<float> envelopeDb;          // IR の包絡（1 ms ごとのエネルギー、ピーク 0 dB）
@@ -341,7 +342,8 @@ struct ReverbResult
 
 namespace sweepdetail
 {
-    inline bool fitDecay (const std::vector<double>& edcDb, double stepSeconds, double fromDb, double toDb, double& rt)
+    inline bool fitDecay (const std::vector<double>& edcDb, double stepSeconds, double fromDb, double toDb,
+                          double& rt, double* r2Out = nullptr, double minR2 = 0.85)
     {
         // fromDb を最初に下回る点から toDb を最初に下回る点までを最小二乗で当てはめる
         int i0 = -1, i1 = -1;
@@ -354,16 +356,26 @@ namespace sweepdetail
         if (i0 < 0 || i1 < 0 || i1 - i0 < 3)
             return false;
 
-        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
         const auto count = (double) (i1 - i0 + 1);
         for (int i = i0; i <= i1; ++i)
         {
             const auto x = i * stepSeconds, y = edcDb[(size_t) i];
-            sx += x; sy += y; sxx += x * x; sxy += x * y;
+            sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
         }
-        const auto slope = (count * sxy - sx * sy) / (count * sxx - sx * sx);
+        const auto varX = count * sxx - sx * sx;
+        const auto varY = count * syy - sy * sy;
+        const auto cov = count * sxy - sx * sy;
+        if (! (varX > 0.0) || ! (varY > 0.0))
+            return false;
 
-        if (! (slope < -1.0e-3))
+        const auto slope = cov / varX;
+        const auto r2 = juce::jlimit (0.0, 1.0, (cov * cov) / (varX * varY));
+
+        if (r2Out != nullptr)
+            *r2Out = r2;
+
+        if (! (slope < -1.0e-3) || r2 < minR2)
             return false;
 
         rt = -60.0 / slope;
@@ -396,8 +408,19 @@ namespace sweepdetail
             noise += (double) bandIr[(size_t) i] * bandIr[(size_t) i];
         noise /= (double) juce::jmax (1, noiseEnd - noiseStart);
 
-        // 1 ms ごとのエネルギー包絡（ピークの少し前から雑音区間の手前まで）
-        const auto start = juce::jmax (0, peak - step / 4);
+        // ISO 3382-1: 直接音ピークの最大 10 ms 前までさかのぼり、−20 dB に立ち上がる点から積分を開始する
+        // （2峰性の直接音で後峰が選ばれた場合に先頭エネルギーを切り落として広帯域 RT が揺れるのを防ぐ）
+        const auto backLimit = juce::jmax (0, peak - (int) std::lround (sampleRate * 0.010));
+        int firstRise = peak;
+        for (int i = backLimit; i <= peak; ++i)
+        {
+            if ((double) bandIr[(size_t) i] * bandIr[(size_t) i] >= peakEnergy * 0.01)
+            {
+                firstRise = i;
+                break;
+            }
+        }
+        const auto start = juce::jmax (0, firstRise - step / 4);
         const auto end = juce::jmin (noiseStart, peak + (int) (sampleRate * 8.0));
         std::vector<double> blocks;
         for (int i = start; i + step <= end; i += step)
@@ -451,9 +474,43 @@ namespace sweepdetail
                 }
             }
 
+        // Lundeby 解析的テール補正（ISO 3382-1）: 打ち切り点 cross 以降の残余減衰エネルギーを
+        // 交差手前の対数傾きから外挿して Schroeder 積分の初期値に足す（打ち切り崖による偽 T30 と短め偏りを防ぐ）
+        double tailEnergy = 0.0;
+        if (cross >= 12)
+        {
+            double sx = 0, sy = 0, sxx = 0, sxy = 0;
+            int fitCount = 0;
+            for (int i = 0; i < cross; ++i)
+            {
+                if (smooth[(size_t) i] < blockPeak * 0.316 && smooth[(size_t) i] > noise * 12.0)
+                {
+                    const auto x = (double) i;
+                    const auto y = 10.0 * std::log10 (std::max (smooth[(size_t) i], 1.0e-30));
+                    sx += x; sy += y; sxx += x * x; sxy += x * y;
+                    ++fitCount;
+                }
+            }
+            if (fitCount >= 8)
+            {
+                const auto denom = (double) fitCount * sxx - sx * sx;
+                if (denom > 0.0)
+                {
+                    const auto slopeDbPerBlock = ((double) fitCount * sxy - sx * sy) / denom;
+                    if (slopeDbPerBlock < -1.0e-3)
+                    {
+                        const auto ratio = std::pow (10.0, slopeDbPerBlock / 10.0);
+                        const auto excessAtCross = std::max (0.0, smooth[(size_t) (cross - 1)] - noise);
+                        if (ratio < 0.9999)
+                            tailEnergy = std::min (blockPeak * 100.0, excessAtCross * ratio / (1.0 - ratio));
+                    }
+                }
+            }
+        }
+
         // Schroeder 逆積分（雑音のエネルギーを差し引いてから）
         std::vector<double> edc ((size_t) cross, 0.0);
-        double acc = 0.0;
+        double acc = tailEnergy;
         for (int i = cross - 1; i >= 0; --i)
         {
             acc += std::max (0.0, blocks[(size_t) i] - noise);
@@ -519,12 +576,13 @@ namespace sweepdetail
         }
 
         double value = 0.0;
+        double r2 = 0.0;
         // S/N（ダイナミックレンジ）が 20 dB に満たない帯域は減衰の当てはめ自体をしない
         // （D-8: 雑音床の引き算の残りで EDT が非現実的な値になるのを防ぐ。T20/T30 は
-        // さらに 35 / 45 dB を要求する）。fitDecay は負値・NaN・30 s 超を弾く
+        // さらに 35 / 45 dB を要求する）。fitDecay は負値・NaN・30 s 超・非線形(r²<0.85)を弾く
         if (band.dynamicRangeDb >= 20.0 && fitDecay (edcDb, stepSeconds, -0.01, -10.0, value)) band.edt = value;
-        if (band.dynamicRangeDb >= 35.0 && fitDecay (edcDb, stepSeconds, -5.0, -25.0, value)) band.t20 = value;
-        if (band.dynamicRangeDb >= 45.0 && fitDecay (edcDb, stepSeconds, -5.0, -35.0, value)) band.t30 = value;
+        if (band.dynamicRangeDb >= 35.0 && fitDecay (edcDb, stepSeconds, -5.0, -25.0, value, &r2)) { band.t20 = value; band.r2T20 = r2; }
+        if (band.dynamicRangeDb >= 45.0 && fitDecay (edcDb, stepSeconds, -5.0, -35.0, value, &r2)) { band.t30 = value; band.r2T30 = r2; }
         return band;
     }
 }

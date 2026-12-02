@@ -73,6 +73,12 @@ MeasurementPanel::MeasurementPanel()
     }
 
     addAndMakeVisible (averagesDisplay);
+
+    styleButton (resetAllButton, {}, "ghost");
+    resetAllButton.setButtonText (juce::String (u8"一括リセット"));
+    resetAllButton.setTooltip (strings::resetSessionDataConfirmMessage);
+    resetAllButton.onClick = [this] { if (onResetAllDataRequested) onResetAllDataRequested(); };
+    addAndMakeVisible (resetAllButton);
 }
 
 void MeasurementPanel::updateCountItems()
@@ -225,8 +231,11 @@ void MeasurementPanel::resized()
 {
     auto bounds = getLocalBounds().reduced (12, 8);
 
-    titleLabel.setBounds (bounds.removeFromTop (20));
-    bounds.removeFromTop (8);
+    auto headerRow = bounds.removeFromTop (24);
+    resetAllButton.setBounds (headerRow.removeFromRight (92).withSizeKeepingCentre (92, 22));
+    headerRow.removeFromRight (4);
+    titleLabel.setBounds (headerRow);
+    bounds.removeFromTop (6);
 
     auto row = [&bounds] (juce::Label& label, juce::Component& control)
     {

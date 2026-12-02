@@ -25,6 +25,7 @@ inline const juce::String refLabel { u8"Ref" };
 inline const juce::String measLabel { u8"Meas" };
 inline const juce::String outLabel { u8"出力" };
 inline const juce::String channelNone { u8"なし" };
+inline const juce::String outputChannel12Both { u8"1+2 同時" };
 inline const juce::String internalReference { u8"内部参照" };
 inline const juce::String notSelected { u8"-" };
 
@@ -54,6 +55,10 @@ inline const juce::String gammaSquared { u8"γ²" };
 inline const juce::String measurementStartButton { u8"測定開始" };
 inline const juce::String measurementStopButton { u8"測定停止" };
 inline const juce::String resetAveragesButton { u8"平均リセット" };
+inline const juce::String resetSessionDataButton { u8"測定データリセット" };
+inline const juce::String resetSessionDataConfirmTitle { u8"測定データのリセット" };
+inline const juce::String resetSessionDataConfirmMessage
+    { u8"現在表示されている測定グラフ・遅延・IR・残響結果・EQ 案・RTA ピークを一括リセットします。\n保存されている会場データ（系統・スナップショット・残響記録）や校正設定はそのまま残ります。" };
 inline const juce::String graphPlaceholder { u8"測定開始でカーブが表示されます" };
 inline const juce::String measurementPanelTitle { u8"測定設定" };
 inline const juce::String fftSizeLabel { u8"FFTサイズ" };
@@ -66,6 +71,7 @@ inline const juce::String averagingModeExponential { u8"指数平均" };
 inline const juce::String noSmoothingItem { u8"なし" };
 inline const juce::String inputDeviceLabel { u8"入力デバイス" };
 inline const juce::String outputDeviceLabel { u8"出力デバイス" };
+inline const juce::String rescanDevicesButton { u8"再スキャン" };
 
 // ---- タブ・共通 ----
 inline const juce::String tabTransferFunction { u8"伝達関数" };

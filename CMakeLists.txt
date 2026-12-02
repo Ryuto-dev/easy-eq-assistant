@@ -143,6 +143,7 @@ target_sources(EasyEQAssistant PRIVATE
     src/UI/DelayIrTab.h
     src/UI/RtaSplTab.cpp
     src/UI/RtaSplTab.h
+    src/UI/GainFinderMeter.h
     src/UI/EQTab.cpp
     src/UI/EQTab.h
     src/UI/LimitTestTab.cpp
@@ -170,6 +171,7 @@ target_sources(EasyEQAssistant PRIVATE
     src/Core/KeepAwake.h
     src/Core/ProjectStore.cpp
     src/Core/ProjectStore.h
+    src/Core/SplCalibrationStore.h
     src/Core/Exporters.cpp
     src/Core/Exporters.h
     src/Core/RoomReport.cpp

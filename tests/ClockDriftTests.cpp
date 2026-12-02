@@ -232,3 +232,49 @@ TEST (ClockDrift, ResetClearsDriftEstimateAndAllState)
     EXPECT_NEAR (c.getDriftPpm(), -40.0, 0.5);
     EXPECT_NEAR (c.getIntercept(), 800.0, 0.5);
 }
+
+TEST (ClockDrift, ZeroDriftWithRoomJitterDoesNotFalseTrigger)
+{
+    // 0 ppm に ±0.4 サンプルの推定ジッターが乗っても、誤発動して平均を消したりしない
+    ClockDriftCompensator c (1 << 16);
+    c.setMinimumSpan (48000.0 * 4.0);
+    std::mt19937 rng (42);
+    std::uniform_real_distribution<double> jitter (-0.4, 0.4);
+    std::vector<float> in (512, 0.1f), refOut (512), measOut (512);
+
+    double t = 0.0;
+    for (int i = 0; i < 40; ++i)
+    {
+        c.process (in.data(), in.data(), refOut.data(), measOut.data(), 512, 2600);
+        t += 24000.0;
+        c.addObservation (t, 2600.0 + jitter (rng));
+        c.process (in.data(), in.data(), refOut.data(), measOut.data(), 512, 2600);
+        EXPECT_FALSE (c.isActive()) << "step " << i;
+    }
+}
+
+TEST (ClockDrift, LateEngageDoesNotExtrapolateAcrossIdleMinutes)
+{
+    // 起動後しばらく経ってから 80 ppm のドリフト観測が始まっても、baseTime=0 への外挿で
+    // オフセットが数千サンプルに飛ばない（窓内の実時刻をゼロ点にする）
+    ClockDriftCompensator c (1 << 18);
+    c.setMinimumSpan (48000.0 * 4.0);
+    std::vector<float> in (512, 0.1f), refOut (512), measOut (512);
+
+    // 2 分ぶん（約 5760000 サンプル）をまず進める
+    for (int i = 0; i < 11250; ++i)
+        c.process (in.data(), in.data(), refOut.data(), measOut.data(), 512, 2600);
+
+    const auto startT = (double) c.getSamplesProcessed();
+    for (int i = 0; i < 16; ++i)
+    {
+        const auto obsT = startT + (double) i * 24000.0;
+        c.addObservation (obsT, 2600.0 + 80.0e-6 * (obsT - startT));
+    }
+    for (int i = 0; i < 800; ++i)
+        c.process (in.data(), in.data(), refOut.data(), measOut.data(), 512, 2600);
+
+    EXPECT_TRUE (c.isActive());
+    EXPECT_NEAR (c.getDriftPpm(), 80.0, 1.0);
+    EXPECT_LT (std::abs (c.getOffsetForTest()), 50.0);
+}

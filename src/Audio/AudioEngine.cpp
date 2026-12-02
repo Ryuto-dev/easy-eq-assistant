@@ -50,6 +50,15 @@ juce::String channelDisplayName (int index, const juce::String& name, bool input
 
     return juce::String (index + 1) + ": " + label;
 }
+
+struct SuppressListEventsGuard
+{
+    std::atomic<bool>& flag;
+    bool previous;
+    explicit SuppressListEventsGuard (std::atomic<bool>& f) noexcept
+        : flag (f), previous (f.exchange (true, std::memory_order_acq_rel)) {}
+    ~SuppressListEventsGuard() { flag.store (previous, std::memory_order_release); }
+};
 } // namespace
 
 AudioEngine::AudioEngine (juce::PropertiesFile* settingsToUse)
@@ -65,6 +74,10 @@ AudioEngine::AudioEngine (juce::PropertiesFile* settingsToUse)
 
 AudioEngine::~AudioEngine()
 {
+    aliveFlag->store (false, std::memory_order_release);
+    if (listenedDeviceType != nullptr && listenedDeviceType == deviceManager.getCurrentDeviceTypeObject())
+        listenedDeviceType->removeListener (this);
+    listenedDeviceType = nullptr;
     builtInSpeakerKeepAlive.stop();
     deviceManager.removeAudioCallback (this);
     deviceManager.closeAudioDevice();
@@ -156,6 +169,7 @@ void AudioEngine::releaseUnusedAggregates()
 
 juce::String AudioEngine::selectInputDevice (const juce::String& deviceName)
 {
+    const SuppressListEventsGuard guard (suppressListChangeEvents);
     auto setup = logicalSetup();
     setup.inputDeviceName = deviceName;
 
@@ -165,13 +179,18 @@ juce::String AudioEngine::selectInputDevice (const juce::String& deviceName)
                                      : "input device change to \"" + deviceName + "\" FAILED: " + error);
 
     if (error.isEmpty())
+    {
+        preferredInputDeviceName = deviceName;
+        usingFallbackDevice = false;
         saveSettings();
+    }
 
     return error;
 }
 
 juce::String AudioEngine::selectOutputDevice (const juce::String& deviceName)
 {
+    const SuppressListEventsGuard guard (suppressListChangeEvents);
     auto setup = logicalSetup();
     setup.outputDeviceName = deviceName;
 
@@ -181,7 +200,11 @@ juce::String AudioEngine::selectOutputDevice (const juce::String& deviceName)
                                      : "output device change to \"" + deviceName + "\" FAILED: " + error);
 
     if (error.isEmpty())
+    {
+        preferredOutputDeviceName = deviceName;
+        usingFallbackDevice = false;
         saveSettings();
+    }
 
     return error;
 }
@@ -1190,11 +1213,131 @@ void AudioEngine::audioDeviceError (const juce::String& errorMessage)
     hasPendingError.store (true, std::memory_order_release);
 }
 
+void AudioEngine::audioDeviceListChanged()
+{
+    if (suppressListChangeEvents.load (std::memory_order_acquire))
+        return;
+
+    if (rescanScheduled.exchange (true, std::memory_order_acq_rel))
+        return;
+
+    auto alive = aliveFlag;
+    juce::MessageManager::callAsync ([this, alive]
+    {
+        if (! alive->load (std::memory_order_acquire))
+            return;
+
+        juce::Timer::callAfterDelay (250, [this, alive]
+        {
+            if (! alive->load (std::memory_order_acquire))
+                return;
+
+            rescanScheduled.store (false, std::memory_order_release);
+            rescanDevices (false);
+        });
+    });
+}
+
+void AudioEngine::rescanDevices (bool forceNotify)
+{
+    const SuppressListEventsGuard guard (suppressListChangeEvents);
+    auto* type = deviceManager.getCurrentDeviceTypeObject();
+    if (type == nullptr)
+        return;
+
+    type->scanForDevices();
+    const auto inputs = getAvailableDeviceNames (true);
+    const auto outputs = getAvailableDeviceNames (false);
+    const bool listChanged = (inputs != lastPhysicalInputs || outputs != lastPhysicalOutputs);
+
+    if (! listChanged && ! forceNotify)
+        return;
+
+    lastPhysicalInputs = inputs;
+    lastPhysicalOutputs = outputs;
+    deviceListGeneration.fetch_add (1, std::memory_order_relaxed);
+    eeq::log::write ("device scan: input=[" + inputs.joinIntoString ("; ")
+                     + "] / output=[" + outputs.joinIntoString ("; ") + "]");
+
+    const auto setupNow = logicalSetup();
+    const bool inputGone = setupNow.inputDeviceName.isNotEmpty() && ! inputs.contains (setupNow.inputDeviceName);
+    const bool outputGone = setupNow.outputDeviceName.isNotEmpty() && ! outputs.contains (setupNow.outputDeviceName);
+
+    if (inputGone || outputGone || deviceManager.getCurrentAudioDevice() == nullptr)
+    {
+        stopExcitation();
+        measurement.stopMeasurement();
+
+        juce::AudioDeviceManager::AudioDeviceSetup fallback = setupNow;
+        if (inputGone || fallback.inputDeviceName.isEmpty())
+            fallback.inputDeviceName = ! inputs.isEmpty()
+                                         ? inputs[juce::jmax (0, type->getDefaultDeviceIndex (true))]
+                                         : juce::String();
+        if (outputGone || fallback.outputDeviceName.isEmpty())
+            fallback.outputDeviceName = ! outputs.isEmpty()
+                                          ? outputs[juce::jmax (0, type->getDefaultDeviceIndex (false))]
+                                          : juce::String();
+
+        const auto missingName = inputGone ? setupNow.inputDeviceName : setupNow.outputDeviceName;
+        const auto physicalFallback = toPhysicalSetup (fallback);
+        const auto err = deviceManager.setAudioDeviceSetup (physicalFallback, true);
+        releaseUnusedAggregates();
+
+        if (err.isEmpty() && deviceManager.getCurrentAudioDevice() != nullptr)
+        {
+            usingFallbackDevice = true;
+            eeq::log::write ("audio hot-unplug: switched to fallback "
+                             + fallback.inputDeviceName + " / " + fallback.outputDeviceName);
+            const juce::ScopedLock lock (errorMutex);
+            fallbackNotice = juce::String (u8"オーディオデバイス（") + missingName
+                           + juce::String (u8"）が切断されたため、既定のデバイスに切り替えました: ")
+                           + fallback.inputDeviceName + " / " + fallback.outputDeviceName;
+            hasFallbackNotice.store (true, std::memory_order_release);
+        }
+        return;
+    }
+
+    // フォールバック中かつ測定・発振が止まっているとき、元の優先デバイスが再接続されたら自動復帰する
+    if (usingFallbackDevice && ! isExcitationAudible() && ! measurement.isMeasuring())
+    {
+        const bool wantInReady = preferredInputDeviceName.isNotEmpty() && inputs.contains (preferredInputDeviceName);
+        const bool wantOutReady = preferredOutputDeviceName.isNotEmpty() && outputs.contains (preferredOutputDeviceName);
+        const bool differsFromCurrent = (wantInReady && preferredInputDeviceName != setupNow.inputDeviceName)
+                                     || (wantOutReady && preferredOutputDeviceName != setupNow.outputDeviceName);
+
+        if (wantInReady && wantOutReady && differsFromCurrent)
+        {
+            auto restore = setupNow;
+            restore.inputDeviceName = preferredInputDeviceName;
+            restore.outputDeviceName = preferredOutputDeviceName;
+            if (settings != nullptr)
+            {
+                if (const auto r = settings->getDoubleValue ("sampleRate", 0.0); r > 0.0)
+                    restore.sampleRate = r;
+                if (const auto b = settings->getIntValue ("bufferSize", 0); b > 0)
+                    restore.bufferSize = b;
+            }
+            const auto err = deviceManager.setAudioDeviceSetup (toPhysicalSetup (restore), true);
+            releaseUnusedAggregates();
+            if (err.isEmpty())
+            {
+                if (auto* dev = deviceManager.getCurrentAudioDevice())
+                    restoreSavedAssignment (dev->getActiveInputChannels().countNumberOfSetBits(),
+                                            dev->getActiveOutputChannels().countNumberOfSetBits());
+                usingFallbackDevice = false;
+                eeq::log::write ("audio hot-plug: restored preferred devices \""
+                                 + preferredInputDeviceName + "\" / \"" + preferredOutputDeviceName + "\"");
+            }
+        }
+    }
+}
+
 //==============================================================================
 // 起動時のデバイスオープン
 
 void AudioEngine::openInitialDevice()
 {
+    const SuppressListEventsGuard guard (suppressListChangeEvents);
     juce::OwnedArray<juce::AudioIODeviceType> types;
     deviceManager.createAudioDeviceTypes (types);
 
@@ -1304,12 +1447,16 @@ void AudioEngine::openInitialDevice()
             setup.bufferSize = savedBuffer;
     }
 
+    preferredInputDeviceName = setup.inputDeviceName;
+    preferredOutputDeviceName = setup.outputDeviceName;
+
     const auto physicalSetup = toPhysicalSetup (setup);
     auto error = deviceManager.initialise (0, 0, nullptr, true, {}, &physicalSetup);
 
     eeq::log::write ("initialise result: \"" + error + "\" setup: input=\"" + setup.inputDeviceName
                      + "\" output=\"" + setup.outputDeviceName + "\"");
 
+    usingFallbackDevice = false;
     if (error.isNotEmpty() || deviceManager.getCurrentAudioDevice() == nullptr)
     {
         // フォールバック（issue #124）: 保存したデバイスが無い（未接続）などで開けなかったら、
@@ -1337,6 +1484,7 @@ void AudioEngine::openInitialDevice()
 
         if (deviceManager.getCurrentAudioDevice() != nullptr)
         {
+            usingFallbackDevice = true;
             const juce::ScopedLock lock (errorMutex);
             fallbackNotice = juce::String (u8"前回のオーディオデバイス（")
                            + (setup.inputDeviceName.isNotEmpty() ? setup.inputDeviceName : setup.outputDeviceName)
@@ -1388,6 +1536,19 @@ void AudioEngine::openInitialDevice()
     }
 
     restoreSavedAssignment (numInputs, numOutputs);
+
+    if (auto* activeType = deviceManager.getCurrentDeviceTypeObject())
+    {
+        lastPhysicalInputs = getAvailableDeviceNames (true);
+        lastPhysicalOutputs = getAvailableDeviceNames (false);
+        if (listenedDeviceType != activeType)
+        {
+            if (listenedDeviceType != nullptr)
+                listenedDeviceType->removeListener (this);
+            activeType->addListener (this);
+            listenedDeviceType = activeType;
+        }
+    }
 }
 
 void AudioEngine::restoreSavedAssignment (int numInputs, int numOutputs)

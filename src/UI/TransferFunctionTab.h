@@ -42,6 +42,9 @@ public:
     /** スナップショット保存ダイアログを出す（キーボードのS・下部バーのボタンからも呼ぶ） */
     void showSaveSnapshotDialog();
 
+    /** 表示中のライブ測定曲線・ピークマーカー等をクリアする（保存済みスナップショットには触れない） */
+    void clearDisplayedData();
+
     /** グラフをPNGで保存（仕様 6.2） */
     void exportGraphPng();
 

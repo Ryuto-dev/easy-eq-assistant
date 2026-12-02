@@ -2,8 +2,10 @@
 
 #include "Core/JuceModules.h"
 
+#include "GainFinderMeter.h"
 #include "UiContext.h"
 
+#include <functional>
 #include <vector>
 
 namespace eeq::ui
@@ -24,6 +26,8 @@ public:
 
     /** 非表示タブ用の軽量ティック: 校正オフセット待ちの進行だけを行う（issue #55） */
     void timerTickBackground();
+    /** 現在の入力デバイスに対応する SPL 校正値を読み直して UI とアナライザへ反映する */
+    void syncCalibrationForCurrentDevice();
     [[nodiscard]] float floorLevelNow (size_t index) const;
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -35,10 +39,22 @@ private:
     void applyCalibrationOffset();
     void processCalibrationPending();
     void updateGainAssist();
+    void syncGainConfirmButton();
     void updateSnHint();
     void refreshFromSettings();
 
     UiContext& ctx;
+
+    // 右カラム（SPL / 校正 / ゲイン設定アシスト）のスクロールコンテナ
+    class RightColumnContent : public juce::Component
+    {
+    public:
+        std::function<void (juce::Graphics&)> paintCards;
+        void paint (juce::Graphics& g) override { if (paintCards != nullptr) paintCards (g); }
+    };
+
+    juce::Viewport rightViewport;
+    RightColumnContent rightContent;
 
     // ---- RTA ----
     juce::ComboBox bandsCombo, avgTimeCombo;
@@ -65,11 +81,12 @@ private:
     juce::TextEditor calibrationMeterEditor;
     juce::TextButton calibrationStartButton, calibrationApplyButton, calibrationResetButton;
 
-    // ---- ゲインアシスト（仕様 3.6）----
+    // ---- ゲインアシスト（仕様 3.6 / GainFinder）----
     juce::Label gainTitle, gainTargetLabel, gainMessageLabel, gainMetersLabel, gainProceedLabel;
     juce::TextEditor gainTargetEditor, showSplEditor;
     juce::Label showSplLabel;
-    juce::TextButton gainStartButton;
+    juce::TextButton gainStartButton, gainConfirmButton;
+    GainFinderMeter gainFinderMeter;
 
     // SPL表示のキャッシュ
     double lastSplDb = -300.0;
@@ -77,7 +94,8 @@ private:
     float splTopDb = 0.0f;   // RTA表示の上端（校正オフセットに合わせて追従）
     int rtaGraphHeight = 240;
     juce::Rectangle<int> rtaGraphArea;
-    std::vector<juce::Rectangle<int>> cardRects; // セクションのカード（2026-11 リデザイン）
+    std::vector<juce::Rectangle<int>> cardRects;      // 左カード
+    std::vector<juce::Rectangle<int>> rightCardRects; // 右カラム内のカード
 
     // 校正オフセット計算用（重み付け切替後のリセット待ち）
     bool calibrationOffsetPending = false;

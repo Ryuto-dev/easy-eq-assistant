@@ -60,6 +60,8 @@ private:
     void updateModalEscapeListener();
     void attachEscapeListenerRecursively (juce::Component& component);
     void showError (const juce::String& message);
+    void resetDisplayedSessionData();
+    void applySplCalibrationForCurrentInputDevice();
     void applyMeasurementSettings();
     void applyThemeToComponents();
     void applyLookAndFeelColours();
@@ -139,6 +141,7 @@ private:
 
     int currentPage = pageMeasure;
     uint32_t lastSeenGeneration = 0;
+    juce::String lastSeenInputDeviceName;
     std::uint32_t uiWatchdogWarningUntilMs = 0;
     std::uint32_t deviceStopNoticeUntilMs = 0;
     bool errorDialogOpen = false;

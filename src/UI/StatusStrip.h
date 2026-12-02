@@ -18,7 +18,7 @@ namespace eeq::ui
 class StatusStrip : public juce::Component
 {
 public:
-    enum class Target { none, setup, measure, delay, apply, venue };
+    enum class Target { none, setup, measure, delay, apply, venue, rta };
 
     explicit StatusStrip (UiContext& context);
 
@@ -62,6 +62,13 @@ private:
     LevelMeter refMeter, measMeter;
     juce::TextButton liveButton;
     juce::String lastSignature;
+
+    enum class GainWarn { none, low, high };
+    float slowPeakDb = -100.0f;
+    bool slowPeakInit = false;
+    GainWarn gainWarning = GainWarn::none;
+    int gainWarnEnterTicks = 0;
+    int gainWarnExitTicks = 0;
 };
 
 } // namespace eeq::ui

@@ -80,6 +80,12 @@ SetupPage::SetupPage (UiContext& context)
     devicePanel.onError = [this] (const juce::String& message) { if (onError) onError (message); };
     checklistContent.addAndMakeVisible (devicePanel);
 
+    styleButton (resetDataButton, {}, "ghost");
+    resetDataButton.setButtonText (strings::resetSessionDataButton);
+    resetDataButton.setTooltip (strings::resetSessionDataConfirmMessage);
+    resetDataButton.onClick = [this] { if (onResetDataRequested) onResetDataRequested(); };
+    addAndMakeVisible (resetDataButton);
+
     styleButton (startButton, {}, "primary");
     // 仕様 §3.1: 右下は「チューニングへ進む →」。新規文言はまず u8 リテラルで置く（T012 で Strings.h へ整理）
     startButton.setButtonText (juce::String (u8"チューニングへ進む  →"));
@@ -115,51 +121,69 @@ void SetupPage::evaluate()
         }
         else
         {
-            c.detail = inputName + juce::String (u8" → ") + outputName + "  ·  " + juce::String (juce::roundToInt (rate)) + " Hz";
+            c.detail = inputName + juce::String (u8" → ") + outputName + juce::String (u8"  ·  ") + juce::String (juce::roundToInt (rate)) + " Hz";
         }
         next.push_back (c);
     }
 
-    // 2. マイクの入力レベル（鳴らしている間のピーク。目標 −30〜−6 dBFS）
-    //    外部音楽ソースでも「入力が来ている」ことを確認できれば OK にする
-    //    （isNoiseAudible() を必須条件にしない: 仕様 2026-12 §2.2 / §3.1）
+    // 2. マイクの入力レベル（一度設定したら OK に固定し、閾値付近の揺れで ✓ をちらつかせない。
+    //    設定後の過不足警告は平均化したうえでステータス帯に別枠表示する）
     {
         Check c { strings::checkInputTitle, {}, State::info, true, Destination::gainAssist, strings::checkOpenGainAssist };
-        const auto peakDb = juce::Decibels::gainToDecibels (engine.getMeasMeter().peakLinear.load(), -100.0f);
-        const auto externalSource = engine.getExcitationSource() == eeq::audio::AudioEngine::ExcitationSource::external;
-        const auto signalActive = engine.isNoiseAudible() || externalSource;
-        const auto inputPresent = peakDb > -60.0f;
-
-        if (engine.getMeasMeter().clip.load())
+        const auto rawPeakDb = juce::Decibels::gainToDecibels (engine.getMeasMeter().peakLinear.load(), -100.0f);
+        if (! smoothedPeakInit)
         {
-            c.state = State::bad;
-            c.detail = strings::checkInputClip;
-        }
-        else if (! inputPresent && ! signalActive)
-        {
-            c.state = State::info;
-            c.detail = strings::checkInputPlayNoise;
-        }
-        else if (! inputPresent)
-        {
-            // 信号は出ている（または外部入力を選んでいる）のにレベルが来ていない
-            c.state = State::warn;
-            c.detail = strings::checkInputLow + juce::String (peakDb, 1) + " dBFS";
-        }
-        else if (peakDb > -6.0f)
-        {
-            c.state = State::warn;
-            c.detail = strings::checkInputHot + juce::String (peakDb, 1) + " dBFS";
-        }
-        else if (peakDb < -40.0f)
-        {
-            c.state = State::warn;
-            c.detail = strings::checkInputLow + juce::String (peakDb, 1) + " dBFS";
+            smoothedPeakDb = rawPeakDb;
+            smoothedPeakInit = true;
         }
         else
         {
+            smoothedPeakDb += 0.08f * (rawPeakDb - smoothedPeakDb);
+        }
+        ctx.state.smoothedMeasPeakDb.store (smoothedPeakDb, std::memory_order_relaxed);
+
+        const auto externalSource = engine.getExcitationSource() == eeq::audio::AudioEngine::ExcitationSource::external;
+        const auto signalActive = engine.isNoiseAudible() || externalSource;
+        const auto inputPresent = smoothedPeakDb > -60.0f;
+
+        if (! deviceOpen)
+        {
+            optimalHoldTicks = 0;
+            c.state = State::bad;
+            c.detail = strings::checkDeviceMissing;
+        }
+        else if (ctx.state.gainConfigured.load (std::memory_order_relaxed))
+        {
             c.state = State::ok;
-            c.detail = strings::checkInputOk + juce::String (peakDb, 1) + " dBFS";
+            c.detail = juce::String (u8"設定済み（入力確認OK）");
+        }
+        else if (! inputPresent)
+        {
+            optimalHoldTicks = 0;
+            c.state = State::info;
+            c.detail = signalActive ? juce::String (u8"入力が小さいです。ゲイン設定アシストで調整してください")
+                                    : strings::checkInputPlayNoise;
+        }
+        else if (smoothedPeakDb >= -40.0f && smoothedPeakDb <= -6.0f && ! engine.getMeasMeter().clip.load())
+        {
+            if (++optimalHoldTicks >= 45)
+            {
+                ctx.state.gainConfigured.store (true, std::memory_order_relaxed);
+                c.state = State::ok;
+                c.detail = juce::String (u8"設定済み（入力確認OK）");
+            }
+            else
+            {
+                c.state = State::info;
+                c.detail = juce::String (u8"レベル確認中... ") + juce::String (smoothedPeakDb, 1) + " dBFS";
+            }
+        }
+        else
+        {
+            optimalHoldTicks = 0;
+            c.state = State::info;
+            c.detail = juce::String (u8"ゲイン設定アシストで調整してください（現在 ")
+                     + juce::String (smoothedPeakDb, 1) + juce::String (u8" dBFS）");
         }
         next.push_back (c);
     }
@@ -235,10 +259,10 @@ void SetupPage::evaluate()
         next.push_back (c);
     }
 
-    // 7. SPL 校正（任意）
+    // 7. SPL 校正（任意・入力デバイス別）
     {
         Check c { strings::checkSplTitle, {}, State::optional, false, Destination::splCalibration, strings::checkOpenSpl };
-        const auto offset = ctx.settings.getDoubleValue ("splCalibrationOffsetDb", 0.0);
+        const auto offset = engine.getSplAnalyzer().getCalibrationOffsetDb();
         if (std::abs (offset) > 1.0e-6)
         {
             c.state = State::ok;
@@ -380,8 +404,9 @@ void SetupPage::resized()
     auto area = getLocalBounds().reduced (24, 18);
     area.removeFromTop (58); // 見出し
 
-    // 下部フッター（「測定へ進む →」）は固定。スクロール領域と絶対に重ねない
+    // 下部フッター（「測定データリセット」左 / 「測定へ進む →」右）は固定。スクロール領域と絶対に重ねない
     auto footer = area.removeFromBottom (40);
+    resetDataButton.setBounds (footer.removeFromLeft (176).withSizeKeepingCentre (176, 34));
     startButton.setBounds (footer.removeFromRight (220).withSizeKeepingCentre (220, 36));
     area.removeFromBottom (8);
 

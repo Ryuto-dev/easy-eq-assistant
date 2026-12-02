@@ -1368,6 +1368,21 @@ void TransferFunctionTab::showSaveSnapshotDialog()
         }), true);
 }
 
+void TransferFunctionTab::clearDisplayedData()
+{
+    ++liveGeneration;
+    lastRequestedFrame.reset();
+    displayedFrame.reset();
+    displayedPoints.reset();
+    displayedSmoothing = -1;
+    graph.clearLive();
+    graph.clearMarkers();
+    graph.setClipWarning (false);
+    graph.setNotices ({});
+    pushOverlayTraces();
+    repaint();
+}
+
 void TransferFunctionTab::exportGraphPng()
 {
     auto chooser = std::make_shared<juce::FileChooser> ("graph.png",

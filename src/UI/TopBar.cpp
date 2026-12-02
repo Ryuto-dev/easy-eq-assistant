@@ -60,6 +60,15 @@ TopBar::TopBar (eeq::audio::AudioEngine& engineIn)
     };
     addAndMakeVisible (themeButton);
 
+    styleButton (rescanButton, {}, "ghost");
+    rescanButton.setButtonText (strings::rescanDevicesButton);
+    rescanButton.onClick = [this]
+    {
+        engine.rescanDevices (true);
+        rebuildAll();
+    };
+    addAndMakeVisible (rescanButton);
+
     rebuildAll();
 }
 
@@ -79,9 +88,33 @@ void TopBar::timerTick()
     applyMeter (engine.getMeasMeter(), measMeter);
     applyMeter (engine.getOutMeter(), outMeter);
 
-    // デバイスが開き直されたらコンボを更新する
-    if (engine.getDeviceGeneration() != lastGeneration)
+    // デバイスが開き直されたら、または接続機器一覧が変わったらコンボを更新する
+    if (engine.getDeviceGeneration() != lastGeneration
+        || (engine.getDeviceListGeneration() != lastListGeneration
+            && ! inputDeviceCombo.isPopupActive() && ! outputDeviceCombo.isPopupActive()))
         rebuildAll();
+
+    // 系統切替や自動操作で出力ルーティングが変わったら出力コンボを同期する
+    if (const auto mask = engine.getOutputRoutingMask(); mask != lastOutputMask && ! outCombo.isPopupActive())
+    {
+        lastOutputMask = mask;
+        const juce::ScopedValueSetter<bool> guard (updating, true);
+        if (engine.isOutputDual12() && outCombo.indexOfItemId (dual12ComboId) >= 0)
+        {
+            outCombo.setSelectedId (dual12ComboId, juce::dontSendNotification);
+        }
+        else if (mask != 0 && (mask & (mask - 1)) == 0)
+        {
+            int singleCh = 0;
+            while (((mask >> singleCh) & 1ull) == 0 && singleCh < 63)
+                ++singleCh;
+            outCombo.setSelectedId (comboIdForChannel (singleCh, false), juce::dontSendNotification);
+        }
+        else if (mask == 0)
+        {
+            outCombo.setSelectedId (comboIdForChannel (eeq::audio::AudioEngine::noChannel, false), juce::dontSendNotification);
+        }
+    }
 }
 
 void TopBar::paint (juce::Graphics& g)
@@ -129,6 +162,7 @@ void TopBar::resized()
     };
 
     devicesTitleArea = devices.removeFromTop (26);
+    rescanButton.setBounds (devicesTitleArea.removeFromRight (88).withSizeKeepingCentre (88, 24));
     devices.removeFromTop (8);
     row (devices, inputDeviceTitle, inputDeviceCombo);
     row (devices, outputDeviceTitle, outputDeviceCombo);
@@ -227,7 +261,12 @@ void TopBar::comboBoxChanged (juce::ComboBox* combo)
     }
     else if (combo == &outCombo)
     {
-        engine.setOutputChannel (channelForComboId (outCombo.getSelectedId(), false));
+        const auto id = outCombo.getSelectedId();
+        if (id == dual12ComboId)
+            engine.setOutputDual12();
+        else
+            engine.setOutputChannel (channelForComboId (id, false));
+        lastOutputMask = engine.getOutputRoutingMask();
         engine.saveSettings();
     }
 }
@@ -236,6 +275,7 @@ void TopBar::rebuildAll()
 {
     const juce::ScopedValueSetter<bool> guard (updating, true);
     lastGeneration = engine.getDeviceGeneration();
+    lastListGeneration = engine.getDeviceListGeneration();
 
     // デバイス（入力と出力は別々の一覧）
     fillDeviceCombo (inputDeviceCombo, engine.getAvailableDeviceNames (true), engine.getSelectedInputDeviceName());
@@ -253,6 +293,13 @@ void TopBar::rebuildAll()
 
     engine.getOpenedOutputChannels (indices, channelNames);
     rebuildChannelCombo (outCombo, false, indices, channelNames, engine.getOutputChannel());
+    if (indices.size() >= 2)
+    {
+        outCombo.addItem (strings::outputChannel12Both, dual12ComboId);
+        if (engine.isOutputDual12())
+            outCombo.setSelectedId (dual12ComboId, juce::dontSendNotification);
+    }
+    lastOutputMask = engine.getOutputRoutingMask();
 }
 
 void TopBar::fillDeviceCombo (juce::ComboBox& combo, const juce::StringArray& names, const juce::String& selectedName)

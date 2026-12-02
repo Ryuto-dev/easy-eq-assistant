@@ -6,16 +6,18 @@
 #include <BinaryData.h>
 #include <BuildInfo.h>
 
+#include <functional>
+#include <utility>
+
 namespace eeq::ui
 {
 
-// 起動スプラッシュ。メインウィンドウとオーディオデバイスの準備中だけ出し、最短 minimumMs で
-// フェードして自分を破棄する。バージョンとコミットを表示するのは、現場の不具合報告を
-// どのビルドで起きたかに結び付けるため（起動を遅らせる目的の演出はしない）
+// 起動スプラッシュ。起動直後に表示し、minimumMs（2秒）後にメインウィンドウを表に出してから
+// フェードアウトして破棄する。
 class SplashWindow final : public juce::Component, private juce::Timer
 {
 public:
-    static constexpr int minimumMs = 1400;
+    static constexpr int minimumMs = 2000;
 
     static void show()
     {
@@ -28,11 +30,24 @@ public:
         instance = splash;
     }
 
-    // メインウィンドウの準備ができたら呼ぶ。最短表示時間を過ぎていればフェードを始める
-    static void finish()
+    // メインウィンドウの準備ができたら呼ぶ。最短表示時間を過ぎてから onRevealMain を呼んでフェードアウトする
+    static void finish (std::function<void()> onRevealMain = {})
     {
         if (instance != nullptr)
+        {
+            instance->onReveal = std::move (onRevealMain);
             instance->readyToClose = true;
+        }
+        else if (onRevealMain)
+        {
+            onRevealMain();
+        }
+    }
+
+    static void closeImmediately()
+    {
+        if (instance != nullptr)
+            delete instance;
     }
 
 private:
@@ -56,9 +71,23 @@ private:
         const auto elapsed = (int) (juce::Time::getMillisecondCounter() - shownAt);
         phase = (float) elapsed / 1000.0f;
 
+        // 万一 finish() が呼ばれなくても残り続けない
+        if (elapsed > 15000)
+            readyToClose = true;
+
         if (readyToClose && elapsed >= minimumMs)
         {
-            alpha -= 0.08f;
+            if (! revealed)
+            {
+                revealed = true;
+                if (onReveal)
+                {
+                    auto cb = std::move (onReveal);
+                    cb();
+                }
+            }
+
+            alpha -= 0.06f;
             if (alpha <= 0.0f)
             {
                 stopTimer();
@@ -69,10 +98,6 @@ private:
             }
             setAlpha (alpha);
         }
-
-        // 万一 finish() が呼ばれなくても残り続けない
-        if (elapsed > 15000)
-            readyToClose = true;
 
         repaint();
     }
@@ -150,6 +175,8 @@ private:
     float phase = 0.0f;
     float alpha = 1.0f;
     bool readyToClose = false;
+    bool revealed = false;
+    std::function<void()> onReveal;
 };
 
 } // namespace eeq::ui

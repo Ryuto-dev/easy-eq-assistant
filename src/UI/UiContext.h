@@ -30,6 +30,9 @@ struct UiState
     std::atomic<uint32_t> eqVersion { 0 };           // ターゲット/予測カーブの更新カウンタ
     // Ref 遅延補償を一時的に 0 にする（ループバック校正中。往復遅延だけの系を測るため: issue #106）
     std::atomic<bool> suspendReferenceDelay { false };
+    // ゲイン設定の完了ラッチ（一度設定・確認したら、閾値付近の揺れで「1 準備」の✓をちらつかせない）
+    std::atomic<bool> gainConfigured { false };
+    std::atomic<float> smoothedMeasPeakDb { -100.0f };
 
     // 以下はメッセージスレッドだけから触る
     int smoothingDenom = 6;                          // 測定パネルのスムージング

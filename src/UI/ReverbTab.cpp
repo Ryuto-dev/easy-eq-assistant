@@ -303,8 +303,16 @@ void ReverbTab::drawTable (juce::Graphics& g, juce::Rectangle<int> area)
             {
                 case 0: value = bandName (b.centreHz); colour = selected ? accent : dim; break;
                 case 1: value = seconds (b.edt); break;
-                case 2: value = seconds (b.t20); break;
-                case 3: value = seconds (b.t30); break;
+                case 2:
+                    value = seconds (b.t20);
+                    if (b.t20 > 0.0 && b.r2T20 > 0.0 && b.r2T20 < 0.95)
+                        colour = theme::get (theme::ColourId::warn);
+                    break;
+                case 3:
+                    value = seconds (b.t30);
+                    if (b.t30 > 0.0 && b.r2T30 > 0.0 && b.r2T30 < 0.95)
+                        colour = theme::get (theme::ColourId::warn);
+                    break;
                 case 4: value = clarity (b, b.c50, false); break;
                 case 5: value = clarity (b, b.c80, false); break;
                 case 6: value = clarity (b, b.d50, true); break;

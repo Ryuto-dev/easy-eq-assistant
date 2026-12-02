@@ -294,3 +294,58 @@ TEST (SweepAnalysis, LateReflectionIsNotTruncatedFromC80)
     ASSERT_TRUE (band.hasClarity);
     EXPECT_LT (band.c80, 10.0); // 0.7² = 0.49 が後期にあるので C80 ≈ 3 dB 程度になるはず（60 dB にならない）
 }
+
+TEST (SweepAnalysis, DoublePeakDirectSoundKeepsBroadbandRtStable)
+{
+    const double fs = 48000.0;
+    const int n = (int) (fs * 2.5);
+    auto runDoublePeak = [&] (float firstAmp, float secondAmp)
+    {
+        std::mt19937 rng (123);
+        std::normal_distribution<float> gauss (0.0f, 1.0f);
+        std::vector<float> ir ((size_t) n, 0.0f);
+        const int p1 = 2635;
+        const int p2 = 2662; // 0.56 ms 離れた 2 峰（本日の実測と同条件）
+        ir[(size_t) p1] = firstAmp;
+        ir[(size_t) p2] = secondAmp;
+        const double decay = std::log (1000.0) / 0.5;
+        for (int i = p2 + 120; i < (int) (fs * 1.5); ++i)
+            ir[(size_t) i] = 0.025f * gauss (rng) * (float) std::exp (-decay * (double) (i - p1) / fs);
+        // 末尾 1.5..2.5 s は極小雑音床
+        for (int i = (int) (fs * 1.5); i < n; ++i)
+            ir[(size_t) i] = 1.0e-5f * gauss (rng);
+
+        const int peakSearchEnd = 3000;
+        return eeq::dsp::sweepdetail::analyseBand (ir, peakSearchEnd, (int) (fs * 1.6), (int) (fs * 2.3), fs, 0.0);
+    };
+
+    const auto bandA = runDoublePeak (1.0f, 0.96f); // 前峰が最大
+    const auto bandB = runDoublePeak (0.96f, 1.0f); // 後峰が最大
+    ASSERT_GT (bandA.t20, 0.0);
+    ASSERT_GT (bandB.t20, 0.0);
+    EXPECT_NEAR (bandA.t20, bandB.t20, bandA.t20 * 0.05);
+    ASSERT_TRUE (bandA.hasClarity && bandB.hasClarity);
+    EXPECT_NEAR (bandA.c80, bandB.c80, 1.0);
+}
+
+TEST (SweepAnalysis, ModerateSnrLundebyTailReducesTruncationBias)
+{
+    const double fs = 48000.0;
+    const double rt = 0.6;
+    // S/N ≈ 40 dB 相当の中程度雑音（打ち切り崖のバイアスが出やすい条件）
+    const auto room = makeRoom (fs, 5.0, rt, 0.004f, 0.04f);
+
+    eeq::dsp::SweepImpulse impulse;
+    ASSERT_TRUE (eeq::dsp::deconvolveSweep (room.ref, room.meas, fs, impulse));
+    const auto reverb = eeq::dsp::analyseReverb (impulse);
+    ASSERT_GE (reverb.bands.size(), 8u);
+
+    for (const auto& band : reverb.bands)
+    {
+        if (band.centreHz < 250.0)
+            continue;
+        SCOPED_TRACE (band.centreHz);
+        if (band.t20 > 0.0)
+            EXPECT_NEAR (band.t20, rt, rt * 0.15);
+    }
+}

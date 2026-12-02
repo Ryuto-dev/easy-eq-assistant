@@ -21,6 +21,9 @@ public:
     /** いずれかの設定が変わったときに呼ばれる */
     std::function<void()> onSettingsChanged;
 
+    /** 表示中測定データの一括リセット要求 */
+    std::function<void()> onResetAllDataRequested;
+
     int getFftSize() const noexcept;
     juce::dsp::WindowingFunction<float>::WindowingMethod getWindowMethod() const noexcept;
     eeq::dsp::AveragingConfig getAveragingConfig() const noexcept;
@@ -59,6 +62,7 @@ private:
     juce::Label titleLabel, fftLabel, windowLabel, avgModeLabel, avgCountLabel, smoothingLabel, resolutionLabel;
     juce::ComboBox fftCombo, windowCombo, avgModeCombo, smoothingCombo, avgCountCombo, resolutionCombo;
     juce::Label averagesDisplay;
+    juce::TextButton resetAllButton;
 };
 
 } // namespace eeq::ui
