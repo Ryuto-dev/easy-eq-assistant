@@ -48,6 +48,26 @@ ReverbTab::ReverbTab (UiContext& context, SweepSession& session) : ctx (context)
     styleCombo (lengthCombo);
     addAndMakeVisible (lengthCombo);
 
+    // 残響テールの待ち時間（W7-3）。大ホール（RT60 > 2 s）でも雑音区間に残響が残らないようにする
+    tailLabel.setText (juce::String (u8"残響テール"), juce::dontSendNotification);
+    styleLabel (tailLabel, 13.0f, true);
+    addAndMakeVisible (tailLabel);
+
+    tailCombo.addItem (u8"2 s（標準）", 2);
+    tailCombo.addItem (u8"4 s（中ホール）", 4);
+    tailCombo.addItem (u8"6 s（大ホール）", 6);
+    {
+        const auto current = juce::roundToInt (sweep.tailSeconds);
+        tailCombo.setSelectedId (current >= 5 ? 6 : (current >= 3 ? 4 : 2), juce::dontSendNotification);
+    }
+    styleCombo (tailCombo);
+    tailCombo.onChange = [this]
+    {
+        sweep.setTailSeconds ((double) tailCombo.getSelectedId());
+        eeq::log::write ("reverb: tail seconds = " + juce::String (sweep.tailSeconds, 1));
+    };
+    addAndMakeVisible (tailCombo);
+
     styleButton (measureButton, {}, "primary");
     measureButton.setButtonText (strings::reverbMeasureButton);
     measureButton.onClick = [this]
@@ -443,7 +463,7 @@ void ReverbTab::resized()
     cardRects.clear();
 
     // 上: 測り方と操作
-    auto top = bounds.removeFromTop (128);
+    auto top = bounds.removeFromTop (168);
     cardRects.push_back (top);
     bounds.removeFromTop (14);
     auto inner = top.reduced (16, 12);
@@ -456,11 +476,16 @@ void ReverbTab::resized()
     row.removeFromRight (8);
     lengthCombo.setBounds (row.removeFromRight (90).withSizeKeepingCentre (90, 30));
     lengthLabel.setBounds (row);
-    controls.removeFromTop (8);
+    controls.removeFromTop (6);
+    auto tailRow = controls.removeFromTop (30);
+    tailCombo.setBounds (tailRow.removeFromRight (juce::jmin (170, tailRow.getWidth() / 2))
+                             .withSizeKeepingCentre (juce::jmin (170, tailRow.getWidth() / 2), 28));
+    tailLabel.setBounds (tailRow);
+    controls.removeFromTop (6);
     auto pointRow = controls.removeFromTop (30);
     pointCombo.setBounds (pointRow.removeFromRight (juce::jmin (190, pointRow.getWidth() / 2)).withSizeKeepingCentre (juce::jmin (190, pointRow.getWidth() / 2), 28));
     pointLabel.setBounds (pointRow);
-    controls.removeFromTop (8);
+    controls.removeFromTop (6);
     statusLabel.setBounds (controls.removeFromTop (24));
 
     // 下: 左に表、右に減衰曲線（狭いときは縦に並べる）

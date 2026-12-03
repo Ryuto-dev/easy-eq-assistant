@@ -7,6 +7,13 @@
 namespace eeq::dsp
 {
 
+// 既に掛かっている EQ（existingBands）の扱い（Issue #164 / W7-4）。
+// - ignore: 従来どおり、既存 EQ を考慮せず測定カーブをそのまま補正する
+// - appendDelta: 既存 EQ 込みの測定カーブに対して、追加・微調整するバンドだけを提案する
+// - reoptimizeFromRaw: 測定カーブから既存 EQ の応答を差し引いて素の特性を復元し、
+//   全体を新しく再最適化する（提案される bands は既存 EQ を置き換える前提）
+enum class ExistingEqMode { ignore, appendDelta, reoptimizeFromRaw };
+
 // 補正EQ案の計算への入力（仕様 4.1 / 4.2 / 4.3）。
 // カーブは測定・ターゲットともに同じ周波数グリッド（対数グリッド推奨）でそろえて渡す。
 struct EQProposalInput
@@ -34,6 +41,10 @@ struct EQProposalInput
     bool autoLevelAlign = true;
     double levelOffsetDb = 0.0;
     double boostScale = 1.0;        // ブースト時のゲイン係数（1パス収束のため既定 1.0、狭い谷は別途除外）
+
+    // 既に掛かっている EQ（卓・プロセッサーの設定）。既定は空 = 従来どおり（後方互換）。
+    std::vector<peq::Band> existingBands;
+    ExistingEqMode existingEqMode = ExistingEqMode::ignore;
 };
 
 // 補正EQ案の計算結果。
@@ -45,6 +56,9 @@ struct EQProposalResult
     double appliedLevelOffsetDb = 0.0; // ターゲットに足したレベル（自動なら推定値、手動なら入力値）
     int iterations = 0;
     bool converged = false;
+    // reoptimizeFromRaw 時に復元した素のスピーカー特性（入力グリッドと同じ長さ）。
+    // ignore 時は空、appendDelta 時は入力の measuredDb と同等。
+    std::vector<double> rawEstimatedDb;
 };
 
 /** 反復法で補正EQ案を作る（仕様 4.2）。純粋関数。 */

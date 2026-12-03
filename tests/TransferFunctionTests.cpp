@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include "DSP/TransferFunctionAccumulator.h"
+#include "UI/TransferFunctionTab.h"
+#include "UI/UiContext.h"
 
 #include <cmath>
 #include <limits>
@@ -205,4 +207,90 @@ TEST (TransferFunctionAccumulator, CoherenceIsUndefinedWithSingleAverage)
     mean /= (double) frame.coherence.size();
     EXPECT_GT (mean, 0.0);
     EXPECT_LT (mean, 0.6);
+}
+
+// A-14: ピンクノイズ測定で厳しすぎる既定 0.8 を 0.5 に緩和（0.3, 0.4 も選べる）
+TEST (TransferFunctionTab, DefaultCoherenceThresholdIsRelaxedToHalf)
+{
+    EXPECT_FLOAT_EQ (eeq::ui::tfDefaultCoherenceThreshold, 0.5f);
+    EXPECT_EQ (eeq::ui::tfDefaultCoherenceThresholdId, 3); // 0.3, 0.4, 0.5 -> id 1, 2, 3
+}
+
+// A-14: 異クロック集約デバイス（入力≠出力かつ内部 Ref）とデュアル出力の注意判定
+TEST (TransferFunctionTab, NoticeFlagsDetectCrossClockAggregateAndDualOutput)
+{
+    // 入力と出力が別デバイス・内部参照 → 異クロック集約として注意
+    const auto crossClock = eeq::ui::transferFunctionNoticeFlags (true, true, 1);
+    EXPECT_TRUE (crossClock.crossClockAggregate);
+    EXPECT_FALSE (crossClock.dualOutput);
+
+    // 外部参照なら Ref をアプリが作らないので注意しない
+    const auto externalRef = eeq::ui::transferFunctionNoticeFlags (true, false, 1);
+    EXPECT_FALSE (externalRef.crossClockAggregate);
+    EXPECT_FALSE (externalRef.dualOutput);
+
+    // 同一デバイス（内部参照）は注意しない
+    const auto sameDevice = eeq::ui::transferFunctionNoticeFlags (false, true, 1);
+    EXPECT_FALSE (sameDevice.crossClockAggregate);
+    EXPECT_FALSE (sameDevice.dualOutput);
+
+    // 2 系統以上の出力はデュアル出力として注意（異クロックとは独立）
+    const auto dual = eeq::ui::transferFunctionNoticeFlags (false, true, 2);
+    EXPECT_FALSE (dual.crossClockAggregate);
+    EXPECT_TRUE (dual.dualOutput);
+
+    const auto quad = eeq::ui::transferFunctionNoticeFlags (false, false, 4);
+    EXPECT_FALSE (quad.crossClockAggregate);
+    EXPECT_TRUE (quad.dualOutput);
+
+    // 1 系統のみはデュアル出力ではない
+    EXPECT_FALSE (eeq::ui::transferFunctionNoticeFlags (false, false, 1).dualOutput);
+}
+
+// H-2: 振幅（補正済み）の点列に完全な生位相を合成しても、振幅・コヒーレンス・有効点数は
+// 元のまま残り、位相だけが生位相側に差し替わること
+TEST (TransferFunction, MergeMagnitudeWithRawPhaseReplacesOnlyPhase)
+{
+    std::vector<eeq::dsp::GridPoint> magPoints (3);
+    std::vector<eeq::dsp::GridPoint> rawPhasePoints (3);
+
+    const double magDb[3] = { -6.0, 0.0, 3.0 };
+    const float magPhase[3] = { 10.0f, -20.0f, 30.0f };
+    const float rawPhase[3] = { -90.0f, 45.0f, 180.0f };
+
+    for (size_t i = 0; i < 3; ++i)
+    {
+        magPoints[i].freq = 100.0 * std::pow (2.0, (double) i);
+        magPoints[i].count = 4;
+        magPoints[i].coherence = 0.9f;
+        magPoints[i].magnitudeDb = (float) magDb[i];
+        magPoints[i].phaseDeg = magPhase[i];
+        magPoints[i].h = std::polar (std::pow (10.0, magDb[i] / 20.0),
+                                     (double) magPhase[i] * juce::MathConstants<double>::pi / 180.0);
+
+        rawPhasePoints[i].freq = magPoints[i].freq;
+        rawPhasePoints[i].count = 4;
+        rawPhasePoints[i].phaseDeg = rawPhase[i];
+    }
+
+    const auto merged = eeq::ui::mergeMagnitudeWithRawPhase (magPoints, rawPhasePoints);
+
+    ASSERT_EQ (merged.size(), magPoints.size());
+
+    for (size_t i = 0; i < merged.size(); ++i)
+    {
+        // 振幅・コヒーレンス・有効点数は補正済みの値のまま
+        EXPECT_FLOAT_EQ (merged[i].magnitudeDb, magPoints[i].magnitudeDb);
+        EXPECT_FLOAT_EQ (merged[i].coherence, magPoints[i].coherence);
+        EXPECT_EQ (merged[i].count, magPoints[i].count);
+        EXPECT_DOUBLE_EQ (merged[i].freq, magPoints[i].freq);
+
+        // 位相だけ生位相に差し替わる
+        EXPECT_NEAR (merged[i].phaseDeg, rawPhase[i], 1.0e-4f);
+
+        // 複素 H も同じ振幅・差し替えた位相から再構成される
+        EXPECT_NEAR (std::abs (merged[i].h), std::pow (10.0, magDb[i] / 20.0), 1.0e-9);
+        EXPECT_NEAR (std::arg (merged[i].h) * 180.0 / juce::MathConstants<double>::pi,
+                     (double) rawPhase[i], 1.0e-4);
+    }
 }

@@ -2,12 +2,15 @@
 
 #include "../Audio/AudioEngine.h"
 #include "../Core/Log.h"
+#include "../DSP/DelayEstimator.h"
 #include "../DSP/SweepAnalysis.h"
 #include "../DSP/SweepGenerator.h"
 
 #include "Core/JuceModules.h"
 
 #include <atomic>
+#include <cmath>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -57,6 +60,11 @@ public:
     {
         using Source = eeq::audio::AudioEngine::ExcitationSource;
         const auto isSweep = engine.getExcitationSource() == Source::sweep;
+        // 実際にオーディオスレッドでスイープへ切り替わり、再生を開始した世代（A-5 / W6-3）。
+        // ピンクノイズ停止のフェードアウト中は applied がまだ pinkNoise のままで、audible でも
+        // sweep ではないので、ここを見ないとスイープ開始と誤認してしまう
+        const auto appliedIsSweep = engine.getAppliedExcitationSource() == Source::sweep;
+        const auto sweepGeneration = engine.getSweepStartGeneration();
         const auto audible = engine.isExcitationAudible();
 
         // スイープ再生中や残響待ち・解析中は狭帯域の群遅延がドリフト観測を汚染するため一時停止する
@@ -75,8 +83,9 @@ public:
             case Phase::idle:
             case Phase::done:
             case Phase::failed:
-                if (isSweep && audible)
+                if (appliedIsSweep && audible && sweepGeneration != lastSweepGeneration)
                 {
+                    lastSweepGeneration = sweepGeneration;
                     phase = Phase::playing;
                     sweepSamples = engine.getExcitationLengthSamples();
                     eeq::log::write ("sweep measurement: started (" + juce::String (sweepSamples) + " samples)");
@@ -130,6 +139,10 @@ public:
     juce::String getFailureText() const { return failureText; }
     bool isShowingResult() const noexcept { return heldPublished; }
 
+    /** スイープ解析で直接音ピーク（サブサンプル補間済み・サンプル単位）が確定したときに呼ばれる。
+        遅延の自動適用などに使う（メッセージスレッドで呼ばれる） */
+    std::function<void (double peakSamples)> onSweepDelayDetected;
+
     /** 表示中のスイープ・残響結果を一括クリアする（保存済み会場データには触れない） */
     void clearResult()
     {
@@ -157,6 +170,15 @@ public:
     }
 
     double tailSeconds = 2.0; // 鳴り終わってから残響を待つ時間（大きいホールでも 2 秒あれば 60 dB 落ちる）
+
+    /** 残響を待つ時間（秒）を設定する（W7-3）。取り込み容量と上限（10 秒）に収まる範囲へクランプする */
+    void setTailSeconds (double sec)
+    {
+        const auto rate = juce::jmax (1.0, engine.getCurrentSampleRate());
+        const auto capacitySeconds = (double) eeq::dsp::MeasurementEngine::captureCapacity / rate;
+        const auto maxTail = juce::jlimit (1.0, 10.0, capacitySeconds - 1.0);
+        tailSeconds = std::isfinite (sec) ? juce::jlimit (1.0, maxTail, sec) : 2.0;
+    }
 
 private:
     struct Output
@@ -204,8 +226,10 @@ private:
                 out.error = juce::String (u8"インパルス応答を求められませんでした");
             else
             {
+                // 参照遅延が未設定（0）でも、デコンボリューションで求めた直接音ピークを切り出し位置に使う（W5-3）
+                const auto frameDelay = refDelay > 0 ? refDelay : out.impulse->peakIndex;
                 out.frame = std::make_shared<eeq::dsp::SpectrumFrame>();
-                eeq::dsp::frameFromSweep (*out.impulse, fftSize, refDelay, *out.frame);
+                eeq::dsp::frameFromSweep (*out.impulse, fftSize, frameDelay, *out.frame);
                 out.reverb = std::make_shared<eeq::dsp::ReverbResult> (eeq::dsp::analyseReverb (*out.impulse));
             }
 
@@ -242,6 +266,15 @@ private:
         heldPublished = true;
         phase = Phase::done;
 
+        // 直接音ピーク（サブサンプル補間済み）を通知する（W5-3: 遅延の自動適用に使う）
+        if (onSweepDelayDetected != nullptr && impulse->ir.size() >= 3)
+        {
+            const auto peakPosition = (double) impulse->peakIndex
+                                      + eeq::dsp::subsamplePeakOffset (impulse->ir.data(), (int) impulse->ir.size(),
+                                                                       impulse->peakIndex);
+            onSweepDelayDetected (peakPosition);
+        }
+
         juce::String summary;
         double minDr = 999.0;
         for (const auto& band : reverb->bands)
@@ -267,6 +300,7 @@ private:
     int sweepSamples = 0, stoppedTicks = 0, resultVersion = 0;
     juce::uint32 tailUntilMs = 0;
     bool heldPublished = false;
+    std::uint64_t lastSweepGeneration = 0;
     juce::Time resultTime;
     juce::String failureText;
 

@@ -147,7 +147,11 @@ bool tooClose (const std::vector<peq::Band>& bands, double freq, double minSpaci
 }
 } // namespace
 
-EQProposalResult proposeEQ (const EQProposalInput& input)
+namespace
+{
+// 既存 EQ を考慮しない基本の反復最適化。公開 API の proposeEQ が
+// existingBands / existingEqMode に応じて入力を作り替えてから呼ぶ。
+EQProposalResult proposeEQCore (const EQProposalInput& input)
 {
     EQProposalResult result;
     const auto n = (int) input.frequency.size();
@@ -285,7 +289,8 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
         for (int i = 0; i < n; ++i)
         {
             points[(size_t) i].freq = input.frequency[(size_t) i];
-            points[(size_t) i].error = result.residualDb[(size_t) i];
+            // weight == 0 の帯域は「補正対象外（誤差 0）」として渡し、Q 推定を歪めない（H-3）
+            points[(size_t) i].error = (weightAt (i) > 0.0) ? result.residualDb[(size_t) i] : 0.0;
         }
 
         const auto shape = estimateBumpShape (points, best);
@@ -482,6 +487,49 @@ EQProposalResult proposeEQ (const EQProposalInput& input)
     // 最終状態で収束判定
     if (maxResidualInRange() <= input.residualToleranceDb)
         result.converged = true;
+
+    return result;
+}
+
+} // namespace
+
+EQProposalResult proposeEQ (const EQProposalInput& input)
+{
+    const auto n = input.frequency.size();
+    const auto hasExisting = ! input.existingBands.empty()
+                          && input.measuredDb.size() == n
+                          && input.targetDb.size() == n;
+
+    if (input.existingEqMode == ExistingEqMode::reoptimizeFromRaw && hasExisting)
+    {
+        // 既存 EQ の振幅特性をグリッド上で求め、測定から差し引いて素の特性を復元する
+        peq::Cascade existing;
+        existing.setBands (input.existingBands, input.sampleRate);
+
+        std::vector<double> rawDb (n, 0.0);
+
+        for (size_t i = 0; i < n; ++i)
+            rawDb[i] = input.measuredDb[i] - existing.magnitudeDbAt (input.frequency[i], input.sampleRate);
+
+        // 素の特性を「測定」として既存 EQ 抜きで最適化する
+        auto effective = input;
+        effective.measuredDb = rawDb;
+        effective.existingBands.clear();
+        effective.existingEqMode = ExistingEqMode::ignore;
+
+        auto result = proposeEQCore (effective);
+        result.rawEstimatedDb = std::move (rawDb);
+        return result;
+    }
+
+    auto result = proposeEQCore (input);
+
+    if (input.existingEqMode == ExistingEqMode::appendDelta && hasExisting)
+    {
+        // 測定カーブは既に existingBands 込みなので、そのまま差分バンドを提案すればよい。
+        // 素特性は利用側が表示ベースラインとして使えるよう、入力をそのまま返す
+        result.rawEstimatedDb = input.measuredDb;
+    }
 
     return result;
 }

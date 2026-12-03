@@ -15,6 +15,29 @@
 namespace eeq::ui
 {
 
+/** 伝達関数タブが非モーダル注意文を出す条件（タイマーとテストで共有する純粋ヘルパー: A-14）。
+    - 異クロック集約デバイス: 入力と出力が別デバイス、かつ内部参照（Ref をアプリが生成）
+    - デュアル出力: 2 系統以上の出力chを同時に開いている */
+struct TransferFunctionNoticeFlags
+{
+    bool crossClockAggregate = false;
+    bool dualOutput = false;
+};
+
+[[nodiscard]] inline TransferFunctionNoticeFlags transferFunctionNoticeFlags (bool differentInputOutputDevices,
+                                                                              bool internalRef,
+                                                                              int outputChannelCount) noexcept
+{
+    TransferFunctionNoticeFlags flags;
+    flags.crossClockAggregate = differentInputOutputDevices && internalRef;
+    flags.dualOutput = outputChannelCount >= 2;
+    return flags;
+}
+
+/** コヒーレンスしきい値の既定（0.5。A-14）。コンボ id も 0.5 を指す 3 にする */
+inline constexpr float tfDefaultCoherenceThreshold = 0.5f;
+inline constexpr int tfDefaultCoherenceThresholdId = 3;
+
 // 「伝達関数」タブ（仕様 5.1 上段メイン表示）。
 // 振幅・位相・コヒーレンスのグラフに、スナップショット・ターゲット・EQ予測・差分を重ねる。
 // スナップショット（トレース）管理: 表示切替・色・名前・順序・dB/遅延オフセット・平滑化・位相表示・
@@ -120,10 +143,14 @@ private:
     std::uint64_t liveGeneration = 0;
     std::uint64_t requestedCorrectionGeneration = 0;
     bool requestedCorrectionEnabled = false;
+    bool requestedBypassPhaseCorrections = false;
     int requestedSmoothing = -1;
     double liveViewMin = 0.0, liveViewMax = 0.0;
     int livePlotWidth = 0;
     double requestedDelaySamples = 0.0;
+
+    // M-4: 内部参照の発振開始直後のフェードイン中に Ref 無音警告を出さないための継続カウンタ
+    int refSilentTicks = 0;
 
     // ---- 重ね描きの平滑化（ワーカー）。鍵が変わったときだけ再計算する（issue #130）----
     std::unique_ptr<OverlaySmoothingWorker> overlaySmoothingWorker;

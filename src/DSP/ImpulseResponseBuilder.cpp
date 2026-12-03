@@ -170,13 +170,29 @@ ImpulseResponse buildImpulseResponse (const SpectrumFrame& frame, const ImpulseR
     if (relPeak > 0.5 * (double) n)
         relPeak -= (double) n;
 
-    // 表示波形は従来どおり embedded の整数部だけ循環シフトした位置に置く
-    // （DelayIrTab は out.samples を 0..n-1 で描画する）。
-    const auto shift = (int) (((long long) std::llround (intDelay) % n + n) % n);
-    out.samples.resize ((size_t) n);
+    // 表示波形は embedded の整数部だけ線形シフトした位置に置く（DelayIrTab は out.samples を
+    // 0..n-1 で描画する）。循環シフトにすると、長い窓に含まれる後期残響（末尾側）が先頭へ
+    // 折り返り、物理音の存在しない 5.8 ms 付近に偽ピークが立つ（A-3 / W6-2）。
+    // 末尾からはみ出す分は捨て、負の相対時間（プリリンギング）は先頭前へは折り返さない。
+    const auto intShift = std::llround (intDelay);
+    const auto preGuard = n / 16;
+    out.samples.assign ((size_t) n, 0.0f);
 
-    for (int i = 0; i < n; ++i)
-        out.samples[(size_t) ((i + shift) % n)] = buffer[(size_t) i];
+    for (int i = 0; i < n - preGuard; ++i)
+    {
+        const auto dest = intShift + (long long) i;
+
+        if (dest >= 0 && dest < (long long) n)
+            out.samples[(size_t) dest] = buffer[(size_t) i];
+    }
+
+    for (int i = n - preGuard; i < n; ++i)
+    {
+        const auto dest = intShift - (long long) (n - i);
+
+        if (dest >= 0 && dest < (long long) n)
+            out.samples[(size_t) dest] = buffer[(size_t) i];
+    }
 
     out.peakTimeSamples = relPeak + intDelay;
     out.peakValue = buffer[(size_t) peakIndex];

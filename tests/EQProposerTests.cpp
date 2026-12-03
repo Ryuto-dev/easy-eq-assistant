@@ -2,6 +2,7 @@
 
 #include "DSP/EQProposer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -393,4 +394,137 @@ TEST (EQProposer, SinglePassProposalLeavesNoLargeFollowupCorrection)
     const auto pass2 = eeq::dsp::proposeEQ (pass2Input);
     EXPECT_TRUE (pass2.converged);
     EXPECT_TRUE (pass2.bands.empty());
+}
+
+// H-3: weight == 0 の隣接帯域に同じ符号の大きな残差があっても、そこを「誤差 0」として扱うので
+// 狭い谷の半値幅推定（Q 推定）が広がらず、不要なブーストバンドを生成しないこと。
+// 修正前は weight=0 帯域まで half-gain の内側が延びて帯域幅を 0.25 oct 超と誤判定し、
+// キャンセレーションの谷に +6 dB のブーストバンドを 1 本作っていた。
+TEST (EQProposer, WeightZeroNeighboursDoNotSpawnSpuriousBoostBand)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+    auto input = makeInput (grid, measureCascade ({ bell (1000.0, -12.0, 12.0) }, grid));
+
+    for (size_t i = 0; i < grid.size(); ++i)
+    {
+        const auto f = grid[i];
+
+        // 中心の谷を挟んだ両側の低コヒーレンス帯域。同じ符号（正の残差）の大きな値を置く
+        if ((f >= 850.0 && f <= 950.0) || (f >= 1080.0 && f <= 1200.0))
+        {
+            input.weight[i] = 0.0;
+            input.measuredDb[i] = -12.0;
+        }
+    }
+
+    input.allowValleyBoost = false;
+    const auto result = eeq::dsp::proposeEQ (input);
+
+    EXPECT_TRUE (result.bands.empty());
+    EXPECT_TRUE (result.converged);
+}
+
+// W7-4 / Issue #164: 測定から既存 EQ の応答を差し引いて素特性を復元し、
+// 既存 EQ を外して全体を再最適化する。復元した素特性は元の素特性と一致し、
+// 既存 EQ 込みの測定をそのまま補正するより少ないバンドで目標へ収束すること。
+TEST (EQProposer, ReoptimizeFromRawRecoversRawResponseAndConverges)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+
+    const std::vector<eeq::dsp::peq::Band> rawBands { bell (120.0, 5.0, 2.0), bell (3000.0, -6.0, 2.0) };
+    const std::vector<eeq::dsp::peq::Band> existingBands { bell (800.0, 6.0, 3.0) };
+
+    const auto rawDb = measureCascade (rawBands, grid);
+    auto measuredBands = rawBands;
+    measuredBands.insert (measuredBands.end(), existingBands.begin(), existingBands.end());
+    const auto measuredDb = measureCascade (measuredBands, grid);
+
+    auto input = makeInput (grid, measuredDb);
+    input.existingBands = existingBands;
+    input.existingEqMode = eeq::dsp::ExistingEqMode::reoptimizeFromRaw;
+
+    const auto result = eeq::dsp::proposeEQ (input);
+
+    ASSERT_EQ (result.rawEstimatedDb.size(), grid.size());
+
+    for (size_t i = 0; i < grid.size(); ++i)
+        EXPECT_NEAR (result.rawEstimatedDb[i], rawDb[i], 1.0e-9);
+
+    EXPECT_TRUE (result.converged);
+
+    // 復元した素特性に対する直接の最適化と一致する
+    const auto reference = eeq::dsp::proposeEQ (makeInput (grid, rawDb));
+    ASSERT_EQ (result.bands.size(), reference.bands.size());
+
+    for (size_t i = 0; i < result.bands.size(); ++i)
+    {
+        EXPECT_NEAR (result.bands[i].frequency, reference.bands[i].frequency, 1.0e-6);
+        EXPECT_NEAR (result.bands[i].gainDb, reference.bands[i].gainDb, 1.0e-6);
+        EXPECT_NEAR (result.bands[i].q, reference.bands[i].q, 1.0e-6);
+    }
+
+    // 既存 EQ 込みの測定をそのまま補正すると、既存ピークの分だけ余計なバンドが要る
+    auto ignoreInput = makeInput (grid, measuredDb);
+    const auto ignoreResult = eeq::dsp::proposeEQ (ignoreInput);
+    EXPECT_GT (ignoreResult.bands.size(), result.bands.size());
+
+    // バンド数を絞ると、素特性を復元した方が目標へよく収束する
+    auto limited = input;
+    limited.maxBands = 2;
+    auto limitedIgnore = ignoreInput;
+    limitedIgnore.maxBands = 2;
+
+    const auto reoptimizedLimited = eeq::dsp::proposeEQ (limited);
+    const auto ignoredLimited = eeq::dsp::proposeEQ (limitedIgnore);
+
+    auto maxResidual = [] (const eeq::dsp::EQProposalResult& proposal)
+    {
+        double maxAbs = 0.0;
+
+        for (const auto value : proposal.residualDb)
+            maxAbs = std::max (maxAbs, std::abs (value));
+
+        return maxAbs;
+    };
+
+    EXPECT_TRUE (reoptimizedLimited.converged);
+    EXPECT_LT (maxResidual (reoptimizedLimited), maxResidual (ignoredLimited));
+}
+
+// W7-4 / Issue #164: 既存 EQ を維持したまま、既存込みの測定残差を埋める追加バンドを提案する。
+TEST (EQProposer, AppendDeltaAddsCorrectionWhileKeepingMeasuredBaseline)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+    const std::vector<eeq::dsp::peq::Band> existingBands { bell (1000.0, 6.0, 3.0) };
+    const auto measuredDb = measureCascade (existingBands, grid);
+
+    auto input = makeInput (grid, measuredDb);
+    input.existingBands = existingBands;
+    input.existingEqMode = eeq::dsp::ExistingEqMode::appendDelta;
+
+    const auto result = eeq::dsp::proposeEQ (input);
+
+    // 素特性は入力の測定カーブと同等（appendDelta は既存込みの測定を基準にする）
+    ASSERT_EQ (result.rawEstimatedDb.size(), measuredDb.size());
+
+    for (size_t i = 0; i < measuredDb.size(); ++i)
+        EXPECT_NEAR (result.rawEstimatedDb[i], measuredDb[i], 1.0e-12);
+
+    // 既存 +6 dB ピークを打ち消すカットが提案される
+    ASSERT_FALSE (result.bands.empty());
+
+    bool hasCounterCut = false;
+
+    for (const auto& band : result.bands)
+        if (band.gainDb < -4.0 && std::abs (band.frequency - 1000.0) < 150.0)
+            hasCounterCut = true;
+
+    EXPECT_TRUE (hasCounterCut);
+
+    // 予測は既存込みの測定 + 追加バンドでフラットへ戻る
+    const auto index = (size_t) (std::min_element (grid.begin(), grid.end(),
+                                                   [] (double a, double b)
+                                                   { return std::abs (a - 1000.0) < std::abs (b - 1000.0); })
+                                  - grid.begin());
+    EXPECT_NEAR (result.predictedDb[index], 0.0, 0.5);
 }

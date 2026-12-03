@@ -27,6 +27,27 @@ constexpr const char* settingsFloorCentersKey = "splNoiseFloorCenters";
 const juce::String calibrationSoundStartText { u8"校正音を出す" };
 const juce::String calibrationSoundStopText { u8"校正音を止める" };
 
+// 時定数コンボの ID と解析器の enum の対応（ID は保存設定と互換維持: W7-1）
+eeq::dsp::RtaSplAnalyzer::TimeConstant timeConstantForId (int id) noexcept
+{
+    using TC = eeq::dsp::RtaSplAnalyzer::TimeConstant;
+
+    switch (id)
+    {
+        case 1: return TC::fast;
+        case 2: return TC::slow;
+        case 3: return TC::medium;
+        case 4: return TC::avg2s;
+        case 5: return TC::avg3s;
+        case 6: return TC::avg5s;
+        case 7: return TC::avg10s;
+        case 8: return TC::avg30s;
+        default: break;
+    }
+
+    return TC::medium;
+}
+
 juce::StringArray makeAvgTimeItems()
 {
     return { "0.2 s", "0.5 s", "1 s", "2 s", "5 s", "10 s", "30 s" };
@@ -127,9 +148,14 @@ RtaSplTab::RtaSplTab (UiContext& context)
     styleCombo (weightingCombo);
     rightContent.addAndMakeVisible (weightingCombo);
 
-    timeConstantCombo.addItem (strings::splMedium, 3);
     timeConstantCombo.addItem (strings::splFast, 1);
     timeConstantCombo.addItem (strings::splSlow, 2);
+    timeConstantCombo.addItem (strings::splMedium, 3);
+    timeConstantCombo.addItem ("2 s", 4);
+    timeConstantCombo.addItem ("3 s", 5);
+    timeConstantCombo.addItem ("5 s", 6);
+    timeConstantCombo.addItem ("10 s", 7);
+    timeConstantCombo.addItem ("30 s", 8);
     timeConstantCombo.setSelectedId (3, juce::dontSendNotification);
     styleCombo (timeConstantCombo);
     rightContent.addAndMakeVisible (timeConstantCombo);
@@ -187,6 +213,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
         if (ctx.engine.isNoiseAudible())
         {
             ctx.engine.stopExcitation();
+            eeq::log::write ("excitation: stopped (calibration signal button)");
             calibrationStartButton.setButtonText (calibrationSoundStartText);
         }
         else
@@ -195,6 +222,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
             ctx.engine.startCalibrationSignal (id == 2 ? eeq::audio::AudioEngine::CalibrationSignal::tone1k
                                              : id == 3 ? eeq::audio::AudioEngine::CalibrationSignal::pinkBroadband
                                                        : eeq::audio::AudioEngine::CalibrationSignal::bandNoise1k);
+            eeq::log::write ("excitation: started (calibration signal button, type=" + juce::String (id) + ")");
             calibrationStartButton.setButtonText (calibrationSoundStopText);
         }
     };
@@ -279,12 +307,14 @@ RtaSplTab::RtaSplTab (UiContext& context)
         if (ctx.engine.isNoiseAudible())
         {
             ctx.engine.stopExcitation();
+            eeq::log::write ("excitation: stopped (gain assist button)");
             gainStartButton.setButtonText (strings::startNoiseButton);
         }
         else
         {
             ctx.engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::pinkNoise);
             ctx.engine.startExcitation();
+            eeq::log::write ("excitation: started (gain assist pink noise)");
             gainStartButton.setButtonText (strings::stopNoiseButton);
         }
     };
@@ -336,10 +366,7 @@ RtaSplTab::RtaSplTab (UiContext& context)
     };
     timeConstantCombo.onChange = [this]
     {
-        ctx.engine.getSplAnalyzer().setTimeConstant (
-            timeConstantCombo.getSelectedId() == 2 ? eeq::dsp::RtaSplAnalyzer::TimeConstant::slow
-          : timeConstantCombo.getSelectedId() == 1 ? eeq::dsp::RtaSplAnalyzer::TimeConstant::fast
-                                                   : eeq::dsp::RtaSplAnalyzer::TimeConstant::medium);
+        ctx.engine.getSplAnalyzer().setTimeConstant (timeConstantForId (timeConstantCombo.getSelectedId()));
         ctx.settings.setValue (settingsTimeConstantKey, timeConstantCombo.getSelectedId());
         ctx.settings.saveIfNeeded();
     };
@@ -352,7 +379,7 @@ void RtaSplTab::refreshFromSettings()
 {
     weightingCombo.setSelectedId (juce::jlimit (1, 3, ctx.settings.getIntValue (settingsWeightingKey, 3)),
                                   juce::dontSendNotification);
-    timeConstantCombo.setSelectedId (juce::jlimit (1, 3, ctx.settings.getIntValue (settingsTimeConstantKey, 3)),
+    timeConstantCombo.setSelectedId (juce::jlimit (1, 8, ctx.settings.getIntValue (settingsTimeConstantKey, 3)),
                                      juce::dontSendNotification);
     bandsCombo.setSelectedId (juce::jlimit (1, 3, ctx.settings.getIntValue (settingsBandsKey, 1)),
                               juce::dontSendNotification);

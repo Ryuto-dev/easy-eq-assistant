@@ -2,6 +2,7 @@
 
 #include "Core/JuceModules.h"
 
+#include "../Core/DelayService.h"
 #include "../DSP/ImpulseResponseBuilder.h"
 #include "Strings.h"
 #include "UiContext.h"
@@ -124,6 +125,10 @@ public:
     /** 表示中の遅延推定・IR・追従状態を一括クリアする（保存済み会場系統・ループバック校正には触れない） */
     void clearDisplayedData();
 
+    /** スイープで検出したピーク遅延（サンプル）を自動適用する（W5-3 / #163）。
+        手動で遅延を適用済みで「検出即適用」がオフのときは何もしない（MainComponent から結線される） */
+    void applySweepDetectedDelay (double peakSamples);
+
 private:
     // ---- 遅延 ----
     void updateDelayReadout();
@@ -132,6 +137,8 @@ private:
     void refreshDistanceFromManualDelay();
     void trackDelayStep(); // Track（追従）: 測定中に定期的に再推定して追従する（issue #142）
     void setAppliedDelayMs (double ms, const juce::String& reason);
+    /** DelayService へ渡す状態更新の対象を組み立てる（markPhaseMeasured=false なら完了マークは触らない） */
+    eeq::core::DelayService::DelayTargets delayTargets (bool markPhaseMeasured);
 
     // ---- IR ----
     void requestIrRebuild (const eeq::dsp::SpectrumFrame& frame);
@@ -195,9 +202,18 @@ private:
     std::uint64_t compareIrIdA = 0, compareIrIdB = 0;
     int irGraphHeight = 180;
 
-    // ループバック校正の自動進行（issue #17/#31）
-    bool loopbackRanging = false;
+    // ループバック校正の自動進行（issue #17/#31/#163）
+    enum class LoopbackPhase
+    {
+        idle,
+        rangingDelay,
+        averaging
+    };
+
+    LoopbackPhase loopbackPhase = LoopbackPhase::idle;
     juce::Time loopbackDeadline;
+    juce::Time loopbackPhaseStart;
+    bool isLoopbackActive() const noexcept { return loopbackPhase != LoopbackPhase::idle; }
 
     // Issue #142: Delay Finder 改善
     bool autoApplyDelay = false;     // 検出即適用
@@ -254,6 +270,7 @@ private:
     juce::Label compareTitle, compareARowLabel, compareBRowLabel;
     juce::ComboBox compareComboA, compareComboB;
     juce::Label compareResultLabel, compareTowerLabel, comparePolarityLabel, compareCrossoverLabel;
+    bool compareTowerEmphasised = false; // 用途がディレイタワーで提案が有効なとき、強調1行に背景枠を描く（P1-5）
     juce::Label compareUseLabel;             // 用途（強調1行表示の文言を切替）
     juce::ComboBox compareUseCombo;          // サブ×メイン / ディレイタワー / ステージ中音
     juce::Label compareCrossoverEditorLabel; // クロスオーバー周波数の入力欄

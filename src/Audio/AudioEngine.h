@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 #include "Core/JuceModules.h"
@@ -72,6 +73,19 @@ public:
 
     /** 接続中のオーディオデバイスを再スキャンし、抜線フォールバックや元の機器の自動復帰を行う */
     void rescanDevices (bool forceNotify = true);
+
+    /** 集約デバイスを含む生の一覧（rawNames）と、集約を除いた実際に選べる一覧（physicalNames）から
+        フォールバック先の名前を解決する（W6-4 / A-12）。
+        rawNames に対する defaultIndex を physicalNames の添字として使わず、名前で照合する。
+        システム既定デバイスが仮想無音ケーブル（VB-Cable 等）で、他に物理デバイスがあれば
+        物理デバイスを優先し、物理デバイスが無い場合だけ仮想デバイスへ戻す。 */
+    [[nodiscard]] static juce::String selectFallbackDeviceName (const juce::StringArray& rawNames,
+                                                                int defaultIndex,
+                                                                const juce::StringArray& physicalNames);
+
+    /** 仮想無音デバイス（VB-Cable / BlackHole / Loopback / EShareAudio / Soundflower 等）か。
+        これらは実機が繋がっていなくても一覧に現れ、選ぶと無音になるためフォールバックでは後回しにする */
+    [[nodiscard]] static bool isVirtualSilentDeviceName (const juce::String& deviceName);
 
     /** 入力の健全性チェック（メッセージスレッドから定期的に呼ぶ）。
         コールバックが来ているか・入力が完全な無音（デジタル 0）でないかを約2秒ごとに判定し、
@@ -177,6 +191,16 @@ public:
     ExcitationSource getExcitationSource() const noexcept
     { return excitationSource.load (std::memory_order_relaxed); }
 
+    /** オーディオスレッドが実際に鳴らしている（切替フェード完了後に確定した）励起ソース。
+        要求（getExcitationSource）と違い、フェードアウト中は旧ソースのまま（W6-3 / A-5） */
+    ExcitationSource getAppliedExcitationSource() const noexcept
+    { return appliedSourceAtomic.load (std::memory_order_acquire); }
+
+    /** 実際にスイープ再生を開始した回数。setSweep() のフェードアウトや構成切替では増えず、
+        オーディオスレッドが sweep を fadeIn へ遷移させたときだけ増える（W6-3 / A-5） */
+    std::uint64_t getSweepStartGeneration() const noexcept
+    { return sweepStartGeneration.load (std::memory_order_acquire); }
+
     /** 出力をフェードイン付きで開始する */
     void startExcitation() noexcept;
     /** 出力をフェードアウト付きで停止する */
@@ -221,14 +245,49 @@ public:
         // NaN / Inf はそのまま保存せず、最も安全側（−60 dBFS）へ倒す（S-8）。
         // 有効値は −60..0 dBFS にクランプする
         const auto safe = std::isfinite (ceilingDb) ? juce::jlimit (-60.0f, 0.0f, ceilingDb) : -60.0f;
-        outputCeilingDb.store (safe, std::memory_order_relaxed);
+        outputCeilingDb.store (safe, std::memory_order_release);
     }
-    float getOutputCeilingDb() const noexcept { return outputCeilingDb.load (std::memory_order_relaxed); }
+    float getOutputCeilingDb() const noexcept
+    {
+        // M-3: テスト中だけの一時天井が有効ならそちらを優先する。
+        // 保存（saveSettings）はベースラインの outputCeilingDb だけを使うので、
+        // 一時天井が終了時に永続化されることはない
+        const auto temporary = temporaryOutputCeilingDb.load (std::memory_order_acquire);
+        return std::isfinite (temporary) ? temporary
+                                         : outputCeilingDb.load (std::memory_order_acquire);
+    }
+
+    /** テスト中だけベースラインの天井を上書きする（メッセージスレッド）。
+        NaN / Inf は最も安全側（−60 dBFS）、有効値は −60..0 dBFS にクランプする。
+        設定ファイルには保存されない（M-3 / P0-4） */
+    void setTemporaryOutputCeilingDb (float ceilingDb) noexcept
+    {
+        const auto safe = std::isfinite (ceilingDb) ? juce::jlimit (-60.0f, 0.0f, ceilingDb) : -60.0f;
+        temporaryOutputCeilingDb.store (safe, std::memory_order_release);
+    }
+
+    /** 一時天井を解除してベースラインの天井へ戻す（メッセージスレッド） */
+    void clearTemporaryOutputCeilingDb() noexcept
+    {
+        temporaryOutputCeilingDb.store (noTemporaryCeilingDb, std::memory_order_release);
+    }
+
+    bool hasTemporaryOutputCeiling() const noexcept
+    {
+        return std::isfinite (temporaryOutputCeilingDb.load (std::memory_order_acquire));
+    }
 
     /** ユニットRMSピンクノイズの実測クレスト（ピーク/RMS）。テストで 12〜16 dB に固定。
         「RMS = 設定値」なので、設定が ceiling − この値 を超えると生成器出力が
         天井でクリップする（issue #52）。UI のレベル上限はこれで決める */
     static constexpr float excitationCrestDb = 14.3f;
+
+    /** この天井でクリップしない最大 RMS レベル（クレストファクタぶんの余裕を残す）。
+        C-2: 天井が低いときもピンクノイズ等のピークが天井を超えない上限を返す */
+    [[nodiscard]] static float maxSafeNoiseLevelDbForCeiling (float ceilingDb) noexcept
+    {
+        return juce::jmax (-60.0f, ceilingDb - excitationCrestDb);
+    }
 
     /** 励起ソースごとの RMS 正規化係数（issue #51）。
         「設定レベル = dBFS RMS（0 dBFS = 実効値 1.0）」に全ソースを揃えるための係数。
@@ -286,7 +345,7 @@ public:
     static constexpr double fadeOutSeconds = 0.15;
     /** 緊急停止（Esc）専用の短いフェード。通常停止 150 ms に対し 25 ms で素早く黙らせる（S-4） */
     static constexpr double emergencyFadeOutSeconds = 0.025;
-    static constexpr double uiWatchdogSilenceBudgetSeconds = 0.5;
+    static constexpr double uiWatchdogSilenceBudgetSeconds = 3.0;
 
     /** Reserve time for the fade and up to one block before the next block-start check. */
     [[nodiscard]] static constexpr std::uint64_t uiWatchdogTimeoutSamplesFor (double sampleRate,
@@ -390,7 +449,17 @@ private:
     std::atomic<float> fadeStartEnvelope { 0.0f };
 
     std::atomic<ExcitationSource> excitationSource { ExcitationSource::pinkNoise };
+    // オーディオスレッドが実際に適用しているソース（UI スレッドが誤認しないよう公開する。W6-3 / A-5）。
+    // フェードアウト中は旧ソースのまま。確定したときだけ release で更新する
+    std::atomic<ExcitationSource> appliedSourceAtomic { ExcitationSource::pinkNoise };
+    // 実際にスイープ再生を開始した回数（fadeIn へ遷移したときだけ増やす）
+    std::atomic<std::uint64_t> sweepStartGeneration { 0 };
     std::atomic<float> outputCeilingDb { 0.0f };
+
+    // M-3: テスト中だけの一時天井。NaN は「一時天井なし」を表す（有効値は −60..0 dBFS）。
+    // getOutputCeilingDb() とオーディオスレッドが優先して読み、saveSettings() は保存しない
+    static constexpr float noTemporaryCeilingDb = std::numeric_limits<float>::quiet_NaN();
+    std::atomic<float> temporaryOutputCeilingDb { noTemporaryCeilingDb };
 
     // スイープ/WAVのバッファ（issue #33: RT安全方針 / #54: 3世代ローテーション）。
     // オーディオスレッドは atomic な生ポインタを acquire 読みするだけで、

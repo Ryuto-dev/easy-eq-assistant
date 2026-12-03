@@ -1,6 +1,6 @@
 # Orchestra Status
 
-最終更新: 2026-12-01
+最終更新: 2026-12-03
 司令塔: Antigravity (Orchestrator)
 ワーカー実行基盤: OpenCode 複数並列（`--standalone`・非重複ファイル分割・多層無料フォールバック）
 
@@ -26,3 +26,31 @@
 | T010 | Wave 1-B: チューニング・系統合わせ・EQ・卓シート刷新 | `implementer` (並列2) | `in-progress` | [T010](tasks/T010-wave1-tune-alignment-eq.md) | [T010](reports/T010-wave1-tune-alignment-eq.md) |
 | T011 | Wave 1-C: 本番モード・補助ツール崩壊修正 | `implementer` (並列3) | `in-progress` | [T011](tasks/T011-wave1-live-mode-and-tools.md) | [T011](reports/T011-wave1-live-mode-and-tools.md) |
 | T012 | Wave 1-D: MainComponent/Strings 結線・一括ビルド＆テスト | `implementer` (統合) | `pending` | — | — |
+
+## 完了済みタスク（Wave 4: 安全・サービス統合・最終検証）
+
+| ID | タイトル | 担当ワーカー | 状態 | 指示書 | 報告書 |
+|---|---|---|---|---|---|
+| T020 | Wave 4-A: 安全天井・動的クレスト・デバイスエラー同期 | `implementer` | `done` | [T020](tasks/T020-wave4-safety-ceiling-audio.md) | [T020](reports/T020-wave4-safety-ceiling-audio.md) |
+| T021 | Wave 4-B: DelayService 単一化・H-1/H-4/P1-5 UI | `implementer` | `done` | [T021](tasks/T021-wave4-delay-service-and-ui.md) | [T021](reports/T021-wave4-delay-service-and-ui.md) |
+| T022 | Wave 4-C: 完全な生位相・Ref 無音猶予・EQ 重み残点 | `implementer` | `done` | [T022](tasks/T022-wave4-tf-rawphase-refnotice-eq.md) | [T022](reports/T022-wave4-tf-rawphase-refnotice-eq.md) |
+| T023 | Wave 4-D: AutomationServer レートリミット・読み取り専用トークン | `implementer` | `done` | [T023](tasks/T023-wave4-automation-server-guards.md) | [T023](reports/T023-wave4-automation-server-guards.md) |
+| T024 | Wave 4-E: 設計仕様書の UI 方針確定（P1-6） | `chore` | `done` | — | [T024](reports/T024-wave4-design-doc-p1-6.md) |
+| T025 | Wave 4-F: MainComponent/CMake 結線・M-2/P0-1/M-3/H-2・最終検証 | `implementer` | `done` | [T025](tasks/T025-wave4-main-wiring-and-verify.md) | [T025](reports/T025-wave4-main-wiring-and-verify.md) |
+
+## Wave 5〜7: 機能拡張・統合検証
+
+| ID | タイトル | 担当ワーカー | 状態 | 指示書 | 報告書 |
+|---|---|---|---|---|---|
+| T027 | Wave 5-A: 音声 Watchdog・スイープ・ホットプラグ | `implementer` | `done` | [T027](tasks/T027-wave5-audio-watchdog-sweep-hotplug.md) | [T027](reports/T027-wave5-audio-watchdog-sweep-hotplug.md) |
+| T028 | Wave 5-B〜7-B: SPL 校正・LiveMode・平均化時間 | `implementer` | `done` | [T028](tasks/T028-wave5-spl-cal-and-live-mode.md) | [T028](reports/T028-wave5-spl-cal-and-live-mode.md) |
+| T029 | Wave 5-C: スイープ FDW・IR・残響 | `implementer` | `done` | [T029](tasks/T029-wave5-sweep-fdw-ir-reverb.md) | [T029](reports/T029-wave5-sweep-fdw-ir-reverb.md) |
+| T030 | Wave 6-A: 既存 EQ を考慮した EQ 提案 | `implementer` | `done` | [T030](tasks/T030-wave6-eq-proposer-existing.md) | [T030](reports/T030-wave6-eq-proposer-existing.md) |
+| T031 | Wave 6-B: 遅延・IR・伝達関数 UI | `implementer` | `done` | [T031](tasks/T031-wave6-delay-ir-and-tf-ui.md) | [T031](reports/T031-wave6-delay-ir-and-tf-ui.md) |
+| T032 | Wave 5〜7 統合: MainComponent 結線・最終検証 | `implementer` | `done` | [T032](tasks/T032-wave567-main-wiring-and-verify.md) | [T032](reports/T032-wave567-main-wiring-and-verify.md) |
+| T032b | Wave 5〜7: テスト失敗 2 件の修正 | `implementer` | `done` | [T032b](tasks/T032b-wave567-test-fixups.md) | [T032b](reports/T032b-wave567-test-fixups.md) |
+| T033 | Wave 5〜7 独立コードレビュー | `reviewer` | `done` | [T033](tasks/T033-wave567-review.md) | [T033](reports/T033-wave567-review.md) |
+| T034 | Wave 5〜7 レビュー指摘修正（H-1/H-2・ループバック合算） | `implementer` | `done` | [T034](tasks/T034-wave567-review-fixes.md) | [T034](reports/T034-wave567-review-fixes.md) |
+
+- T032 の結線・ビルド・テスト全件パス完了。`T032b` でテスト失敗 2 件を解消（`eshareaudio` タイポ修正、`coherenceIsSnrProxy` 設定位置修正、FDW テスト条件・期待値調整）。`EasyEQTests` 255 PASS / 3 SKIP、`EasyEQAssistant` ビルド成功。
+- T033 の独立レビューで High 2 件（`temporaryOutputCeilingDb` のメモリオーダリング、`appliedSourceAtomic` の release/acquire 不一致）を指摘。T034 で release/acquire へ統一し、`DelayIrTab::finishLoopbackMeasurement()` の往復遅延合算から負小数切り捨て（`std::max (0.0, …)`）を除去。`EasyEQTests` 255 PASS / 3 SKIP、`EasyEQAssistant` ビルド成功。

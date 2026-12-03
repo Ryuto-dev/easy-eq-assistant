@@ -146,9 +146,12 @@ TEST (Audio, StoppingDuringFadeInKeepsEnvelopeContinuous)
     EXPECT_NEAR (AudioEngine::fadeEnvelopeAt (3, 0, fadeOutLength, 1.0f), 1.0f, 1e-4);
 }
 
-TEST (Audio, UiWatchdogReservesFadeAndOneAudioBlockWithin500Ms)
+TEST (Audio, UiWatchdogReservesFadeAndOneAudioBlockWithin3Seconds)
 {
     using eeq::audio::AudioEngine;
+
+    // W5-4 / A-9: 0.5 s は macOS の WAV 選択ダイアログ等で誤発動したため 3.0 s に延長した
+    EXPECT_DOUBLE_EQ (AudioEngine::uiWatchdogSilenceBudgetSeconds, 3.0);
 
     for (const auto sampleRate : { 44100.0, 48000.0, 96000.0 })
     {
@@ -226,7 +229,11 @@ TEST (Audio, UiWatchdogAcceptsFreshHeartbeatBefore8192SampleCallbackAt44100Hz)
             EXPECT_GT (rmsOf (output, 0), 0.0);
         }
 
-        render(); // No heartbeat: expire, fade out, and reach silence within this block.
+        // 3 s 予算ぶんハートビートを送らずにレンダーし続けると停止する
+        // （8192 サンプル @44100 Hz ≒ 185.8 ms/ブロック。17 ブロック ≒ 3.16 s）
+        for (int i = 0; i < 17; ++i)
+            render();
+
         EXPECT_TRUE (engine.consumeUiWatchdogStop());
         EXPECT_FALSE (engine.isExcitationAudible());
         EXPECT_FLOAT_EQ (output.back(), 0.0f);
@@ -236,6 +243,45 @@ TEST (Audio, UiWatchdogAcceptsFreshHeartbeatBefore8192SampleCallbackAt44100Hz)
         EXPECT_FLOAT_EQ (rmsOf (output, 0), 0.0f);
         EXPECT_FALSE (engine.consumeUiWatchdogStop());
     }
+}
+
+// W5-4 / A-9: 2.5 s 程度の UI 遅延（WAV 選択ダイアログ等）では誤停止せず、
+// 3.0 s を超える停止が続いたときだけ UI watchdog が励起を止める
+TEST (Audio, UiWatchdogToleratesTwoAndHalfSecondStallButStopsAfterThreeSeconds)
+{
+    using eeq::audio::AudioEngine;
+    using eeq::audio::AudioEngineCallbackTestAccess;
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    WatchdogTestDevice device;
+    std::vector<float> output (WatchdogTestDevice::blockSize);
+
+    AudioEngine engine (nullptr);
+    AudioEngineCallbackTestAccess::prepare (engine, device);
+    engine.setNoiseLevelDb (-20.0f);
+    engine.startExcitation();
+
+    const auto render = [&]
+    { AudioEngineCallbackTestAccess::render (engine, output.data(), (int) output.size()); };
+
+    // 2.5 s 未満（13 ブロック ≒ 2.41 s）ハートビートを送らなくても止まらない
+    for (int i = 0; i < 13; ++i)
+        render();
+
+    EXPECT_FALSE (engine.consumeUiWatchdogStop());
+    EXPECT_TRUE (engine.isExcitationAudible());
+
+    // ここで UI タイマーが復帰し、さらに 3.0 s 超（17 ブロック ≒ 3.16 s）停止したら止まる
+    engine.kickUiWatchdog();
+    render();
+    EXPECT_FALSE (engine.consumeUiWatchdogStop());
+
+    for (int i = 0; i < 17; ++i)
+        render();
+
+    EXPECT_TRUE (engine.consumeUiWatchdogStop());
+    EXPECT_FALSE (engine.isExcitationAudible());
+    EXPECT_TRUE (engine.isExcitationIdle());
 }
 
 
@@ -383,6 +429,65 @@ TEST (Audio, RoutingChangeWhileAudibleFadesInsteadOfJumping)
     EXPECT_FLOAT_EQ (rmsOf (a, 0), 0.0f);
 }
 
+// W6-3 / A-5: ピンクノイズ発振中に setSweep() を呼んでも、フェードアウト中は
+// appliedSource が sweep にならず、スイープ開始世代も増えない
+TEST (Audio, SetSweepDuringPinkFadeOutDoesNotAdvanceSweepStartGeneration)
+{
+    using Engine = eeq::audio::AudioEngine;
+    using Access = eeq::audio::AudioEngineCallbackTestAccess;
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    TwoOutputTestDevice device;
+    Engine engine (nullptr);
+    Access::prepare (engine, device);
+    engine.setOutputRoutingMask (1);
+    engine.setNoiseLevelDb (-20.0f);
+    engine.startExcitation();
+
+    std::vector<float> a (TwoOutputTestDevice::blockSize), b (TwoOutputTestDevice::blockSize);
+    const auto render = [&] { Access::render2 (engine, a.data(), b.data(), (int) a.size()); };
+
+    for (int i = 0; i < 200; ++i) // フェードイン完了まで
+    {
+        engine.kickUiWatchdog();
+        render();
+    }
+
+    ASSERT_TRUE (engine.isExcitationAudible());
+    ASSERT_EQ (engine.getAppliedExcitationSource(), Engine::ExcitationSource::pinkNoise);
+    const auto generationBefore = engine.getSweepStartGeneration();
+
+    auto sweep = eeq::dsp::LogSweepGenerator::generate (TwoOutputTestDevice::sampleRate,
+                                                        4.0, 20.0, 20000.0, 1.0f);
+    engine.setSweep (std::move (sweep));
+
+    // フェードアウト中（0.15 s = 28 ブロック）は実効ソースがまだピンクのままで、世代も増えない
+    for (int i = 0; i < 10; ++i)
+        render();
+
+    EXPECT_EQ (engine.getAppliedExcitationSource(), Engine::ExcitationSource::pinkNoise);
+    EXPECT_EQ (engine.getSweepStartGeneration(), generationBefore);
+    EXPECT_FALSE (engine.isExcitationIdle()); // まだフェードアウト中
+
+    // フェードアウトが終わって idle になると実効ソースは sweep へ確定するが、
+    // まだ再生は始まっていないので世代は増えない
+    for (int i = 0; i < 120; ++i)
+        render();
+
+    EXPECT_EQ (engine.getAppliedExcitationSource(), Engine::ExcitationSource::sweep);
+    EXPECT_EQ (engine.getSweepStartGeneration(), generationBefore);
+    EXPECT_TRUE (engine.isExcitationIdle());
+
+    // 実際に鳴らし始めたときにだけ世代が進む
+    engine.kickUiWatchdog();
+    engine.startExcitation();
+    render();
+
+    EXPECT_EQ (engine.getAppliedExcitationSource(), Engine::ExcitationSource::sweep);
+    EXPECT_EQ (engine.getSweepStartGeneration(), generationBefore + 1);
+    EXPECT_TRUE (engine.isExcitationAudible());
+}
+
 // issue #126: 64ch でもマスクの計算が未定義動作にならない
 TEST (Audio, ChannelMaskHandles64Channels)
 {
@@ -415,6 +520,61 @@ TEST (Audio, SetOutputChannelOutsideRangeDoesNotLeakToChannelZero)
 
     engine.setOutputChannel (0);
     EXPECT_EQ (engine.getOutputRoutingMask(), 1ull);
+}
+
+// W6-4 / A-12: 集約デバイス除外前の既定インデックスを除外後の添字に使わず、
+// 名前でフォールバック先を解決する。仮想無音ケーブルは他に物理デバイスがあれば後回し
+TEST (Audio, SelectFallbackDeviceNameAvoidsAggregateIndexShiftAndVirtualDevices)
+{
+    using Engine = eeq::audio::AudioEngine;
+
+    EXPECT_TRUE (Engine::isVirtualSilentDeviceName ("VB-Cable"));
+    EXPECT_TRUE (Engine::isVirtualSilentDeviceName ("BlackHole 2ch"));
+    EXPECT_TRUE (Engine::isVirtualSilentDeviceName ("Loopback Audio"));
+    EXPECT_TRUE (Engine::isVirtualSilentDeviceName ("EShareAudio"));
+    EXPECT_TRUE (Engine::isVirtualSilentDeviceName ("Soundflower (2ch)"));
+    EXPECT_FALSE (Engine::isVirtualSilentDeviceName ("MR18"));
+    EXPECT_FALSE (Engine::isVirtualSilentDeviceName ("MacBook Proのマイク"));
+
+    // 集約デバイスが既定インデックスの位置にある。名前で照合しないと除外後の添字がずれる
+    {
+        const juce::StringArray raw { "VB-Cable", "EasyEQ I/O 4", "MR18" };
+        const juce::StringArray physical { "VB-Cable", "MR18" };
+        EXPECT_EQ (Engine::selectFallbackDeviceName (raw, 1, physical), "MR18");
+    }
+
+    // 既定インデックスが指す物理デバイスを、除外で位置がずれても名前で追従する
+    // （旧実装は physical[1] = "VB-Cable" を選んでしまう）
+    {
+        const juce::StringArray raw { "EasyEQ I/O 4", "MR18", "VB-Cable" };
+        const juce::StringArray physical { "MR18", "VB-Cable" };
+        EXPECT_EQ (Engine::selectFallbackDeviceName (raw, 1, physical), "MR18");
+    }
+
+    // システム既定が仮想無音ケーブルでも、物理デバイスがあればそちらを選ぶ
+    {
+        const juce::StringArray raw { "VB-Cable", "MR18" };
+        const juce::StringArray physical { "VB-Cable", "MR18" };
+        EXPECT_EQ (Engine::selectFallbackDeviceName (raw, 0, physical), "MR18");
+    }
+
+    // 既定が物理デバイスならそのまま
+    {
+        const juce::StringArray raw { "MR18", "EasyEQ I/O 4" };
+        const juce::StringArray physical { "MR18" };
+        EXPECT_EQ (Engine::selectFallbackDeviceName (raw, 0, physical), "MR18");
+    }
+
+    // 物理デバイスが無く仮想デバイスだけなら、システム既定（先頭）へ妥協する
+    {
+        const juce::StringArray raw { "VB-Cable", "BlackHole 2ch" };
+        const juce::StringArray physical { "VB-Cable", "BlackHole 2ch" };
+        EXPECT_EQ (Engine::selectFallbackDeviceName (raw, 0, physical), "VB-Cable");
+        EXPECT_EQ (Engine::selectFallbackDeviceName (raw, 5, physical), "VB-Cable");
+    }
+
+    // 一覧が空なら空文字
+    EXPECT_TRUE (Engine::selectFallbackDeviceName (juce::StringArray(), 0, juce::StringArray()).isEmpty());
 }
 
 // S-8: NaN / Inf の天井がそのまま保存されず、安全な範囲へクランプされる
@@ -574,6 +734,78 @@ TEST (Audio, SplCalibrationStorePersistsPerInputDevice)
     EXPECT_TRUE (eeq::core::SplCalibrationStore::load (props, "MR18").isCalibrated());
 
     tempFile.deleteFile();
+}
+
+// M-3 / P0-4: テスト中だけの一時天井は保存されず、ベースラインの天井だけが永続化される
+TEST (Audio, TemporaryCeilingIsNotPersistedBySaveSettings)
+{
+    const auto tempFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                              .getChildFile ("eeq_temp_ceiling_test_" + juce::Uuid().toDashedString() + ".xml");
+    juce::PropertiesFile::Options opts;
+    opts.storageFormat = juce::PropertiesFile::storeAsXML;
+    juce::PropertiesFile props (tempFile, opts);
+
+    {
+        eeq::audio::AudioEngine engine (&props);
+        engine.setOutputCeilingDb (-9.0f);
+        engine.setTemporaryOutputCeilingDb (-3.0f);
+
+        // 有効な天井は一時天井が優先される
+        EXPECT_TRUE (engine.hasTemporaryOutputCeiling());
+        EXPECT_FLOAT_EQ (engine.getOutputCeilingDb(), -3.0f);
+
+        // 保存はベースラインのみ（一時天井は書き込まれない）
+        engine.saveSettings();
+        EXPECT_NEAR (props.getDoubleValue ("outputCeilingDb", 999.0), -9.0, 1.0e-6);
+
+        engine.clearTemporaryOutputCeilingDb();
+        EXPECT_FALSE (engine.hasTemporaryOutputCeiling());
+        EXPECT_FLOAT_EQ (engine.getOutputCeilingDb(), -9.0f);
+    }
+
+    tempFile.deleteFile();
+}
+
+// C-2: 天井からクレストファクタぶん下げた安全レベルを返し、-60 dBFS を下回らない
+TEST (Audio, MaxSafeNoiseLevelRespectsCeilingAndCrest)
+{
+    using Engine = eeq::audio::AudioEngine;
+    constexpr auto crest = Engine::excitationCrestDb;
+
+    EXPECT_NEAR (Engine::maxSafeNoiseLevelDbForCeiling (0.0f), -crest, 1.0e-5);
+    EXPECT_NEAR (Engine::maxSafeNoiseLevelDbForCeiling (-6.0f), -6.0f - crest, 1.0e-5);
+    EXPECT_FLOAT_EQ (Engine::maxSafeNoiseLevelDbForCeiling (-60.0f), -60.0f);
+    EXPECT_FLOAT_EQ (Engine::maxSafeNoiseLevelDbForCeiling (-120.0f), -60.0f);
+}
+
+// M-1: デバイスが無い/停止しているときは、エラーが滞留していなくても
+// 発振状態（noiseState）を idle に戻し、UI に「発振中」を残さない
+TEST (Audio, DeviceErrorWithoutRunningDeviceClearsAudibleState)
+{
+    using Engine = eeq::audio::AudioEngine;
+    using Access = eeq::audio::AudioEngineCallbackTestAccess;
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    WatchdogTestDevice device; // isPlaying() == false / deviceManager には未登録
+    Engine engine (nullptr);
+    Access::prepare (engine, device);
+    engine.setNoiseLevelDb (-20.0f);
+    engine.startExcitation();
+
+    std::vector<float> output (WatchdogTestDevice::blockSize);
+
+    for (int i = 0; i < 3; ++i) // フェードインを完了させる
+    {
+        engine.kickUiWatchdog();
+        Access::render (engine, output.data(), (int) output.size());
+    }
+
+    ASSERT_TRUE (engine.isExcitationAudible());
+
+    juce::String message;
+    EXPECT_FALSE (engine.consumeDeviceError (message)); // エラー自体は無い
+    EXPECT_FALSE (engine.isExcitationAudible());
+    EXPECT_TRUE (engine.isExcitationIdle());
 }
 
 } // namespace

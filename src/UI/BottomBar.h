@@ -59,6 +59,11 @@ private:
     int lastExcitationId = 1; // 変化検出（デバイス再構築でコンボが再設定されても発火させない）
     bool overLimitConfirmed = false;
     bool dialogOpen = false;
+
+    // C-2: 天井に合わせて levelSlider の上限を動的追従させる（変化時のみ更新）。
+    // 無効値（1.0）を初期値にして、最初の update() で必ず適用する
+    float lastCeilingDb = 1.0f;
+    bool updatingSliderRange = false;
 };
 
 } // namespace eeq::ui

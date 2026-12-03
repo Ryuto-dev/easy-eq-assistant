@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include "Core/SplCalibrationStore.h"
 #include "DSP/RtaSplAnalyzer.h"
+#include "UI/LiveModeOverlay.h"
 
 #include <cmath>
 #include <random>
@@ -441,4 +443,204 @@ TEST (RtaSpl, ChangingWeightingRestartsLeq)
     EXPECT_NEAR (spl.leqSessionDb, expectedC, 0.1);
     EXPECT_NEAR (spl.leq1minDb, expectedC, 0.1);
     EXPECT_NEAR (spl.sessionSeconds, 3.0, 0.01);
+}
+
+// W5-2 / A-2: 入力デバイスを切り替えても、旧グローバルキーから別デバイスの
+// SPL 校正値が漏れない。A に戻せば A の校正値は維持される
+TEST (RtaSpl, CalibrationStoreDoesNotLeakAcrossInputDevices)
+{
+    const auto file = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                          .getChildFile ("eeq_t028_spl_cal_store.xml");
+    file.deleteFile();
+
+    juce::PropertiesFile::Options options;
+    options.storageFormat = juce::PropertiesFile::storeAsXML;
+    juce::PropertiesFile settings (file, options);
+
+    eeq::core::SplCalibrationStore::save (settings, "DeviceA", 94.5, "2026-12-03 10:00");
+
+    // AudioEngine::selectInputDevice() の saveSettings() 相当: 先に新しいデバイス名が書かれる
+    settings.setValue ("inputDeviceName", "DeviceB");
+
+    const auto deviceB = eeq::core::SplCalibrationStore::load (settings, "DeviceB");
+    EXPECT_DOUBLE_EQ (deviceB.offsetDb, 0.0);
+    EXPECT_FALSE (deviceB.isCalibrated());
+    EXPECT_TRUE (deviceB.savedAt.isEmpty());
+
+    const auto deviceA = eeq::core::SplCalibrationStore::load (settings, "DeviceA");
+    EXPECT_DOUBLE_EQ (deviceA.offsetDb, 94.5);
+    EXPECT_TRUE (deviceA.isCalibrated());
+    EXPECT_EQ (deviceA.savedAt, "2026-12-03 10:00");
+
+    // save() は旧グローバルキーを書き戻さない（書き戻すと次の切替で誤移行する）
+    EXPECT_FALSE (settings.containsKey ("splCalibrationOffsetDb"));
+    EXPECT_FALSE (settings.containsKey ("splCalibrationSavedAt"));
+
+    settings.saveIfNeeded();
+    file.deleteFile();
+}
+
+// W5-2 / A-2: 旧グローバルキーからの移行は mapKey が空の初回のみ
+TEST (RtaSpl, CalibrationStoreMigratesLegacyGlobalOnlyOnce)
+{
+    const auto file = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                          .getChildFile ("eeq_t028_spl_cal_legacy.xml");
+    file.deleteFile();
+
+    juce::PropertiesFile::Options options;
+    options.storageFormat = juce::PropertiesFile::storeAsXML;
+    juce::PropertiesFile settings (file, options);
+
+    settings.setValue ("splCalibrationOffsetDb", 123.0);
+    settings.setValue ("splCalibrationSavedAt", "2026-12-01 09:00");
+    settings.setValue ("inputDeviceName", "DeviceA");
+
+    const auto migrated = eeq::core::SplCalibrationStore::load (settings, "DeviceA");
+    EXPECT_DOUBLE_EQ (migrated.offsetDb, 123.0);
+    EXPECT_TRUE (migrated.isCalibrated());
+
+    // 移行後は mapKey に DeviceA だけが登録され、未登録デバイスへは漏れない
+    const auto other = eeq::core::SplCalibrationStore::load (settings, "DeviceB");
+    EXPECT_DOUBLE_EQ (other.offsetDb, 0.0);
+    EXPECT_FALSE (other.isCalibrated());
+
+    settings.saveIfNeeded();
+    file.deleteFile();
+}
+
+namespace
+{
+// 位相を連続させたまま指定秒数の正弦波を流す（巨大な vector を確保しない）
+void feedSine (eeq::dsp::RtaSplAnalyzer& analyzer, double frequencyHz, double amplitude, double seconds)
+{
+    constexpr int block = 4096;
+    std::vector<float> buffer ((size_t) block);
+    const auto increment = 2.0 * juce::MathConstants<double>::pi * frequencyHz / sampleRate;
+    const auto total = (long long) std::llround (seconds * sampleRate);
+    double phase = 0.0;
+
+    for (long long done = 0; done < total; done += block)
+    {
+        const auto count = (int) std::min<long long> (block, total - done);
+
+        for (int i = 0; i < count; ++i)
+        {
+            buffer[(size_t) i] = (float) (amplitude * std::sin (phase));
+            phase += increment;
+        }
+
+        analyzer.process (buffer.data(), count);
+    }
+}
+
+// 無音から定常正弦波へステップ入力し、t = tau の値と定常値の差 [dB] を返す
+double stepResponseAtTauDb (eeq::dsp::RtaSplAnalyzer::TimeConstant timeConstant, double tauSeconds)
+{
+    using A = eeq::dsp::RtaSplAnalyzer;
+
+    A analyzer;
+    analyzer.configure (sampleRate, 3, 0.5);
+    analyzer.setWeighting (A::Weighting::zWeighted);
+    analyzer.setTimeConstant (timeConstant);
+
+    feedSine (analyzer, 1000.0, 0.5, tauSeconds);
+    A::SplSnapshot atTau;
+    analyzer.copySpl (atTau);
+
+    feedSine (analyzer, 1000.0, 0.5, 6.0 * tauSeconds);
+    A::SplSnapshot steady;
+    analyzer.copySpl (steady);
+
+    return atTau.currentDb - steady.currentDb;
+}
+} // namespace
+
+// W7-1 / A-13: 新しい長い時定数（2 s / 3 s / 5 s）は、t = tau でエネルギーが
+// 1 − 1/e ≈ 0.632（= −2.0 dB）に達する
+TEST (RtaSpl, NewTimeConstantsReachSixtyThreePercentAtTau)
+{
+    using TC = eeq::dsp::RtaSplAnalyzer::TimeConstant;
+
+    EXPECT_NEAR (stepResponseAtTauDb (TC::avg2s, 2.0), -2.0, 0.2);
+    EXPECT_NEAR (stepResponseAtTauDb (TC::avg3s, 3.0), -2.0, 0.2);
+    EXPECT_NEAR (stepResponseAtTauDb (TC::avg5s, 5.0), -2.0, 0.2);
+}
+
+// W7-1 / A-13: 新しい長い時定数も定常正弦波の収束値（Z 特性・振幅 0.5 で −6.02 dB）に一致する
+TEST (RtaSpl, NewTimeConstantsConvergeToSteadySine)
+{
+    using A = eeq::dsp::RtaSplAnalyzer;
+    using TC = A::TimeConstant;
+
+    const auto expected = 20.0 * std::log10 (0.5);
+
+    for (const auto timeConstant : { TC::avg2s, TC::avg5s, TC::avg30s })
+    {
+        const auto tau = timeConstant == TC::avg2s ? 2.0 : timeConstant == TC::avg5s ? 5.0 : 30.0;
+
+        A analyzer;
+        analyzer.configure (sampleRate, 3, 0.5);
+        analyzer.setWeighting (A::Weighting::zWeighted);
+        analyzer.setTimeConstant (timeConstant);
+
+        feedSine (analyzer, 1000.0, 0.5, 6.0 * tau);
+
+        A::SplSnapshot spl;
+        analyzer.copySpl (spl);
+
+        ASSERT_TRUE (spl.hasSignal);
+        EXPECT_NEAR (spl.currentDb, expected, 0.05) << "tau=" << tau;
+    }
+}
+
+// W6-5 / A-6: 30 Hz タイマーの端数（±12 ms ジッター）が蓄積しても、600 秒間で
+// ちょうど 600 回（1 秒欠損ゼロ）発火する
+TEST (RtaSpl, LogScheduleKeepsOneSecondSpacingWithTimerJitter)
+{
+    std::mt19937 rng (20261203u);
+    std::uniform_real_distribution<double> jitter (-12.0, 12.0);
+
+    const auto baseInterval = 1000.0 / 30.0;
+    juce::int64 lastLogMs = 0;
+    double nowMs = 0.0;
+    int fired = 0;
+
+    while (nowMs < 600000.0)
+    {
+        nowMs += baseInterval + jitter (rng);
+        fired += eeq::ui::LiveModeOverlay::advanceLogSchedule ((juce::int64) std::llround (nowMs), lastLogMs);
+    }
+
+    EXPECT_EQ (fired, 600);
+    EXPECT_EQ (lastLogMs, 600000);
+
+    // 1 秒未満は進めない
+    juce::int64 idleAt = 2000;
+    EXPECT_EQ (eeq::ui::LiveModeOverlay::advanceLogSchedule (2500, idleAt), 0);
+    EXPECT_EQ (idleAt, 2000);
+
+    // 3 秒以上の遅延は now へ再同期して 1 ステップだけ進める
+    juce::int64 resyncAt = 1000;
+    EXPECT_EQ (eeq::ui::LiveModeOverlay::advanceLogSchedule (5000, resyncAt), 1);
+    EXPECT_EQ (resyncAt, 5000);
+}
+
+// W6-1 / #162: 5 分モード（spanSeconds = 300）でも X 座標がプロット領域の左右端に揃う
+TEST (RtaSpl, HistoryPointXPlacesFiveMinuteSpanAcrossPlotWidth)
+{
+    using eeq::ui::LiveModeOverlay;
+    const float x = 40.0f;
+    const float w = 600.0f;
+
+    EXPECT_FLOAT_EQ (LiveModeOverlay::historyPointX (x, w, 300, 300, 0), x);
+    EXPECT_FLOAT_EQ (LiveModeOverlay::historyPointX (x, w, 300, 300, 299), x + w);
+
+    // 履歴がまだ 60 点だけでも右端が「現在」に揃う
+    EXPECT_FLOAT_EQ (LiveModeOverlay::historyPointX (x, w, 300, 60, 59), x + w);
+    EXPECT_NEAR (LiveModeOverlay::historyPointX (x, w, 300, 60, 0),
+                 x + (300.0f - 60.0f) / 299.0f * w, 1.0e-3f);
+
+    // 60 分モード（ウォーターフォール OFF）
+    EXPECT_FLOAT_EQ (LiveModeOverlay::historyPointX (x, w, 3600, 3600, 0), x);
+    EXPECT_FLOAT_EQ (LiveModeOverlay::historyPointX (x, w, 3600, 3600, 3599), x + w);
 }

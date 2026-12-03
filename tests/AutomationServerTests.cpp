@@ -166,3 +166,96 @@ TEST (AutomationServer, StopReturnsQuicklyWithPendingRequest)
 
     socket.close();
 }
+
+// 上限を超えたリクエストは、ハンドラを呼ばずにレート制限エラーで拒否されること。
+// メッセージループを回さないテストのためハンドラは未設定にし、認証・レートリミット判定だけを検証する。
+TEST (AutomationServer, RateLimitRejectsExcessiveRequests)
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    eeq::automation::AutomationServer server;
+
+    const eeq::automation::AutomationServer::Handler noHandler;
+    const int port = server.start (0, noHandler);
+    ASSERT_GT (port, 0);
+
+    server.setRateLimitPerSecond (1);
+
+    // 1 件目は上限内なのでレート制限では弾かれない。
+    const auto firstReply = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"ping\"}"));
+    auto* firstObject = firstReply.getDynamicObject();
+    ASSERT_NE (firstObject, nullptr) << "reply: " << firstReply.toString();
+    EXPECT_NE (firstObject->getProperty ("error").toString(),
+               juce::String (u8"レート制限を超えました"));
+
+    // 直後に送った 2 件目以降は上限超過になる。
+    int rateLimited = 0;
+    for (int i = 0; i < 3; ++i)
+    {
+        const auto reply = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"ping\"}"));
+        auto* object = reply.getDynamicObject();
+        ASSERT_NE (object, nullptr) << "reply: " << reply.toString();
+
+        if (object->getProperty ("error").toString() == juce::String (u8"レート制限を超えました"))
+            ++rateLimited;
+    }
+
+    EXPECT_GE (rateLimited, 1);
+
+    server.stop();
+}
+
+// 読み取り専用トークンは読み取り系だけを許可し、書き込み系は拒否すること。
+TEST (AutomationServer, ReadOnlyTokenAllowsReadAndBlocksWrite)
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    eeq::automation::AutomationServer server;
+
+    const eeq::automation::AutomationServer::Handler noHandler;
+    const int port = server.start (0, noHandler);
+    ASSERT_GT (port, 0);
+
+    server.setReadOnlyToken ("readonly");
+
+    // 書き込み系コマンドは読み取り専用トークンでは拒否される。
+    const auto writeReply = parseJson (
+        sendLineAndReadReply (port, "{\"cmd\":\"noise\",\"action\":\"start\",\"token\":\"readonly\"}"));
+    auto* writeObject = writeReply.getDynamicObject();
+    ASSERT_NE (writeObject, nullptr) << "reply: " << writeReply.toString();
+    EXPECT_FALSE ((bool) writeObject->getProperty ("ok"));
+    EXPECT_EQ (writeObject->getProperty ("error").toString(),
+               juce::String (u8"読み取り専用トークンではこのコマンドを実行できません"));
+
+    // 読み取り系コマンドは認証を通過する（認証エラーにならない）。
+    const auto readReply = parseJson (
+        sendLineAndReadReply (port, "{\"cmd\":\"state\",\"token\":\"readonly\"}"));
+    auto* readObject = readReply.getDynamicObject();
+    ASSERT_NE (readObject, nullptr) << "reply: " << readReply.toString();
+    EXPECT_NE (readObject->getProperty ("error").toString(),
+               juce::String (u8"読み取り専用トークンではこのコマンドを実行できません"));
+    EXPECT_NE (readObject->getProperty ("error").toString(), juce::String (u8"token が違います"));
+
+    // どちらのトークンにも一致しない場合は token エラーになる。
+    const auto badTokenReply = parseJson (
+        sendLineAndReadReply (port, "{\"cmd\":\"ping\",\"token\":\"nope\"}"));
+    auto* badObject = badTokenReply.getDynamicObject();
+    ASSERT_NE (badObject, nullptr) << "reply: " << badTokenReply.toString();
+    EXPECT_EQ (badObject->getProperty ("error").toString(), juce::String (u8"token が違います"));
+
+    // スコープ判定の細かい条件（sweep / mtw / venue）も確認する。
+    using Server = eeq::automation::AutomationServer;
+    auto request = [] (const char* json) { return juce::JSON::parse (json); };
+
+    EXPECT_TRUE (Server::isReadOnlyCommand ("ping", request ("{\"cmd\":\"ping\"}")));
+    EXPECT_TRUE (Server::isReadOnlyCommand ("sweep", request ("{\"cmd\":\"sweep\"}")));
+    EXPECT_TRUE (Server::isReadOnlyCommand ("sweep", request ("{\"cmd\":\"sweep\",\"action\":\"status\"}")));
+    EXPECT_FALSE (Server::isReadOnlyCommand ("sweep", request ("{\"cmd\":\"sweep\",\"action\":\"start\"}")));
+    EXPECT_TRUE (Server::isReadOnlyCommand ("mtw", request ("{\"cmd\":\"mtw\"}")));
+    EXPECT_FALSE (Server::isReadOnlyCommand ("mtw", request ("{\"cmd\":\"mtw\",\"enabled\":false}")));
+    EXPECT_TRUE (Server::isReadOnlyCommand ("venue", request ("{\"cmd\":\"venue\"}")));
+    EXPECT_FALSE (Server::isReadOnlyCommand ("venue", request ("{\"cmd\":\"venue\",\"name\":\"hall\"}")));
+    EXPECT_FALSE (Server::isReadOnlyCommand ("venue", request ("{\"cmd\":\"venue\",\"micPointName\":\"P1\"}")));
+    EXPECT_FALSE (Server::isReadOnlyCommand ("noise", request ("{\"cmd\":\"noise\",\"action\":\"start\"}")));
+    EXPECT_FALSE (Server::isReadOnlyCommand ("unknown", request ("{\"cmd\":\"unknown\"}")));
+
+    server.stop();
+}

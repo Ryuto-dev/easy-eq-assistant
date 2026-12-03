@@ -102,6 +102,55 @@ juce::StringArray AudioEngine::getAvailableDeviceNames (bool wantInputNames) con
     return {};
 }
 
+bool AudioEngine::isVirtualSilentDeviceName (const juce::String& deviceName)
+{
+    // 仮想ケーブル系は実機が無くても一覧に現れ、選ぶと無音になる。
+    // 大文字小文字の違いと表記ゆれ（空白・ハイフン）を吸収して判定する
+    const auto lower = deviceName.toLowerCase();
+
+    static const char* const patterns[] = {
+        "vb-cable", "vb cable", "vb_cable",
+        "blackhole", "loopback audio", "eshareaudio", "soundflower"
+    };
+
+    for (const auto* pattern : patterns)
+        if (lower.contains (pattern))
+            return true;
+
+    return false;
+}
+
+juce::String AudioEngine::selectFallbackDeviceName (const juce::StringArray& rawNames,
+                                                    int defaultIndex,
+                                                    const juce::StringArray& physicalNames)
+{
+    if (physicalNames.isEmpty())
+        return {};
+
+    // 除外前リストに対する既定インデックスを、そのままフィルタ済みリストの添字にしない。
+    // まず名前へ解決してから、フィルタ済みリストに含まれるかを照合する（W6-4 / A-12）
+    const auto defaultName = (defaultIndex >= 0 && defaultIndex < rawNames.size())
+                                 ? rawNames[defaultIndex]
+                                 : juce::String();
+
+    // システム既定が物理デバイスならそのまま使う（集約デバイスは physicalNames に無い）
+    if (defaultName.isNotEmpty()
+        && physicalNames.contains (defaultName)
+        && ! isVirtualSilentDeviceName (defaultName))
+        return defaultName;
+
+    // 既定が仮想無音ケーブル／欠落しているなら、他に物理デバイスがあればそちらを優先する
+    for (const auto& name : physicalNames)
+        if (! isVirtualSilentDeviceName (name))
+            return name;
+
+    // すべて仮想デバイスしか無い環境では、システム既定（あれば）→ 先頭の順で妥協する
+    if (defaultName.isNotEmpty() && physicalNames.contains (defaultName))
+        return defaultName;
+
+    return physicalNames[0];
+}
+
 juce::String AudioEngine::getSelectedInputDeviceName() const
 {
     return logicalSetup().inputDeviceName;
@@ -606,6 +655,19 @@ bool AudioEngine::consumeFallbackNotice (juce::String& messageOut)
 
 bool AudioEngine::consumeDeviceError (juce::String& messageOut)
 {
+    // M-1: デバイスが無い、または停止しているのに noiseState が fadeIn/running のまま
+    // 残ると、UI に「発振中」が残留する（実際には音は出ていない）。エラーの有無に
+    // 関わらず安全側（idle）へ倒す（audioDeviceError() からは直接書かない）。
+    if (auto* device = deviceManager.getCurrentAudioDevice())
+    {
+        if (! device->isPlaying())
+            noiseState.store (NoiseState::idle, std::memory_order_relaxed);
+    }
+    else
+    {
+        noiseState.store (NoiseState::idle, std::memory_order_relaxed);
+    }
+
     if (! hasPendingError.exchange (false, std::memory_order_relaxed))
         return false;
 
@@ -636,7 +698,9 @@ void AudioEngine::saveSettings()
     settings->setValue ("outputChannel", outputChannel.load (std::memory_order_relaxed));
     settings->setValue ("outputMask", juce::String ((juce::int64) outputMask.load (std::memory_order_relaxed)));
     settings->setValue ("noiseLevelDb", (double) noiseLevelDb.load (std::memory_order_relaxed));
-    settings->setValue ("outputCeilingDb", (double) outputCeilingDb.load (std::memory_order_relaxed));
+    // M-3 / P0-4: 必ずベースラインの天井だけを保存する。テスト中の一時天井
+    // （temporaryOutputCeilingDb）は保存しない（テスト終了時に不正な値が残らないように）
+    settings->setValue ("outputCeilingDb", (double) outputCeilingDb.load (std::memory_order_acquire));
     settings->saveIfNeeded();
 }
 
@@ -743,6 +807,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             adoptedBufferPtr.store (appliedBuffer, std::memory_order_release);
             switchPending = false;
 
+            // 実際に鳴らすソースが確定した（フェード中の旧ソースと区別できるよう公開する。W6-3 / A-5）
+            if (changed)
+                appliedSourceAtomic.store (appliedSource, std::memory_order_release);
+
             // 構成切替のフェードアウトが終わった: まだ鳴らす要求があれば新しい構成でフェードインする
             if (pendingResumeAfterSwitch)
             {
@@ -755,6 +823,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                     position = 0;
                     playPos = 0;
                     playbackPosition.store (0, std::memory_order_relaxed);
+
+                    // スイープを実際に鳴らし始めた世代だけを進める（W6-3 / A-5）
+                    if (appliedSource == ExcitationSource::sweep)
+                        sweepStartGeneration.fetch_add (1, std::memory_order_release);
                 }
             }
         }
@@ -814,6 +886,11 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 position = 0;
                 playPos = 0;
                 playbackPosition.store (0, std::memory_order_relaxed);
+
+                // スイープを実際に鳴らし始めた世代だけを進める（W6-3 / A-5）。
+                // setSweep() によるピンクノイズのフェードアウトではここに来ない
+                if (source == ExcitationSource::sweep)
+                    sweepStartGeneration.fetch_add (1, std::memory_order_release);
             }
             break;
 
@@ -877,8 +954,9 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             break;
     }
 
-    // 天井ゲインは有限・正値だけを使う（S-8: NaN 天井で jlimit が無効化されるのを防ぐ）
-    auto ceilingGain = juce::Decibels::decibelsToGain (outputCeilingDb.load (std::memory_order_relaxed));
+    // 天井ゲインは有限・正値だけを使う（S-8: NaN 天井で jlimit が無効化されるのを防ぐ）。
+    // M-3: テスト中の一時天井が設定されていればそちらを優先する
+    auto ceilingGain = juce::Decibels::decibelsToGain (getOutputCeilingDb());
     if (! std::isfinite (ceilingGain) || ceilingGain <= 0.0f)
         ceilingGain = 0.0f;
 
@@ -1155,6 +1233,7 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     appliedMask = outputMask.load (std::memory_order_relaxed);
     appliedBuffer = activeBufferPtr.load (std::memory_order_acquire);
     adoptedBufferPtr.store (appliedBuffer, std::memory_order_release);
+    appliedSourceAtomic.store (appliedSource, std::memory_order_release); // UI 公開値を同期（W6-3 / A-5）
     switchPending = false;
     pendingResumeAfterSwitch = false;
 }
@@ -1246,6 +1325,10 @@ void AudioEngine::rescanDevices (bool forceNotify)
         return;
 
     type->scanForDevices();
+    // フォールバックは「除外前の一覧に対する既定インデックス」を、そのまま除外後の添字にしない。
+    // 名前へ解決してから濾過済み一覧と照合する（W6-4 / A-12）
+    const auto rawInputs = type->getDeviceNames (true);
+    const auto rawOutputs = type->getDeviceNames (false);
     const auto inputs = getAvailableDeviceNames (true);
     const auto outputs = getAvailableDeviceNames (false);
     const bool listChanged = (inputs != lastPhysicalInputs || outputs != lastPhysicalOutputs);
@@ -1270,13 +1353,13 @@ void AudioEngine::rescanDevices (bool forceNotify)
 
         juce::AudioDeviceManager::AudioDeviceSetup fallback = setupNow;
         if (inputGone || fallback.inputDeviceName.isEmpty())
-            fallback.inputDeviceName = ! inputs.isEmpty()
-                                         ? inputs[juce::jmax (0, type->getDefaultDeviceIndex (true))]
-                                         : juce::String();
+            fallback.inputDeviceName = selectFallbackDeviceName (rawInputs,
+                                                                type->getDefaultDeviceIndex (true),
+                                                                inputs);
         if (outputGone || fallback.outputDeviceName.isEmpty())
-            fallback.outputDeviceName = ! outputs.isEmpty()
-                                          ? outputs[juce::jmax (0, type->getDefaultDeviceIndex (false))]
-                                          : juce::String();
+            fallback.outputDeviceName = selectFallbackDeviceName (rawOutputs,
+                                                                 type->getDefaultDeviceIndex (false),
+                                                                 outputs);
 
         const auto missingName = inputGone ? setupNow.inputDeviceName : setupNow.outputDeviceName;
         const auto physicalFallback = toPhysicalSetup (fallback);
@@ -1590,7 +1673,7 @@ void AudioEngine::restoreSavedAssignment (int numInputs, int numOutputs)
 
         const auto savedCeiling = (float) settings->getDoubleValue ("outputCeilingDb", 0.0);
         const auto safeCeiling = std::isfinite (savedCeiling) ? juce::jlimit (-60.0f, 0.0f, savedCeiling) : -60.0f;
-        outputCeilingDb.store (safeCeiling, std::memory_order_relaxed);
+        outputCeilingDb.store (safeCeiling, std::memory_order_release);
     }
 
     if (settings != nullptr)
@@ -1660,6 +1743,11 @@ bool AudioEngine::checkInputHealth (juce::uint32 nowMs)
         return false; // 入力が無い構成は判定しない
 
     const int state = newBlocks == 0 ? 2 : (peak <= 0.0f ? 1 : 0);
+
+    // M-1: コールバックが止まっている（state == 2）のに停止要求も無い場合、
+    // noiseState が鳴っているまま残って UI に「発振中」が出続けるのを防ぐ
+    if (state == 2 && excitationRequest.load (std::memory_order_acquire) == 0)
+        noiseState.store (NoiseState::idle, std::memory_order_relaxed);
 
     if (state != diagLastState)
     {

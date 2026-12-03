@@ -36,6 +36,11 @@ public:
         天井の復元はフェードアウト完了後に timerTick が行う */
     void stopActiveTest();
 
+    /** アプリ終了・破棄時に呼ぶ。実行中のテストを止め、フェード完了を待たずに
+        出力レベルと一時天井を即座に元へ戻す（M-3: 通常終了時の saveSettings に
+        テスト用の天井が残らないようにする） */
+    void restoreForShutdown();
+
 private:
     void startStepTest();
     void stopTest (bool automatic);

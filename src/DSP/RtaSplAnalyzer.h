@@ -23,7 +23,9 @@ class RtaSplAnalyzer
 {
 public:
     enum class Weighting { aWeighted, cWeighted, zWeighted };
-    enum class TimeConstant { fast, slow, medium }; // Fast=125ms / Slow=1s（仕様 3.4）/ medium=0.5s（数値が読みやすい表示用。既定）
+    // Fast=125ms / Slow=1s（仕様 3.4）/ medium=0.5s（数値が読みやすい表示用。既定）
+    // avg2s〜avg30s は現場で定常音の平均を見るための長い時定数（W7-1 / A-13）
+    enum class TimeConstant { fast, slow, medium, avg2s, avg3s, avg5s, avg10s, avg30s };
 
     // ---- 設定（UIスレッドから）----
 
@@ -196,6 +198,9 @@ private:
     double fastEnergy = 0.0;   // 指数平滑された二乗値
     double slowEnergy = 0.0;
     double mediumEnergy = 0.0;
+    // 長い時定数（2 s〜30 s）用の平滑係数とエネルギー（W7-1）
+    double avg2sAlpha = 0.0, avg3sAlpha = 0.0, avg5sAlpha = 0.0, avg10sAlpha = 0.0, avg30sAlpha = 0.0;
+    double avg2sEnergy = 0.0, avg3sEnergy = 0.0, avg5sEnergy = 0.0, avg10sEnergy = 0.0, avg30sEnergy = 0.0;
     double pendingEnergy = 0.0; // まだスライスにしていない Σ y²
     int pendingSamples = 0;
     double sessionEnergyTime = 0.0; // Σ y²·dt（現在の重み付け。切替時はリセット: #119）

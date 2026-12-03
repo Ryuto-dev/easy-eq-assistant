@@ -46,6 +46,10 @@ struct SpectrumFrame
     std::vector<float> refPowerDb;             // Ref の自己パワー (dB)（S/N表示用）
     std::vector<float> measPowerDb;            // Meas の自己パワー (dB)
 
+    /** coherence が線形相関 γ² ではなく S/N の擬似コヒーレンス（S/(S+N)）か。
+        スイープ由来のフレームでは true（A-8 / W5-3）。表示側は「S/N 指標」として区別する */
+    bool coherenceIsSnrProxy = false;
+
     /** コヒーレンスが意味を持つか。平均1回では γ² は定義上すべて 1 になり
         「信頼できる」と誤表示されるため、2回以上で初めて確定とみなす（#119） */
     [[nodiscard]] bool hasReliableCoherence() const noexcept { return averages >= 2; }

@@ -38,11 +38,20 @@ int AutomationServer::start (int requestedPort, Handler newHandler, juce::String
         return port.load (std::memory_order_relaxed);
 
     handler = std::move (newHandler);
-    expectedToken = token.trim();
+    {
+        const std::lock_guard<std::mutex> lock (tokenMutex);
+        expectedToken = token.trim();
+    }
 
     // ループバックだけに束縛する（同じ Mac の外からは繋がらない）
     if (! listener.createListener (requestedPort, "127.0.0.1"))
         return 0;
+
+    // 再 start() 時に前回のレートリミット履歴が残らないようにクリアする。
+    {
+        const std::lock_guard<std::mutex> lock (rateLimitMutex);
+        requestTimes.clear();
+    }
 
     // 再 start() 用に新しい寿命トークンを作る。前回のラムダは古いトークンを
     // 参照しているため、ここで true に戻しても再び有効にはならない。
@@ -68,6 +77,69 @@ void AutomationServer::stop()
 
     // 再 start() 時に古いポートが残らないようにリセットする。
     port.store (0, std::memory_order_relaxed);
+}
+
+void AutomationServer::setRateLimitPerSecond (int maxRequestsPerSec) noexcept
+{
+    // 0 以下は「無制限」を表す。実体は dispatch() 側で判定する。
+    rateLimitPerSecond.store (maxRequestsPerSec, std::memory_order_relaxed);
+}
+
+void AutomationServer::setReadOnlyToken (juce::String token)
+{
+    const std::lock_guard<std::mutex> lock (tokenMutex);
+    readOnlyToken = token.trim();
+}
+
+bool AutomationServer::isReadOnlyCommand (const juce::String& command, const juce::var& request)
+{
+    // 状態を読むだけのコマンドは読み取り専用トークンでも許可する。
+    if (command == "ping" || command == "help" || command == "state" || command == "devices"
+        || command == "frame" || command == "spl" || command == "log"
+        || command == "snapshots" || command == "rta" || command == "align")
+        return true;
+
+    auto* object = request.getDynamicObject();
+
+    auto hasProperty = [object] (const char* name)
+    {
+        return object != nullptr && object->hasProperty (name);
+    };
+
+    // sweep は action が空（既定で status）または "status" のときだけ読み取り。
+    if (command == "sweep")
+    {
+        const auto action = object != nullptr
+                                ? object->getProperty ("action").toString().trim().toLowerCase()
+                                : juce::String();
+
+        return action.isEmpty() || action == "status";
+    }
+
+    // mtw は enabled を指定しない（現在値の取得のみ）なら読み取り。
+    if (command == "mtw")
+        return ! hasProperty ("enabled");
+
+    // venue は書き込み系プロパティが 1 つも無ければ現在値の取得とみなす。
+    if (command == "venue")
+    {
+        static const char* const writeProperties[] = {
+            "name", "temperatureC", "humidityPercent", "subCrossoverHz",
+            "roomWidthM", "roomDepthM", "roomHeightM", "systemName",
+            "micPointName", "micPointDescription", "x", "y", "z",
+            "systemX", "systemY", "systemZ"
+        };
+
+        for (auto* name : writeProperties)
+            if (hasProperty (name))
+                return false;
+
+        return true;
+    }
+
+    // noise / channel / setDevices / measurement / delay / delayDetect / temperature /
+    // report / ui / snapshotSave / snapshotDelete / systemAdd など、および未知コマンドは不可。
+    return false;
 }
 
 void AutomationServer::run()
@@ -159,8 +231,56 @@ juce::String AutomationServer::dispatch (const juce::String& line)
     if (command.isEmpty())
         return makeError (u8"cmd がありません");
 
-    if (expectedToken.isNotEmpty() && request->getProperty ("token").toString() != expectedToken)
-        return makeError (u8"token が違います");
+    // 認証とスコープ判定。両方のトークンが空なら従来通りトークン不要（後方互換）。
+    juce::String expectedTokenCopy;
+    juce::String readOnlyTokenCopy;
+
+    {
+        const std::lock_guard<std::mutex> lock (tokenMutex);
+        expectedTokenCopy = expectedToken;
+        readOnlyTokenCopy = readOnlyToken;
+    }
+
+    if (expectedTokenCopy.isNotEmpty() || readOnlyTokenCopy.isNotEmpty())
+    {
+        const auto suppliedToken = request->getProperty ("token").toString();
+        const bool fullAccess = expectedTokenCopy.isNotEmpty() && suppliedToken == expectedTokenCopy;
+
+        if (! fullAccess)
+        {
+            if (readOnlyTokenCopy.isNotEmpty() && suppliedToken == readOnlyTokenCopy)
+            {
+                if (! isReadOnlyCommand (command, parsed))
+                    return makeError (u8"読み取り専用トークンではこのコマンドを実行できません");
+            }
+            else
+            {
+                return makeError (u8"token が違います");
+            }
+        }
+    }
+
+    // レートリミット（スライディングウィンドウ）。認証通過後、ハンドラ実行（callAsync）前に判定する。
+    if (const int limit = rateLimitPerSecond.load (std::memory_order_relaxed); limit > 0)
+    {
+        const auto nowMs = juce::Time::getMillisecondCounterHiRes();
+        bool exceeded = false;
+
+        {
+            const std::lock_guard<std::mutex> lock (rateLimitMutex);
+
+            while (! requestTimes.empty() && nowMs - requestTimes.front() >= 1000.0)
+                requestTimes.pop_front();
+
+            if ((int) requestTimes.size() >= limit)
+                exceeded = true;
+            else
+                requestTimes.push_back (nowMs);
+        }
+
+        if (exceeded)
+            return makeError (u8"レート制限を超えました");
+    }
 
     if (handler == nullptr)
         return makeError (u8"ハンドラが設定されていません");

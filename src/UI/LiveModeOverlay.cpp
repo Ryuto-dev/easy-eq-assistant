@@ -17,6 +17,48 @@ namespace
 constexpr const char* settingsWeightingKey = "splWeightingId";
 constexpr const char* settingsTimeConstantKey = "splTimeConstantId2";
 
+// 時定数コンボの ID と解析器の enum の対応（RtaSplTab と同じ ID: W7-1）
+eeq::dsp::RtaSplAnalyzer::TimeConstant timeConstantForId (int id) noexcept
+{
+    using TC = eeq::dsp::RtaSplAnalyzer::TimeConstant;
+
+    switch (id)
+    {
+        case 1: return TC::fast;
+        case 2: return TC::slow;
+        case 3: return TC::medium;
+        case 4: return TC::avg2s;
+        case 5: return TC::avg3s;
+        case 6: return TC::avg5s;
+        case 7: return TC::avg10s;
+        case 8: return TC::avg30s;
+        default: break;
+    }
+
+    return TC::medium;
+}
+
+// 表示単位の接尾辞（dB(A) Fast / dB(A) 5s Avg など: W7-1）。
+// 先頭の空白は重量表示の後ろにそのまま連結するため
+juce::String timeConstantSuffix (eeq::dsp::RtaSplAnalyzer::TimeConstant timeConstant)
+{
+    using TC = eeq::dsp::RtaSplAnalyzer::TimeConstant;
+
+    switch (timeConstant)
+    {
+        case TC::fast:   return " Fast";
+        case TC::slow:   return " Slow";
+        case TC::medium: return " 0.5s";
+        case TC::avg2s:  return " 2s Avg";
+        case TC::avg3s:  return " 3s Avg";
+        case TC::avg5s:  return " 5s Avg";
+        case TC::avg10s: return " 10s Avg";
+        case TC::avg30s: return " 30s Avg";
+    }
+
+    return " 0.5s";
+}
+
 // 経過時間を秒まで出す（本番中に「いま何分何秒」が分かるように）: 1:02:03 / 12:34
 juce::String formatElapsed (double seconds)
 {
@@ -192,10 +234,16 @@ LiveModeOverlay::LiveModeOverlay (eeq::audio::AudioEngine& engineIn)
     addAndMakeVisible (thresholdLockToggle);
     updateThresholdLockState();
 
-    // SPL の時定数（Fast/Slow）と重み付け（A/C/Z）をヘッダーから直接切り替える（仕様 §4）
-    timeConstantCombo.addItem (strings::splFast, 1);
-    timeConstantCombo.addItem (strings::splSlow, 2);
+    // SPL の時定数と重み付け（A/C/Z）をヘッダーから直接切り替える（仕様 §4）
+    // 長い平均時間（2 s〜30 s）も RtaSplTab と同じ ID・ラベルで選べる（W7-1）
+    timeConstantCombo.addItem ("Fast", 1);
+    timeConstantCombo.addItem ("Slow", 2);
     timeConstantCombo.addItem ("0.5 s", 3);
+    timeConstantCombo.addItem ("2 s Avg", 4);
+    timeConstantCombo.addItem ("3 s Avg", 5);
+    timeConstantCombo.addItem ("5 s Avg", 6);
+    timeConstantCombo.addItem ("10 s Avg", 7);
+    timeConstantCombo.addItem ("30 s Avg", 8);
     styleCombo (timeConstantCombo);
     timeConstantCombo.onChange = [this] { applyTimeConstantFromCombo(); };
     addAndMakeVisible (timeConstantCombo);
@@ -215,7 +263,11 @@ LiveModeOverlay::LiveModeOverlay (eeq::audio::AudioEngine& engineIn)
     outputBadge.setColour (juce::TextButton::buttonColourId, theme::get (theme::ColourId::danger));
     outputBadge.setColour (juce::TextButton::textColourOffId, juce::Colours::white);
     outputBadge.getProperties().set ("eeqRole", "status");
-    outputBadge.onClick = [this] { engine.stopExcitation(); };
+    outputBadge.onClick = [this]
+    {
+        eeq::log::write ("excitation: stopped from live mode badge");
+        engine.stopExcitation();
+    };
     addChildComponent (outputBadge);
     hintLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     addAndMakeVisible (hintLabel);
@@ -255,9 +307,7 @@ void LiveModeOverlay::applyThresholdsFromCombos()
 void LiveModeOverlay::applyTimeConstantFromCombo()
 {
     const auto id = timeConstantCombo.getSelectedId();
-    engine.getSplAnalyzer().setTimeConstant (id == 1 ? eeq::dsp::RtaSplAnalyzer::TimeConstant::fast
-                                           : id == 2 ? eeq::dsp::RtaSplAnalyzer::TimeConstant::slow
-                                                     : eeq::dsp::RtaSplAnalyzer::TimeConstant::medium);
+    engine.getSplAnalyzer().setTimeConstant (timeConstantForId (id));
 
     // RtaSplTab と同じキーへ保存し、次回起動時も同じ時定数で始まる
     if (settings != nullptr)
@@ -291,7 +341,12 @@ void LiveModeOverlay::syncAnalyzerControls()
 
     const auto timeConstant = analyzer.getTimeConstant();
     timeConstantCombo.setSelectedId (timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::fast ? 1
-                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::slow ? 2 : 3,
+                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::slow ? 2
+                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::medium ? 3
+                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::avg2s ? 4
+                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::avg3s ? 5
+                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::avg5s ? 6
+                                   : timeConstant == eeq::dsp::RtaSplAnalyzer::TimeConstant::avg10s ? 7 : 8,
                                      juce::dontSendNotification);
 }
 
@@ -309,6 +364,9 @@ void LiveModeOverlay::beginLiveMode()
 {
     setVisible (true);
     keepAwake = std::make_unique<eeq::core::KeepAwake>(); // 画面スリープ防止（仕様 5.4）
+
+    // 前セッションの Leq / Peak / 開始からの積算を持ち越さない（W6-5 / A-7）
+    engine.getSplAnalyzer().resetSpl();
 
     // SPLログ: 1秒ごとにCSVへ自動保存（仕様 5.4）
     const auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
@@ -383,8 +441,7 @@ void LiveModeOverlay::timerTick()
         const auto unit = juce::String (weighting == eeq::dsp::RtaSplAnalyzer::Weighting::aWeighted ? "dB(A)"
                                         : weighting == eeq::dsp::RtaSplAnalyzer::Weighting::cWeighted ? "dB(C)"
                                                                                                       : "dB(Z)")
-                        + (analyzer.getTimeConstant() == eeq::dsp::RtaSplAnalyzer::TimeConstant::slow   ? " Slow"
-                         : analyzer.getTimeConstant() == eeq::dsp::RtaSplAnalyzer::TimeConstant::fast ? " Fast" : " 0.5s");
+                        + timeConstantSuffix (analyzer.getTimeConstant());
 
         unitText = unit + (calibrated ? juce::String() : juce::String (u8"（相対 dBFS）"));
         peakLabel.setText (unit + "    " + strings::splPeakLabel + ": " + juce::String (spl.peakDb, 1) + " dB",
@@ -419,10 +476,13 @@ void LiveModeOverlay::timerTick()
 
     // 1秒ごとの履歴とCSV保存（仕様 5.4）。履歴はログの成否と切り離す（issue #149: ログが失敗しても止めない）
     const auto now = juce::Time::getCurrentTime();
+    juce::int64 lastLogMs = lastLogTime.toMilliseconds();
 
-    if ((now.toMilliseconds() - lastLogTime.toMilliseconds()) >= 1000)
+    // 30 Hz タイマーの端数を蓄積しない（W6-5 / A-6）。1 秒ちょうどの時刻を基準に CSV に書く
+    if (advanceLogSchedule (now.toMilliseconds(), lastLogMs) > 0)
     {
-        lastLogTime = now;
+        lastLogTime = juce::Time (lastLogMs);
+        const auto stamp = lastLogTime.formatted ("%H:%M:%S");
 
         if (spl.hasSignal)
         {
@@ -438,7 +498,7 @@ void LiveModeOverlay::timerTick()
                 for (size_t b = 0; b < bandDb.size(); ++b)
                     bandDb[b] = (float) (10.0 * std::log10 (std::max (spectrumEnergySum[b] / spectrumSamples, 1.0e-30)));
 
-                if (! eeq::core::SpectrumLog::append (spectrumLogFile, spectrumCentres, now.formatted ("%H:%M:%S"),
+                if (! eeq::core::SpectrumLog::append (spectrumLogFile, spectrumCentres, stamp,
                                                       spl.currentDb, spl.leq1minDb, bandDb))
                 {
                     spectrumLogActive = false;
@@ -450,7 +510,7 @@ void LiveModeOverlay::timerTick()
             }
 
             if (loggingActive
-                && ! eeq::core::exporters::appendSplLogLine (currentLogFile, now.formatted ("%H:%M:%S"),
+                && ! eeq::core::exporters::appendSplLogLine (currentLogFile, stamp,
                                                              spl.currentDb, spl.leq1minDb, spl.leq15minDb,
                                                              spl.leqSessionDb, spl.peakDb))
             {
@@ -507,7 +567,9 @@ juce::Rectangle<float> LiveModeOverlay::historyPlotArea() const
 
     // ウォーターフォールと上下に分け、右端=現在の時間軸を揃える（仕様 5.4.1）
     if (waterfallVisible)
-        area = area.removeFromTop ((int) ((float) area.getHeight() * 0.42f)).withTrimmedBottom (6.0f);
+        area = area.removeFromTop ((int) ((float) area.getHeight() * 0.42f)).withTrimmedBottom (6.0f)
+                   // 左の dB 目盛り帯 34 px をウォーターフォールと揃える（#162）
+                   .withTrimmedLeft (34.0f);
 
     return area;
 }
@@ -824,7 +886,15 @@ void LiveModeOverlay::paintHistory (juce::Graphics& g, const juce::Rectangle<flo
         g.setColour (theme::get (theme::ColourId::grid).withAlpha (0.45f));
         g.drawHorizontalLine ((int) y, area.getX(), area.getRight());
         g.setColour (theme::get (theme::ColourId::gridText));
-        g.drawText (juce::String (db), (int) area.getX(), (int) y - 7, 34, 14, juce::Justification::centredLeft);
+
+        // ウォーターフォール表示時はプロットが左 34 px 詰められているので、目盛り数字は
+        // その余白帯へ右寄せで描く（プロット左端と重ならない: #162）
+        if (waterfallVisible)
+            g.drawText (juce::String (db), (int) area.getX() - 34, (int) y - 7, 30, 14,
+                        juce::Justification::centredRight);
+        else
+            g.drawText (juce::String (db), (int) area.getX(), (int) y - 7, 34, 14,
+                        juce::Justification::centredLeft);
     }
 
     // しきい値の線（注意 / 上限）。相対表示（未校正）では SPL しきい値と比較できないので描かない
@@ -841,12 +911,16 @@ void LiveModeOverlay::paintHistory (juce::Graphics& g, const juce::Rectangle<flo
         juce::Path path;
         const auto n = (int) historySpl.size();
 
-        for (int i = 0; i < n; ++i)
+        // ウォーターフォール表示時は 5 分（waterfallSeconds）、通常は 60 分（historySeconds）の
+        // スパンで描く（#162）。履歴自体は 60 分ぶん保持したまま末尾だけを使う
+        const int spanSeconds = waterfallVisible ? waterfallSeconds : historySeconds;
+        const auto drawCount = juce::jmin (n, spanSeconds);
+        const auto firstIndex = n - drawCount;
+
+        for (int i = 0; i < drawCount; ++i)
         {
-            // 右端が「今」。60分幅に対して履歴の位置を打つ
-            const auto x = area.getX()
-                         + (float) (historySeconds - n + i) / (float) (historySeconds - 1) * area.getWidth();
-            const auto db = juce::jlimit (dbLo, dbHi, historySpl[(size_t) i]);
+            const auto x = historyPointX (area.getX(), area.getWidth(), spanSeconds, drawCount, i);
+            const auto db = juce::jlimit (dbLo, dbHi, historySpl[(size_t) (firstIndex + i)]);
             const auto y = yOf (db);
 
             if (i == 0)
@@ -959,7 +1033,7 @@ void LiveModeOverlay::resized()
         controls.removeFromRight (10);
         weightingCombo.setBounds (controls.removeFromRight (58).withSizeKeepingCentre (58, 30));
         controls.removeFromRight (6);
-        timeConstantCombo.setBounds (controls.removeFromRight (82).withSizeKeepingCentre (82, 30));
+        timeConstantCombo.setBounds (controls.removeFromRight (96).withSizeKeepingCentre (96, 30));
         controls.removeFromRight (12);
 
         // 出力中バッジ: 200〜300px を保証する（1100px でも幅 2px に潰れない。仕様 §4）

@@ -349,3 +349,90 @@ TEST (SweepAnalysis, ModerateSnrLundebyTailReducesTruncationBias)
             EXPECT_NEAR (band.t20, rt, rt * 0.15);
     }
 }
+
+// W5-3 / A-8: 残響室（RT60 = 0.5 s）のスイープ IR で、FDW（周波数依存窓）が矩形窓より
+// 高域（1〜10 kHz）の位相崩壊を大幅に抑え、擬似コヒーレンス（S/N 指標）を明示すること
+TEST (SweepAnalysis, FdwReducesHighFreqPhaseWrapInReverberantRoom)
+{
+    const double fs = 48000.0;
+    // 直接音に対して残響が大きめ（矩形 320 ms 窓では位相が折り返す）の部屋
+    const auto room = makeRoom (fs, 5.0, 0.5, 1.0e-5f, 0.025f);
+
+    eeq::dsp::SweepImpulse impulse;
+    ASSERT_TRUE (eeq::dsp::deconvolveSweep (room.ref, room.meas, fs, impulse));
+
+    eeq::dsp::SpectrumFrame fdw, rectangular;
+    eeq::dsp::frameFromSweep (impulse, 16384, impulse.peakIndex, fdw, true);
+    eeq::dsp::frameFromSweep (impulse, 16384, impulse.peakIndex, rectangular, false);
+
+    EXPECT_TRUE (fdw.coherenceIsSnrProxy);
+    EXPECT_TRUE (rectangular.coherenceIsSnrProxy);
+
+    const auto binHz = fs / (double) fdw.fftSize;
+    double sumFdw = 0.0, sumRect = 0.0;
+    int count = 0;
+
+    for (size_t k = 1; k < fdw.phaseDeg.size(); ++k)
+    {
+        const auto f = (double) k * binHz;
+
+        if (f < 1000.0 || f > 10000.0)
+            continue;
+
+        sumFdw += std::abs ((double) fdw.phaseDeg[k]);
+        sumRect += std::abs ((double) rectangular.phaseDeg[k]);
+        ++count;
+    }
+
+    ASSERT_GT (count, 100);
+    const auto meanFdw = sumFdw / (double) count;
+    const auto meanRect = sumRect / (double) count;
+    std::printf ("FDW phase error %.1f deg (rect %.1f deg)\n", meanFdw, meanRect);
+
+    EXPECT_LT (meanFdw, 45.0);              // 直接音位相（0°）から大きく崩れない
+    EXPECT_GT (meanRect, 50.0);             // 矩形窓は残響で折り返す
+    EXPECT_LT (meanFdw, meanRect * 0.7);    // FDW で大幅に改善
+}
+
+// W7-3 / A-15: 大ホール想定（RT = 3.0 s、テール 5 s）で T20 / T30 が ±10 % に入り、
+// 打ち切りテール補正を入れても明瞭度（C50 / D50）が IR からの直接計算と整合すること
+TEST (SweepAnalysis, LongReverbTailAndClarityMatchesEdc)
+{
+    const double fs = 48000.0;
+    const double rt = 3.0;
+    const int n = (int) (fs * 5.0); // 5 s の取り込み（2 s では足りない大ホール）
+
+    std::mt19937 rng (17);
+    std::normal_distribution<float> gauss (0.0f, 1.0f);
+
+    std::vector<float> ir ((size_t) n, 0.0f);
+    ir[0] = 0.5f;
+    const auto decay = std::log (1000.0) / rt; // 振幅で 60 dB / rt
+    for (int i = (int) (fs * 0.005); i < n; ++i)
+        ir[(size_t) i] += 0.02f * gauss (rng) * (float) std::exp (-decay * (double) i / fs);
+    for (int i = 0; i < n; ++i)
+        ir[(size_t) i] += 1.0e-5f * gauss (rng); // 極小の雑音床
+
+    // 雑音区間は残響が十分落ちた最後の 300 ms（analyseReverb の雑音区間では大ホールの残響と重なる）
+    const int noiseStart = (int) (fs * 4.7);
+    const auto band = eeq::dsp::sweepdetail::analyseBand (ir, (int) (fs * 0.01), noiseStart, n, fs, 0.0);
+
+    EXPECT_NEAR (band.t20, rt, rt * 0.10);
+    EXPECT_NEAR (band.t30, rt, rt * 0.10);
+    ASSERT_TRUE (band.hasClarity);
+
+    // IR から直接数えた明瞭度（テール補正は打ち切り以降の外挿で、5 s 取り込みでは残余が小さい）
+    double e50 = 0.0, total = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const auto e = (double) ir[(size_t) i] * ir[(size_t) i];
+        total += e;
+        if ((double) i / fs < 0.050)
+            e50 += e;
+    }
+
+    EXPECT_NEAR (band.d50, e50 / total, 0.03);
+    EXPECT_NEAR (band.c50, 10.0 * std::log10 (e50 / (total - e50)), 0.5);
+    std::printf ("RT3s: T20 %.2f s, T30 %.2f s, C50 %.2f dB, D50 %.3f\n",
+                 band.t20, band.t30, band.c50, band.d50);
+}

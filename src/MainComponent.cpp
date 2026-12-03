@@ -9,6 +9,7 @@
 #endif
 
 #include "Core/Log.h"
+#include "Core/DelayService.h"
 #include "Core/RoomReport.h"
 #include "DSP/ImpulseResponseBuilder.h"
 #include "DSP/SystemAlignment.h"
@@ -39,6 +40,11 @@ MainComponent::MainComponent()
       liveOverlay (engine)
 {
     context.sweep = &sweepSession;
+    // スイープ IR の直接音ピークをそのまま遅延として自動適用へ結線する（W5-3 / #163）
+    sweepSession.onSweepDelayDetected = [this] (double peakSamples)
+    {
+        delayTab.applySweepDetectedDelay (peakSamples);
+    };
     eeq::log::write ("--- Easy EQ assistant started --- v" + juce::String (eeq::buildinfo::version) + " commit " + eeq::buildinfo::commit
                      + " built " + eeq::buildinfo::builtAt);
     setOpaque (true);
@@ -46,6 +52,13 @@ MainComponent::MainComponent()
     // アプリ全体の LookAndFeel（ダイアログ・メニューもテーマに追従させる: issue #132）
     applyLookAndFeelColours();
     juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel);
+
+    // macOS メニューバー（H-2）: 「表示」メニューで完全な生位相を切り替える
+    uiState.showUncorrectedRawPhase.store (appPropertiesStorage.properties.getUserSettings()
+                                               ->getBoolValue ("showUncorrectedRawPhase", false));
+#if JUCE_MAC
+    juce::MenuBarModel::setMacMainMenu (this);
+#endif
 
     setupPage.onError = [this] (const juce::String& message) { showError (message); };
     setupPage.onResetDataRequested = [this] { resetDisplayedSessionData(); };
@@ -262,6 +275,7 @@ MainComponent::MainComponent()
     // CoreAudioの入力オープンと許可要求が重なると、この環境ではTCCが
     // ダイアログを出さずに自動拒否する（probe.app では正常にダイアログが出ることを確認済み）
     const auto micStatus = eeq::mic::getStatus();
+    lastMicStatus = micStatus;
     eeq::log::write (juce::String ("mic permission: ")
                      + (micStatus == eeq::mic::Status::granted ? "granted"
                         : micStatus == eeq::mic::Status::denied ? "DENIED"
@@ -277,6 +291,7 @@ MainComponent::MainComponent()
                 return;
 
             eeq::log::write (granted ? "mic permission: granted" : "mic permission: DENIED by user");
+            safeThis->lastMicStatus = granted ? eeq::mic::Status::granted : eeq::mic::Status::denied;
             safeThis->engine.openInitialDevice();
             safeThis->applySplCalibrationForCurrentInputDevice();
         });
@@ -325,22 +340,32 @@ MainComponent::MainComponent()
         if (settings->getBoolValue ("automationServer", true))
         {
             auto token = juce::SystemStats::getEnvironmentVariable ("EEA_AUTOMATION_TOKEN", {});
+            auto tokenFile = settings->getFile().getParentDirectory().getChildFile ("automation.token");
+
+            // トークンの決定順: 環境変数 → 0600 のトークンファイル → 旧設定（後方互換）→ 新規生成
+            if (token.isEmpty() && tokenFile.existsAsFile())
+                token = tokenFile.loadFileAsString().trim();
 
             if (token.isEmpty())
-                token = settings->getValue ("automationToken");
+                token = settings->getValue ("automationToken"); // 後方互換移行
 
             if (token.isEmpty())
-            {
                 token = juce::Uuid().toDashedString();
-                settings->setValue ("automationToken", token);
-                settings->saveIfNeeded();
-            }
+
+            // EasyEQAssistant.xml への平文トークン保存を廃止する（C-3 / P0-1）
+            settings->removeValue ("automationToken");
+            settings->saveIfNeeded();
+
+            // 読み取り専用トークン（任意）。指定時は読み取り系コマンドだけを許可する
+            const auto readOnlyToken = juce::SystemStats::getEnvironmentVariable ("EEA_AUTOMATION_RO_TOKEN", {});
+
+            if (readOnlyToken.isNotEmpty())
+                automationServer.setReadOnlyToken (readOnlyToken);
 
             const auto requestedPort = settings->getIntValue ("automationPort", 47823);
 
             // トークンをログへ平文で出さない（S-3 / issue #155）。アプリ設定ディレクトリに
             // automation.token を 0600 で作り、ログにはファイルパスだけを残す
-            auto tokenFile = settings->getFile().getParentDirectory().getChildFile ("automation.token");
             tokenFile.getParentDirectory().createDirectory();
             tokenFile.replaceWithText (token);
 #if JUCE_MAC || JUCE_LINUX || JUCE_BSD
@@ -447,6 +472,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         o->setProperty ("snapshots", (int) project.snapshots().size());
         o->setProperty ("page", currentPage);
         o->setProperty ("outputCeilingDb", (double) engine.getOutputCeilingDb());
+        o->setProperty ("showUncorrectedRawPhase", uiState.showUncorrectedRawPhase.load());
 
         eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
 
@@ -719,6 +745,14 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
         if (action == "start")
         {
+            // levelDb を省略した場合も、現在の出力レベルが安全上限を超えていたら開始しない（P0-1 / C-3）
+            const auto currentLevel = (double) engine.getNoiseLevelDb();
+
+            if (currentLevel > (double) eeq::audio::AudioEngine::outputLevelLimitDb
+                || currentLevel > (double) eeq::audio::AudioEngine::maxSafeNoiseLevelDbForCeiling (engine.getOutputCeilingDb()))
+                return makeError (juce::String (
+                    u8"現在の出力レベルが安全上限を超えています。levelDb を下げてから開始してください"));
+
             // 励起ソースが校正信号やスイープのままになっていることがあるので、
             // ピンクノイズを明示してから鳴らす（UI のノイズボタンと同じ）
             engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::pinkNoise);
@@ -749,8 +783,11 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             return makeError (juce::String (u8"samples か ms を指定してください"));
 
         samples = juce::jlimit (0, eeq::dsp::MeasurementEngine::maxReferenceDelaySamples, samples);
-        measurement.setReferenceDelaySamples (samples);
-        uiState.appliedDelaySamples.store ((double) samples);
+
+        eeq::core::DelayService::DelayTargets targets;
+        targets.appliedDelaySamples = &uiState.appliedDelaySamples;
+        targets.measurement = &measurement;
+        eeq::core::DelayService::applyDelaySamples ((double) samples, targets);
 
         auto* o = new juce::DynamicObject();
         o->setProperty ("samples", samples);
@@ -1009,17 +1046,24 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         if (! estimate.valid)
             return makeError (juce::String (u8"遅延を検出できませんでした（励起が鳴っているか、Ref/Meas の割り当てを確認してください）"));
 
-        project.currentSession().phaseMeasured = true;
         bool applied = false;
 
         if (has ("apply") && (bool) args->getProperty ("apply"))
         {
             const auto samples = juce::jlimit (0, eeq::dsp::MeasurementEngine::maxReferenceDelaySamples,
                                                (int) std::lround (estimate.delaySamples));
-            measurement.setReferenceDelaySamples (samples);
-            uiState.appliedDelaySamples.store ((double) samples);
+
+            eeq::core::DelayService::DelayTargets targets;
+            targets.appliedDelaySamples = &uiState.appliedDelaySamples;
+            targets.measurement = &measurement;
+            eeq::core::DelayService::applyDelaySamples ((double) samples, targets);
+            eeq::core::DelayService::markPhaseMeasured (project.currentSession().phaseMeasured);
             applied = true;
             eeq::log::write ("automation: delay detected and applied " + juce::String (samples) + " samples");
+        }
+        else
+        {
+            project.currentSession().phaseMeasured = true;
         }
 
         auto* o = new juce::DynamicObject();
@@ -1283,12 +1327,21 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
         if (action == "start")
         {
+            // 現在の出力レベルが安全上限を超えていたらスイープを開始しない（P0-1 / C-3）
+            const auto currentLevel = (double) engine.getNoiseLevelDb();
+
+            if (currentLevel > (double) eeq::audio::AudioEngine::outputLevelLimitDb
+                || currentLevel > (double) engine.getOutputCeilingDb() - 3.5)
+                return makeError (juce::String (
+                    u8"現在の出力レベルが安全上限を超えています。levelDb を下げてから開始してください"));
+
             sweepSession.startSweep (has ("seconds") ? getDouble ("seconds") : 10.0);
             eeq::log::write ("automation: sweep started");
         }
         else if (action == "stop")
         {
             engine.stopExcitation();
+            eeq::log::write ("automation: sweep stop requested");
         }
         else if (action != "status")
         {
@@ -1362,6 +1415,10 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
 MainComponent::~MainComponent()
 {
+    // 破棄前にメニューバーから外す（ダングリングポインタ防止。H-2）
+#if JUCE_MAC
+    juce::MenuBarModel::setMacMainMenu (nullptr);
+#endif
     automationServer.stop();
     stopTimer();
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
@@ -1375,6 +1432,7 @@ MainComponent::~MainComponent()
 
     // 鳴らしたまま閉じてもポップ音を出さない（issue #105）: フェードアウトが終わるまで待ってから閉じる
     engine.fadeOutAndWait (400);
+    limitTab.restoreForShutdown(); // テスト中の一時天井を保存前に戻す（M-3 / P0-4）
     engine.saveSettings();
     // 最終保存は同期的に行う（自動保存がワーカースレッドのまま終了すると、
     // 終了処理に書き込みが殺されて失われる可能性があるため）。
@@ -1471,6 +1529,44 @@ bool MainComponent::handleEscapeKey (const juce::KeyPress& key)
     return false;
 }
 
+//==============================================================================
+// macOS メニューバー（H-2）
+
+juce::StringArray MainComponent::getMenuBarNames()
+{
+    return { juce::String (u8"表示") };
+}
+
+juce::PopupMenu MainComponent::getMenuForIndex (int topLevelMenuIndex, const juce::String&)
+{
+    juce::PopupMenu menu;
+
+    if (topLevelMenuIndex == 0)
+        menu.addItem (1,
+                      juce::String (u8"完全な生位相（ループバック・マイク補正もバイパス）"),
+                      true,
+                      uiState.showUncorrectedRawPhase.load());
+
+    return menu;
+}
+
+void MainComponent::menuItemSelected (int menuItemID, int)
+{
+    if (menuItemID != 1)
+        return;
+
+    const auto next = ! uiState.showUncorrectedRawPhase.load();
+    uiState.showUncorrectedRawPhase.store (next);
+
+    if (auto* settings = appPropertiesStorage.properties.getUserSettings())
+    {
+        settings->setValue ("showUncorrectedRawPhase", next);
+        settings->saveIfNeeded();
+    }
+
+    menuItemsChanged();
+}
+
 void MainComponent::paint (juce::Graphics& g)
 {
     // ダーク/ライトテーマ（仕様 5.）。グラフの下地は各ビューが描く
@@ -1548,6 +1644,7 @@ void MainComponent::prepareScreenshot (int page, bool light, bool live, bool mea
             if (safeThis == nullptr)
                 return;
             safeThis->engine.startExcitation();
+            eeq::log::write ("excitation: start requested (screenshot measure)");
             safeThis->engine.getMeasurement().startMeasurement();
         });
     }
@@ -1662,6 +1759,20 @@ void MainComponent::timerCallback()
     updateModalEscapeListener();
     const auto nowMs = juce::Time::getMillisecondCounter();
 
+    // 起動時に拒否されていたマイク許可が OS 設定で後から付与されたら、自動で開き直す（M-2）
+    if (lastMicStatus == eeq::mic::Status::denied && (nowMs - lastMicPermissionCheckMs) >= 2000u)
+    {
+        lastMicPermissionCheckMs = nowMs;
+
+        if (eeq::mic::getStatus() == eeq::mic::Status::granted)
+        {
+            lastMicStatus = eeq::mic::Status::granted;
+            eeq::log::write ("mic permission: granted after startup; reopening input devices");
+            engine.reopenDevices();
+            applySplCalibrationForCurrentInputDevice();
+        }
+    }
+
     if (engine.consumeUiWatchdogStop())
     {
         uiWatchdogWarningUntilMs = nowMs + 3000u;
@@ -1680,7 +1791,13 @@ void MainComponent::timerCallback()
 
     // 適用中の遅延で Ref を時間合わせする（issue #106: 位相表示だけでなく H1 とコヒーレンスの偏りを無くす）
     {
-        const auto applied = uiState.suspendReferenceDelay.load() ? 0.0 : uiState.appliedDelaySamples.load();
+        // ループバック校正中（suspendReferenceDelay）は、自動推定した仮の往復遅延を優先する（W5-1）。
+        // 仮遅延が未設定（0.5 サンプル未満）のときだけ従来どおり 0 にする
+        const auto suspended = uiState.suspendReferenceDelay.load();
+        const auto tempLoopback = uiState.loopbackTempRefDelaySamples.load();
+        const auto applied = suspended
+                                 ? (tempLoopback > 0.5 ? tempLoopback : 0.0)
+                                 : uiState.appliedDelaySamples.load();
         const auto wanted = juce::jlimit (0, eeq::dsp::MeasurementEngine::maxReferenceDelaySamples,
                                           (int) std::lround (std::isfinite (applied) ? applied : 0.0));
 
@@ -1885,8 +2002,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
         if (auto* focused = juce::Component::getCurrentlyFocusedComponent())
         {
             if (dynamic_cast<juce::TextEditor*> (focused) != nullptr ||
-                dynamic_cast<juce::ComboBox*> (focused) != nullptr ||
-                dynamic_cast<juce::TextEditor*> (focused) != nullptr)
+                dynamic_cast<juce::ComboBox*> (focused) != nullptr)
             {
                 return false;
             }
@@ -1914,9 +2030,15 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
     if (key == 'n' || key == 'N')
     {
         if (engine.isNoiseAudible())
+        {
             engine.stopExcitation();
+            eeq::log::write ("excitation: stop requested (N key)");
+        }
         else
+        {
             engine.startExcitation();
+            eeq::log::write ("excitation: start requested (N key)");
+        }
 
         return true;
     }
@@ -1986,9 +2108,19 @@ void MainComponent::resetDisplayedSessionData()
                               self.engine.clearClipLatches();
                               self.sweepSession.clearResult();
 
-                              self.uiState.appliedDelaySamples.store (0.0);
+                              eeq::core::DelayService::DelayTargets delayTargets;
+                              delayTargets.appliedDelaySamples = &self.uiState.appliedDelaySamples;
+                              eeq::core::DelayService::clearDelay (delayTargets);
+                              self.uiState.loopbackTempRefDelaySamples.store (0.0);
                               self.uiState.manualDelayMs.store (0.0);
                               self.uiState.showRawPhase.store (false);
+                              self.uiState.showUncorrectedRawPhase.store (false);
+                              if (auto* settings = self.appPropertiesStorage.properties.getUserSettings())
+                              {
+                                  settings->setValue ("showUncorrectedRawPhase", false);
+                                  settings->saveIfNeeded();
+                              }
+                              self.menuItemsChanged();
                               self.uiState.proposedBands.clear();
                               self.uiState.targetPoints.clear();
                               self.uiState.predictionPoints.clear();

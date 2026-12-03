@@ -74,6 +74,7 @@ void FrequencyGraphView::setLiveFrame (const eeq::dsp::SpectrumFrame& frame, int
     cachedLivePoints.reset();
     appliedDelaySamples = delaySamples;
     showRawPhase = rawPhase;
+    liveCoherenceIsSnrProxy = frame.coherenceIsSnrProxy;
     livePointsAreCached = false;
     smoothingDenom = smoothingOctDenom;
     dataDirty = true;
@@ -90,6 +91,7 @@ void FrequencyGraphView::setLiveFrameCached (std::shared_ptr<const std::vector<e
 
     const bool changed = cachedLivePoints != points || currentFrameShared != frame
                       || smoothingOctDenom != smoothingDenom || rawPhase != showRawPhase
+                      || frame->coherenceIsSnrProxy != liveCoherenceIsSnrProxy
                       || std::abs (delaySamples - appliedDelaySamples) > 1.0e-9 || ! livePointsAreCached;
 
     if (! changed)
@@ -111,6 +113,7 @@ void FrequencyGraphView::setLiveFrameCached (std::shared_ptr<const std::vector<e
     currentFrameShared = std::move (frame);
     cachedLivePoints = std::move (points);
     livePointsAreCached = true;
+    liveCoherenceIsSnrProxy = currentFrameShared->coherenceIsSnrProxy;
     appliedDelaySamples = delaySamples;
     showRawPhase = rawPhase;
     smoothingDenom = smoothingOctDenom;
@@ -125,6 +128,7 @@ void FrequencyGraphView::clearLive()
     cachedLivePoints.reset();
     columns.clear();
     livePointsAreCached = false;
+    liveCoherenceIsSnrProxy = false;
     dataDirty = false;
     repaint();
 }
@@ -637,7 +641,7 @@ void FrequencyGraphView::paint (juce::Graphics& g)
         };
         caption (ampArea, strings::graphAmpCaption);
         caption (phaseRect, strings::graphPhaseCaption);
-        caption (cohRect, strings::graphCohCaption);
+        caption (cohRect, liveCoherenceIsSnrProxy ? strings::graphSnrCaption : strings::graphCohCaption);
     }
 
     // ---- 振幅エリア: dBグリッド ----
@@ -691,7 +695,8 @@ void FrequencyGraphView::paint (juce::Graphics& g)
             g.setColour (grid);
             g.drawLine (cohRect.getX(), y, cohRect.getRight(), y, 1.0f);
             g.setColour (gridText);
-            g.drawText (c == 1.0f ? strings::gammaSquared + " 1" : juce::String (c, 1),
+            const auto axisLabel = liveCoherenceIsSnrProxy ? strings::graphSnrAxisLabel : strings::gammaSquared;
+            g.drawText (c == 1.0f ? axisLabel + " 1" : juce::String (c, 1),
                         2, (int) y - 7, dBLabelStripWidth - 2, 14, juce::Justification::centredRight);
         }
 

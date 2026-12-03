@@ -1,6 +1,7 @@
 # タスク指示書: <T00X>-<slug>
 
 - 担当ワーカー: `implementer` / `reviewer` / `chore`
+- 使用モデル / 選定理由: `<provider/model>`（`~/.orchestra-eval/model-notes.md` に基づく選定理由を 1 行）
 - ブランチ / worktree: `<branch-name>`（例: `.worktrees/T001-<slug>`）
 - 期限目安: <目安時間・回数>
 

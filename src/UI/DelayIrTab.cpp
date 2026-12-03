@@ -15,64 +15,6 @@
 namespace eeq::ui
 {
 
-namespace
-{
-/** ループバック測定の妥当性検証（issue #31）。不合格の理由を返す（空文字なら合格）。
-    ケーブル直結の電気系統は「無音でなく・高コヒーレンス・平坦」であることを使って、
-    部屋の測定結果を誤って補正として保存することを防ぐ */
-// ループバックに必要な平均回数。FIFO で保持数が 16 未満に設定されていてもその上限で判定する
-int loopbackRequiredAverages (int capacity) noexcept { return juce::jlimit (4, 16, capacity); }
-
-juce::String validateLoopbackFrame (const eeq::dsp::SpectrumFrame& frame, int requiredAverages)
-{
-    if (frame.fftSize < 256 || frame.averages < requiredAverages)
-        return juce::String (u8"平均が不足しています（") + juce::String (requiredAverages)
-             + juce::String (u8"回以上の平均が必要です）");
-
-    // 無音でないこと: Meas 入力の実効パワーが -60 dBFS を超える bin がある
-    float bestMeas = -300.0f;
-
-    for (const auto power : frame.measPowerDb)
-        bestMeas = std::max (bestMeas, power);
-
-    if (bestMeas < -60.0f)
-        return juce::String (u8"入力に信号がありません（出力→入力の接続と、入力chの割り当てを確認してください）");
-
-    // 100 Hz〜10 kHz の bin について、コヒーレンス ≥ 0.95 が 80% 以上、
-    // 振幅が ±3 dB 以内（=範囲6 dB以内）であること
-    const auto binWidth = frame.sampleRate / (double) frame.fftSize;
-    const auto kLo = juce::jlimit (1, (int) frame.transfer.size() - 1, (int) std::ceil (100.0 / binWidth));
-    const auto kHi = juce::jlimit (1, (int) frame.transfer.size() - 1, (int) std::floor (10000.0 / binWidth));
-
-    if (kHi <= kLo)
-        return juce::String (u8"FFTサイズに対して検証帯域が取れません");
-
-    int coherentCount = 0, totalCount = 0;
-    auto minDb = 1.0e30f;
-    auto maxDb = -1.0e30f;
-
-    for (int k = kLo; k <= kHi; ++k)
-    {
-        ++totalCount;
-
-        if (frame.coherence[(size_t) k] >= 0.95f)
-            ++coherentCount;
-
-        minDb = std::min (minDb, frame.magnitudeDb[(size_t) k]);
-        maxDb = std::max (maxDb, frame.magnitudeDb[(size_t) k]);
-    }
-
-    if (totalCount == 0 || (double) coherentCount / (double) totalCount < 0.8)
-        return juce::String (u8"ループバックになっていません（マイク入力に部屋の音が入っています。通常測定を止めてから押してください）");
-
-    if (maxDb - minDb > 6.0f)
-        return juce::String (u8"周波数特性が平坦ではありません（±3 dB以内が必要です。現在の差: ")
-             + juce::String (maxDb - minDb, 1) + juce::String (u8" dB）");
-
-    return {};
-}
-} // namespace
-
 // 系統リストのモデル
 class DelayIrTab::SystemListModel : public juce::ListBoxModel
 {
@@ -162,6 +104,7 @@ DelayIrTab::DelayIrTab (UiContext& context)
     addAndMakeVisible (phatToggle);
 
     rawPhaseToggle.setButtonText (strings::delayRawPhaseToggle);
+    rawPhaseToggle.setTooltip (strings::delayRawPhaseTooltip);
     rawPhaseToggle.onClick = [this]
     {
         ctx.state.showRawPhase.store (rawPhaseToggle.getToggleState());
@@ -225,10 +168,11 @@ DelayIrTab::DelayIrTab (UiContext& context)
     delayProposalLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     addAndMakeVisible (delayProposalLabel);
 
-    distanceCheckLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
+    // P1-5: 距離の妥当性・警告は見落とさないよう、通常より一段大きく・意味色で表示する
+    styleLabelWithColour (distanceCheckLabel, theme::ColourId::text, 13.0f, false);
     addAndMakeVisible (distanceCheckLabel);
 
-    manualWarnLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::warn));
+    styleLabelWithColour (manualWarnLabel, theme::ColourId::danger, 13.0f, true);
     addAndMakeVisible (manualWarnLabel);
 
     // 手動入力（ms と m が連動。仕様 3.3.2）
@@ -263,11 +207,10 @@ DelayIrTab::DelayIrTab (UiContext& context)
             return;
         }
 
-        ctx.state.manualDelayMs.store (ms);
-        ctx.state.appliedDelaySamples.store (eeq::acoustics::samplesForDelayMs (ms, sampleRate));
-        tempAtDelayApply = ctx.state.airTemperatureC.load();
+        eeq::core::DelayService::applyDelayMs (ms, sampleRate, delayTargets (false));
         manualWarnLabel.setText ({}, juce::dontSendNotification);
         eeq::log::write (juce::String ("delay: manually applied ") + juce::String (ms, 2) + " ms");
+        repaint();
     };
     addAndMakeVisible (manualApplyButton);
     manualDistanceEditor.onTextChange = [this]
@@ -363,6 +306,21 @@ DelayIrTab::DelayIrTab (UiContext& context)
             g.fillRoundedRectangle (card.toFloat(), 10.0f);
             g.setColour (theme::get (theme::ColourId::controlOutline));
             g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 10.0f, 1.0f);
+        }
+
+        // P1-5: ディレイタワー用途で提案が出ているとき、強調1行の背景に薄いアクセント枠を描く
+        if (compareTowerEmphasised)
+        {
+            const auto area = compareTowerLabel.getBounds().toFloat();
+
+            if (! area.isEmpty())
+            {
+                const auto frameArea = area.expanded (4.0f, 2.0f);
+                g.setColour (theme::get (theme::ColourId::accent).withAlpha (0.10f));
+                g.fillRoundedRectangle (frameArea, 6.0f);
+                g.setColour (theme::get (theme::ColourId::accent).withAlpha (0.45f));
+                g.drawRoundedRectangle (frameArea.reduced (0.5f), 6.0f, 1.0f);
+            }
         }
     };
 
@@ -906,8 +864,8 @@ void DelayIrTab::paint (juce::Graphics& g)
     {
         const auto x = timeToX (ms);
         g.drawLine (x, irArea.getBottom(), x, irArea.getBottom() - 4.0f, 1.0f);
-        g.drawText (juce::String (juce::roundToInt (ms)), (int) x - 18, (int) irArea.getBottom() + 2, 36, 12,
-                    juce::Justification::centred);
+        g.drawText (juce::String (juce::roundToInt (peakAligned ? ms - peakMs : ms)), (int) x - 18,
+                    (int) irArea.getBottom() + 2, 36, 12, juce::Justification::centred);
     }
 
     // 曲線はグラフの枠の中だけに描く（下限より小さい値が下のカードへはみ出さないように）
@@ -1017,7 +975,7 @@ void DelayIrTab::runDelayMeasurement (bool forceApply)
     usePhat = phatToggle.getToggleState();
     lastEstimate = ctx.engine.getMeasurement().estimateCurrentDelay (usePhat);
     if (lastEstimate.valid)
-        ctx.project.currentSession().phaseMeasured = true;
+        eeq::core::DelayService::markPhaseMeasured (ctx.project.currentSession().phaseMeasured);
     hasEstimate = true;
     updateDelayReadout();
 
@@ -1046,7 +1004,7 @@ void DelayIrTab::trackDelayStep()
     const auto oldMs = eeq::acoustics::delayMsForSamples (ctx.state.appliedDelaySamples.load(), sampleRate);
     const auto result = tracker.feed (estimate.valid, newMs, oldMs);
     if (estimate.valid)
-        ctx.project.currentSession().phaseMeasured = true;
+        eeq::core::DelayService::markPhaseMeasured (ctx.project.currentSession().phaseMeasured);
     const auto confidence = juce::String (u8"（確からしさ ") + juce::String (estimate.confidence, 0)
                           + juce::String (u8"、") + juce::String (result.stableReadings) + "/" + juce::String (tracker.stableCount)
                           + juce::String (u8" 回一致）");
@@ -1103,6 +1061,21 @@ void DelayIrTab::trackDelayStep()
     trackStatusLabel.setText (text, juce::dontSendNotification);
 }
 
+eeq::core::DelayService::DelayTargets DelayIrTab::delayTargets (bool markPhaseMeasured)
+{
+    eeq::core::DelayService::DelayTargets targets;
+    targets.appliedDelaySamples = &ctx.state.appliedDelaySamples;
+    targets.manualDelayMs = &ctx.state.manualDelayMs;
+    targets.airTemperatureC = &ctx.state.airTemperatureC;
+    targets.tempAtApply = &tempAtDelayApply;
+    targets.phaseMeasured = markPhaseMeasured ? &ctx.project.currentSession().phaseMeasured : nullptr;
+
+    // Ref の遅延補償は MainComponent が適用値から一元管理している（issue #106）。
+    // ここで二重に書き込まないよう measurement は渡さない
+    targets.measurement = nullptr;
+    return targets;
+}
+
 void DelayIrTab::setAppliedDelayMs (double ms, const juce::String& reason)
 {
     const auto sampleRate = ctx.engine.getCurrentSampleRate();
@@ -1110,13 +1083,13 @@ void DelayIrTab::setAppliedDelayMs (double ms, const juce::String& reason)
     if (sampleRate <= 0.0 || ! std::isfinite (ms))
         return;
 
-    ctx.state.appliedDelaySamples.store (eeq::acoustics::samplesForDelayMs (ms, sampleRate));
-    tempAtDelayApply = ctx.state.airTemperatureC.load();
     // 測定済みの IR から遅延を決めた時点で「遅延・位相」の完了マークを立てる
-    ctx.project.currentSession().phaseMeasured = true;
+    eeq::core::DelayService::applyDelayMs (ms, sampleRate, delayTargets (true));
+
     manualDelayEditor.setText (juce::String (ms, 2), juce::dontSendNotification);
     refreshDistanceFromManualDelay();
     eeq::log::write ("delay: " + reason + " " + juce::String (ms, 3) + " ms");
+    repaint();
 }
 
 void DelayIrTab::mouseDown (const juce::MouseEvent& event)
@@ -1131,11 +1104,12 @@ void DelayIrTab::mouseDown (const juce::MouseEvent& event)
                              : (cachedIr && ! cachedIr->samples.empty()) ? cachedIr.get()
                              : nullptr;
 
-        if (irToSnap != nullptr && irToSnap->sampleRate > 0.0)
+        if (irToSnap != nullptr && irToSnap->sampleRate > 0.0
+            && ! event.mods.isShiftDown() && ! event.mods.isAltDown())
         {
             const auto n = (int) irToSnap->samples.size();
             const auto sr = irToSnap->sampleRate;
-            const auto halfWindowMs = juce::jlimit (0.5, 3.0, (lastIrT1 - lastIrT0) * 0.04);
+            const auto halfWindowMs = juce::jlimit (0.5, 1.0, (lastIrT1 - lastIrT0) * 0.04);
             const auto centerIdx = (int) std::lround (ms * sr / 1000.0);
             const auto halfIdx = (int) std::ceil (halfWindowMs * sr / 1000.0);
             const auto lo = juce::jlimit (0, n - 1, centerIdx - halfIdx);
@@ -1183,29 +1157,17 @@ void DelayIrTab::updateDelayReadout()
     const auto ms = eeq::acoustics::delayMsForSamples (lastEstimate.delaySamples, sampleRate);
 
     // 内部参照では、測った遅延は「アプリが出した瞬間 → 出力機器 → スピーカー → 空気 → マイク → 入力機器」の全体。
-    // 機器のレイテンシ（数十 ms）が大半なので、距離に直すときは差し引く。差し引く量は
-    // ループバック補正があればその往復遅延、無ければ OS が申告する入出力のレイテンシ
-    // （スピーカー内部の DSP 処理は申告されないことが多く、その分は残る）
+    // 機器のレイテンシを差し引いて空間伝播時間・距離を出す。H-1: ループバック校正が無いときは
+    // OS 申告値を差し引かない（バッファサイズ込みの安全側値のため、距離を過小／負にする）。
     const bool internalRef = ctx.engine.isRefInternal();
-    double systemMs = 0.0;
-    juce::String systemSource;
+    const auto decomposition = eeq::core::DelayService::decomposeDelay (
+        lastEstimate.delaySamples, sampleRate, temperature, internalRef,
+        ctx.correction.isActive() && ctx.state.loopbackEnabled.load(),
+        ctx.correction.getRoundtripDelaySamples(),
+        ctx.engine.getReportedRoundTripLatency());
 
-    if (internalRef)
-    {
-        if (ctx.correction.isActive() && ctx.state.loopbackEnabled.load())
-        {
-            systemMs = eeq::acoustics::delayMsForSamples (ctx.correction.getRoundtripDelaySamples(), sampleRate);
-            systemSource = strings::delaySystemFromLoopback;
-        }
-        else
-        {
-            systemMs = eeq::acoustics::delayMsForSamples ((double) ctx.engine.getReportedRoundTripLatency(), sampleRate);
-            systemSource = strings::delaySystemFromOs;
-        }
-    }
-
-    const auto acousticMs = juce::jmax (0.0, ms - systemMs);
-    const auto metres = eeq::acoustics::distanceMetresForDelay (acousticMs, temperature);
+    const auto acousticMs = decomposition.acousticMs;
+    const auto metres = decomposition.distanceMetres;
     const auto feet = metres * 3.28084;
 
     if (internalRef)
@@ -1218,10 +1180,20 @@ void DelayIrTab::updateDelayReadout()
                                      + "  /  " + juce::String (metres, 2) + " m  /  " + juce::String (feet, 1) + " ft",
                                  juce::dontSendNotification);
 
+    if (decomposition.osLatencyUncertain)
+    {
+        // H-1: OS 申告値は上限目安で、差し引くと距離が負になる。距離は確定しない
+        distanceCheckLabel.setText (strings::delayOsLatencyUncertain, juce::dontSendNotification);
+        manualWarnLabel.setText ({}, juce::dontSendNotification);
+        return;
+    }
+
     // 提案値の妥当性チェック（仕様 3.3.2）: 距離を算出して確認を促す
     const auto checkText = internalRef
-        ? strings::delayBreakdownPrefix + juce::String (systemMs, 1) + " ms" + systemSource
-              + strings::delayBreakdownRest + juce::String (acousticMs, 1) + juce::String (u8" ms ≈ ") + juce::String (metres, 1) + " m"
+        ? strings::delayBreakdownPrefix + juce::String (decomposition.systemMs, 1) + " ms"
+              + strings::delaySystemFromLoopback
+              + strings::delayBreakdownRest + juce::String (acousticMs, 1) + juce::String (u8" ms ≈ ")
+              + juce::String (metres, 1) + " m"
               + strings::delayBreakdownNote
         : strings::delayDistanceCheckLabel + " " + juce::String (metres, 1) + " " + strings::delayDistanceCheckSuffix;
     distanceCheckLabel.setText (checkText, juce::dontSendNotification);
@@ -1230,7 +1202,8 @@ void DelayIrTab::updateDelayReadout()
     const auto manualMetres = manualDistanceEditor.getText().getDoubleValue();
 
     if (manualMetres > 0.0 && std::abs (manualMetres - metres) > manualMetres * 0.10)
-        manualWarnLabel.setText (strings::delayDistanceMismatch, juce::dontSendNotification);
+        manualWarnLabel.setText (juce::String (u8"⚠ ") + strings::delayDistanceMismatch,
+                                 juce::dontSendNotification);
     else
         manualWarnLabel.setText ({}, juce::dontSendNotification);
 }
@@ -1240,10 +1213,7 @@ void DelayIrTab::applyDelay()
     if (! hasEstimate || ! lastEstimate.valid)
         return;
 
-    ctx.state.appliedDelaySamples.store (lastEstimate.delaySamples);
-    tempAtDelayApply = ctx.state.airTemperatureC.load(); // 温度ずれ予測の基準（仕様 3.8）
-    // 測定で得た有効な推定遅延を適用したので「遅延・位相」の完了マークを立てる
-    ctx.project.currentSession().phaseMeasured = true;
+    eeq::core::DelayService::applyDelaySamples (lastEstimate.delaySamples, delayTargets (true));
     eeq::log::write (juce::String ("delay: applied ") + juce::String (lastEstimate.delaySamples, 2) + " samples");
 
     // 手動入力欄に値を反映する（ms）
@@ -1264,11 +1234,45 @@ void DelayIrTab::applyDelay()
                                     juce::dontSendNotification);
         delayProposalLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     }
+
+    repaint();
 }
 
 void DelayIrTab::clearDelay()
 {
-    ctx.state.appliedDelaySamples.store (0.0);
+    eeq::core::DelayService::clearDelay (delayTargets (false));
+    repaint();
+}
+
+void DelayIrTab::applySweepDetectedDelay (double peakSamples)
+{
+    // スイープ由来の IR ピークをそのまま位相補正の遅延として使う（W5-3 / #163）。
+    // 手動で合わせた遅延を上書きしないよう、未設定か「検出即適用」オンのときだけ適用する
+    if (! std::isfinite (peakSamples) || peakSamples < 0.0)
+        return;
+
+    const auto sampleRate = ctx.engine.getCurrentSampleRate();
+
+    if (! std::isfinite (sampleRate) || sampleRate <= 0.0)
+        return;
+
+    if (std::abs (ctx.state.appliedDelaySamples.load()) >= 0.5 && ! autoApplyDelay)
+        return;
+
+    eeq::core::DelayService::applyDelaySamples (peakSamples, delayTargets (true));
+
+    lastEstimate = {};
+    lastEstimate.delaySamples = peakSamples;
+    lastEstimate.valid = true;
+    hasEstimate = true;
+
+    const auto ms = eeq::acoustics::delayMsForSamples (peakSamples, sampleRate);
+    manualDelayEditor.setText (juce::String (ms, 2), juce::dontSendNotification);
+    refreshDistanceFromManualDelay();
+    updateDelayReadout();
+    repaint();
+
+    eeq::log::write ("delay: applied sweep-detected peak " + juce::String (peakSamples, 2) + " samples");
 }
 
 void DelayIrTab::clearDisplayedData()
@@ -1320,7 +1324,7 @@ void DelayIrTab::refreshDistanceFromManualDelay()
 void DelayIrTab::measureLoopback()
 {
     // 進行中は無視（ボタンは「測定中…」になり無効化されている）
-    if (loopbackRanging)
+    if (isLoopbackActive())
         return;
 
     // 安全確認（2026-12 リデザイン）: 直結していないまま測ると、部屋の音を
@@ -1334,16 +1338,18 @@ void DelayIrTab::measureLoopback()
 void DelayIrTab::startLoopbackMeasurement()
 {
     // 出力→入力のループバック測定（仕様 6.1）。1回のクリックで
-    // 「励起開始 → 測定開始 → 平均が溜まるまで待つ → 検証して保存 → 停止」を自動で行う
-    //（issue #17: 押しても何も起きないをなくす。issue #31: 誤った保存を防ぐ）
-    if (loopbackRanging)
+    // 「励起開始 → ハードウェア往復遅延の推定・仮適用 → 平均が溜まるまで待つ →
+    //  検証して保存 → 停止」を自動で行う（issue #17/#31/#163 / W5-1）
+    if (isLoopbackActive())
         return; // 進行中は無視（ボタンは「測定中…」になり無効化されている）
 
     auto& measurement = ctx.engine.getMeasurement();
 
-    // 往復遅延だけの系を測るので、Ref の遅延補償は一時的に外す（issue #106。外さないと
-    // 直前に適用していた音響の遅延ぶん時間がずれ、コヒーレンスが落ちて検証に通らない）
+    // 往復遅延だけの系を測るので、Ref の遅延補償は一時的に外す（issue #106）。
+    // 遅延検出後は loopbackTempRefDelaySamples に仮適用する（W5-1）
     ctx.state.suspendReferenceDelay.store (true);
+    ctx.state.loopbackTempRefDelaySamples.store (0.0);
+    measurement.setReferenceDelaySamples (0);
 
     // ループバック専用の測定としてやり直す。通常測定の平均を使わないので、
     // 測定中の部屋の応答を誤って保存することがない
@@ -1352,18 +1358,20 @@ void DelayIrTab::startLoopbackMeasurement()
     ctx.engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::pinkNoise);
     ctx.engine.startExcitation();
 
-    loopbackRanging = true;
+    loopbackPhase = LoopbackPhase::rangingDelay;
     loopbackDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (12.0);
+    loopbackPhaseStart = juce::Time::getCurrentTime();
     loopbackMeasureButton.setEnabled (false);
     loopbackMeasureButton.setButtonText (strings::loopbackMeasuring);
     loopbackStatusLabel.setText (juce::String (u8"ループバックを測定中です（出力→入力をケーブルで接続してください）"),
                                  juce::dontSendNotification);
-    eeq::log::write ("loopback: measurement started (waiting for averages)");
+    eeq::log::write ("loopback: measurement started (ranging delay)");
 }
 
 void DelayIrTab::finishLoopbackMeasurement()
 {
-    loopbackRanging = false;
+    loopbackPhase = LoopbackPhase::idle;
+    ctx.state.loopbackTempRefDelaySamples.store (0.0);
     ctx.state.suspendReferenceDelay.store (false);
     loopbackMeasureButton.setEnabled (true);
     loopbackMeasureButton.setButtonText (strings::loopbackMeasureButton);
@@ -1375,20 +1383,41 @@ void DelayIrTab::finishLoopbackMeasurement()
     eeq::dsp::SpectrumFrame frame;
     measurement.copyLatestResult (frame);
 
-    const auto error = validateLoopbackFrame (frame, loopbackRequiredAverages (measurement.getAverageCapacity()));
+    const auto requiredAverages = eeq::core::DelayService::loopbackRequiredAverages (measurement.getAverageCapacity());
+    const auto detail = eeq::core::DelayService::validateLoopbackFrameDetailed (frame, requiredAverages);
 
-    if (error.isNotEmpty())
+    // 推定遅延（診断表示用）。不合格でも「何サンプルで見えていたか」を残す
+    auto estimate = measurement.estimateCurrentDelay (false);
+
+    if (! estimate.valid)
+        estimate = measurement.estimateCurrentDelay (true);
+
+    if (detail.error.isNotEmpty())
     {
-        // 検証に落ちたものは保存しない（issue #31: 誤った補正で以降の全測定を汚染しない）
-        loopbackStatusLabel.setText (error, juce::dontSendNotification);
+        // 検証に落ちたものは保存しない（issue #31: 誤った補正で以降の全測定を汚染しない）。
+        // 実測の中央値 γ²・振幅レンジ・推定遅延を出して、部屋の音か非平坦かを切り分けられるようにする
+        const auto estimatedSamples = estimate.valid && std::isfinite (estimate.delaySamples)
+                                          ? estimate.delaySamples
+                                          : frame.refDelaySamples;
+        const auto diagnostic = juce::String (u8"（中央値 γ² ") + juce::String (detail.medianCoherence, 2)
+                              + juce::String (u8"、振幅レンジ ") + juce::String (detail.bandRangeDb, 1)
+                              + juce::String (u8" dB、推定遅延 ") + juce::String (estimatedSamples, 1)
+                              + juce::String (u8" サンプル）");
+        loopbackStatusLabel.setText (detail.error + diagnostic, juce::dontSendNotification);
         loopbackStatusLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::danger));
-        eeq::log::write ("loopback: validation FAILED: " + error);
+        eeq::log::write ("loopback: validation FAILED: " + detail.error + diagnostic);
         return;
     }
 
-    const auto estimate = measurement.estimateCurrentDelay (false);
+    // frame.refDelaySamples は測定中に仮適用した D_hw（＝エンジンが Ref を遅らせた量）。
+    // estimateCurrentDelay() は生の Ref/Meas から全体の往復遅延を返すため、その値をそのまま
+    // 合算する（負小数を切り捨てる std::max は使わない。W5-1 / T034）
+    const auto totalDelay = (estimate.valid && std::isfinite (estimate.delaySamples)
+                             && estimate.delaySamples >= 0.0)
+                                ? estimate.delaySamples
+                                : frame.refDelaySamples;
     const auto refMode = ctx.currentReferenceMode();
-    ctx.correction.setCorrection (frame, estimate.valid ? estimate.delaySamples : 0.0, refMode);
+    ctx.correction.setCorrection (frame, totalDelay, refMode);
 
     // 補正をアプリ設定へ保存する（issue #21: 再起動で消えない）。
     // どの配線・レートで測ったかも一緒に残す。fftSize/レートが変わった場合は
@@ -1401,25 +1430,26 @@ void DelayIrTab::finishLoopbackMeasurement()
 
     // ProjectStore にも frame と delay を保存（.eea プロジェクトファイル永続化用）
     ctx.project.setSystemCorrection (ctx.correction);
-    ctx.project.setSystemCorrectionFrame (frame, estimate.valid ? estimate.delaySamples : 0.0, (int) refMode);
+    ctx.project.setSystemCorrectionFrame (frame, totalDelay, (int) refMode);
 
     // ループバック校正でも位相（複素応答）を実測しているので「遅延・位相」の完了マークを立てる
     ctx.project.currentSession().notePhaseFrame (frame);
 
     eeq::log::write (juce::String ("loopback correction measured: delay=")
                      + juce::String (ctx.correction.getRoundtripDelaySamples(), 2) + " samples, averages="
-                     + juce::String (frame.averages));
+                     + juce::String (frame.averages) + ", medianCoherence=" + juce::String (detail.medianCoherence, 2));
     updateLoopbackUi();
 }
 
 void DelayIrTab::cancelLoopback()
 {
-    if (! loopbackRanging)
+    if (! isLoopbackActive())
         return;
 
     // 緊急停止に連動して、進行中のループバック測定を破棄する（S-4）。
     // 検証・保存は行わず、平均も残さない
-    loopbackRanging = false;
+    loopbackPhase = LoopbackPhase::idle;
+    ctx.state.loopbackTempRefDelaySamples.store (0.0);
     ctx.state.suspendReferenceDelay.store (false);
     ctx.engine.getMeasurement().stopMeasurement();
     ctx.engine.stopExcitation();
@@ -1449,31 +1479,73 @@ void DelayIrTab::updateLoopbackUi()
 
 void DelayIrTab::processLoopbackRanging()
 {
-    // ループバック校正の自動進行（issue #17/#31/#55）: 平均が溜まったら検証して保存、
-    // 期限を過ぎたら理由を出して止める。タブ非表示のときも MainComponent の
-    // timerTickBackground() 経由で必ず評価される（鳴りっぱなしを防ぐ）
-    if (! loopbackRanging)
+    // ループバック校正の自動進行（issue #17/#31/#55/#163）:
+    //  - rangingDelay: フェードイン完了＋バッファ充填を待ってハードウェア往復遅延 D_hw を推定し、
+    //    仮の Ref 遅延として適用してから平均を取り直す（W5-1）
+    //  - averaging: 平均が溜まったら検証して保存、期限を過ぎたら理由を出して止める
+    // タブ非表示のときも MainComponent の timerTickBackground() 経由で必ず評価される
+    if (! isLoopbackActive())
         return;
 
-    // 進行確認はロックフリーの平均回数のみで行う（issue #67: DSPロック＋459KBコピーを回避）
-    const auto avg = ctx.engine.getMeasurement().getAveragesLockFree();
+    auto& measurement = ctx.engine.getMeasurement();
+    const auto now = juce::Time::getCurrentTime();
+    const auto requiredAverages = eeq::core::DelayService::loopbackRequiredAverages (measurement.getAverageCapacity());
 
-    if (avg >= loopbackRequiredAverages (ctx.engine.getMeasurement().getAverageCapacity()))
+    const auto stopWithError = [this] (const juce::String& message)
     {
-        finishLoopbackMeasurement();
-    }
-    else if (juce::Time::getCurrentTime() > loopbackDeadline)
-    {
-        loopbackRanging = false;
+        loopbackPhase = LoopbackPhase::idle;
+        ctx.state.loopbackTempRefDelaySamples.store (0.0);
         ctx.state.suspendReferenceDelay.store (false);
         loopbackMeasureButton.setEnabled (true);
         loopbackMeasureButton.setButtonText (strings::loopbackMeasureButton);
         ctx.engine.stopExcitation();
         ctx.engine.getMeasurement().stopMeasurement();
-        loopbackStatusLabel.setText (
-            juce::String (u8"測定できませんでした（入力に信号が届いていません。出力→入力の接続と入力chの割り当てを確認してください）"),
-            juce::dontSendNotification);
-        eeq::log::write ("loopback: deadline reached with averages=" + juce::String (avg));
+        loopbackStatusLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::danger));
+        loopbackStatusLabel.setText (message, juce::dontSendNotification);
+        eeq::log::write ("loopback: " + message);
+    };
+
+    if (loopbackPhase == LoopbackPhase::rangingDelay)
+    {
+        // 発振開始直後はフェードイン（約 0.3 s）と 32768 サンプルの充填待ちが必要（約 0.9 s）
+        if ((now - loopbackPhaseStart).inSeconds() < 0.9)
+            return;
+
+        auto estimate = measurement.estimateCurrentDelay (false);
+
+        if (! estimate.valid)
+            estimate = measurement.estimateCurrentDelay (true);
+
+        if (estimate.valid && std::isfinite (estimate.delaySamples) && estimate.delaySamples >= 0.0)
+        {
+            const auto hardwareDelaySamples = estimate.delaySamples;
+            ctx.state.loopbackTempRefDelaySamples.store (hardwareDelaySamples);
+            measurement.setReferenceDelaySamples ((int) std::lround (hardwareDelaySamples));
+            measurement.resetAverages();
+            loopbackPhase = LoopbackPhase::averaging;
+
+            loopbackStatusLabel.setText (juce::String (u8"往復遅延 ")
+                                             + juce::String (hardwareDelaySamples, 1)
+                                             + juce::String (u8" サンプルを検出。平均を取っています…"),
+                                         juce::dontSendNotification);
+            eeq::log::write ("loopback: ranging estimated hardware delay="
+                             + juce::String (hardwareDelaySamples, 2) + " samples (averaging)");
+            return;
+        }
+
+        if (now > loopbackDeadline)
+            stopWithError (juce::String (u8"測定できませんでした（遅延を検出できません。出力→入力の接続と入力chの割り当てを確認してください）"));
+
+        return;
+    }
+
+    if (loopbackPhase == LoopbackPhase::averaging)
+    {
+        // 進行確認はロックフリーの平均回数のみで行う（issue #67: DSPロック＋459KBコピーを回避）
+        if (measurement.getAveragesLockFree() >= requiredAverages)
+            finishLoopbackMeasurement();
+        else if (now > loopbackDeadline)
+            stopWithError (juce::String (u8"測定できませんでした（入力に信号が届いていません。出力→入力の接続と入力chの割り当てを確認してください）"));
     }
 }
 
@@ -1495,7 +1567,7 @@ void DelayIrTab::autoDelayStep()
     if (measuring && ! wasMeasuringForAutoDelay)
     {
         // 測定を始めた: 遅延が未設定なら、鳴り始めてから約 3 秒（30Hz × 90）で検出する
-        autoDelayPending = std::abs (ctx.state.appliedDelaySamples.load()) < 0.5 && ! loopbackRanging;
+        autoDelayPending = std::abs (ctx.state.appliedDelaySamples.load()) < 0.5 && ! isLoopbackActive();
         autoDelayTicks = 0;
     }
 
@@ -1505,7 +1577,7 @@ void DelayIrTab::autoDelayStep()
         return;
 
     // 測定を止めた・手動で遅延を入れた・ループバック校正を始めたときはやめる
-    if (! measuring || loopbackRanging || std::abs (ctx.state.appliedDelaySamples.load()) >= 0.5)
+    if (! measuring || isLoopbackActive() || std::abs (ctx.state.appliedDelaySamples.load()) >= 0.5)
     {
         autoDelayPending = false;
         return;
@@ -1528,7 +1600,7 @@ void DelayIrTab::autoDelayStep()
 
     autoDelayPending = false;
     lastEstimate = estimate;
-    ctx.project.currentSession().phaseMeasured = true;
+    eeq::core::DelayService::markPhaseMeasured (ctx.project.currentSession().phaseMeasured);
     hasEstimate = true;
     updateDelayReadout();
     applyDelay();
@@ -1641,6 +1713,8 @@ void DelayIrTab::updateCompare()
         compareTowerLabel.setText ({}, juce::dontSendNotification);
         comparePolarityLabel.setText ({}, juce::dontSendNotification);
         compareCrossoverLabel.setText ({}, juce::dontSendNotification);
+        compareTowerEmphasised = false;
+        rightContent.repaint();
         return;
     }
 
@@ -1867,15 +1941,29 @@ void DelayIrTab::updateCompare()
             valuesText = juce::String (u8"「") + proposalDelaySystem2 + juce::String (u8"」 +")
                        + juce::String (proposalDelayMs2, 1) + juce::String (u8" ms ／ ") + valuesText;
 
-        compareTowerLabel.setText (useName + juce::String (u8"：") + valuesText
+        // P1-5 / 仕様 3.3.1: ディレイタワーの用途では、提案ディレイを距離に換算して併記する
+        juce::String distanceText;
+
+        if (compareUseCombo.getSelectedId() == 2 && std::isfinite (proposalDelayMs) && proposalDelayMs > 0.0)
+        {
+            const auto towerMetres = eeq::acoustics::distanceMetresForDelay (
+                proposalDelayMs, ctx.state.airTemperatureC.load());
+            distanceText = juce::String (u8"（約 ") + juce::String (towerMetres, 1) + juce::String (u8" m）");
+        }
+
+        compareTowerLabel.setText (useName + juce::String (u8"：") + valuesText + distanceText
                                        + juce::String (u8"／極性 ") + (proposalInvert ? juce::String (u8"反転")
                                                                                       : juce::String (u8"そのまま")),
                                    juce::dontSendNotification);
+        compareTowerEmphasised = compareUseCombo.getSelectedId() == 2;
     }
     else
     {
         compareTowerLabel.setText (useName + juce::String (u8"：データ不足で推定できません"), juce::dontSendNotification);
+        compareTowerEmphasised = false;
     }
+
+    rightContent.repaint();
 }
 
 void DelayIrTab::syncCrossoverEditorFromVenue()
@@ -1916,9 +2004,12 @@ void DelayIrTab::resized()
     irExportButton.setBounds (irHeader.removeFromRight (170).withSizeKeepingCentre (170, 28));
     irTitle.setBounds (irHeader);
     auto toggles = irArea.removeFromBottom (24);
-    etcToggle.setBounds (toggles.removeFromLeft (170));
-    peakAlignToggle.setBounds (toggles.removeFromLeft (190));
-    rawPhaseToggle.setBounds (toggles.removeFromLeft (150));
+    // H-2: 「遅延補正前の位相」は長いため、右端の残り幅いっぱいに配分する（目安 175px）。
+    // 幅が足りないときは自動で縮み、テキストは ToggleButton 側で省略される
+    const auto togglesWidth = juce::jmax (0, toggles.getWidth());
+    etcToggle.setBounds (toggles.removeFromLeft (juce::jmin (170, togglesWidth * 30 / 100)));
+    peakAlignToggle.setBounds (toggles.removeFromLeft (juce::jmin (190, togglesWidth * 34 / 100)));
+    rawPhaseToggle.setBounds (toggles);
     irArea.removeFromBottom (22); // 時間の目盛りの数字
     irArea.removeFromTop (4);
     irPlotArea = irArea;

@@ -27,6 +27,43 @@ public:
     /** 30Hzタイマーから呼ぶ（MainComponent側で統一して呼ぶ） */
     void timerTick();
 
+    /** 単体テスト用: 1 秒ログスケジュールの進行（W6-5）。
+        30 Hz タイマーの端数で間隔が 1 秒をわずかに超えても、`lastLogMs += 1000` で
+        正確に 1 秒刻みを保つ（`lastLogMs = nowMs` にすると端数が毎回蓄積して欠損する）。
+        `nowMs - lastLogMs >= 3000` と大きく遅延したときだけ `lastLogMs = nowMs` に
+        再同期して 1 ステップ進める。戻り値は進めたステップ数 */
+    static int advanceLogSchedule (juce::int64 nowMs, juce::int64& lastLogMs)
+    {
+        if (nowMs - lastLogMs < 1000)
+            return 0;
+
+        if (nowMs - lastLogMs >= 3000)
+        {
+            lastLogMs = nowMs;
+            return 1;
+        }
+
+        int steps = 0;
+
+        while (nowMs - lastLogMs >= 1000)
+        {
+            lastLogMs += 1000;
+            ++steps;
+        }
+
+        return steps;
+    }
+
+    /** 単体テスト用: SPL 推移の X 座標（右端が「今」）。
+        spanSeconds は表示スパン（ウォーターフォール表示時は 5 分=300、通常は 60 分=3600） */
+    static float historyPointX (float areaX, float areaWidth, int spanSeconds, int drawCount, int index) noexcept
+    {
+        if (spanSeconds <= 1 || drawCount <= 0 || index < 0 || index >= drawCount)
+            return areaX;
+
+        return areaX + (float) (spanSeconds - drawCount + index) / (float) (spanSeconds - 1) * areaWidth;
+    }
+
     /** 本番モードの開始/終了。終了時は必ず呼ぶ（ログ停止・スリープ防止解除） */
     void beginLiveMode();
     void endLiveMode();
@@ -117,7 +154,8 @@ private:
 
     LongPressButton exitButton;
     juce::TextButton waterfallButton;
-    // 仕様 §4: ヘッダーから SPL の時定数（Fast/Slow）・重み付け（A/C/Z）を直接切り替える
+    // 仕様 §4: ヘッダーから SPL の時定数（Fast/Slow/0.5 s/2〜30 s Avg）・重み付け（A/C/Z）を
+    // 直接切り替える（W7-1 で長い平均時間を追加）
     juce::ComboBox timeConstantCombo, weightingCombo;
     // しきい値コンボの誤タッチ防止ロック（既定ロック。トグルを押した時だけ編集できる）
     juce::ToggleButton thresholdLockToggle;

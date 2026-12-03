@@ -245,10 +245,48 @@ namespace sweepdetail
     }
 }
 
+namespace sweepdetail
+{
+    /** 短い窓の伝達関数を周波数 f で補間する（MultiTimeWindow::interpolateTransfer と同じ:
+        複素数をそのまま線形補間すると隣接 bin の位相差で振幅が落ちて偽のノッチになるため、
+        振幅とアンラップ位相を別々に補間して再構成する） */
+    inline std::complex<double> interpolateSegment (const std::vector<std::complex<float>>& spectrum, int winSize,
+                                                    double sampleRate, double f)
+    {
+        if (winSize <= 0 || spectrum.size() < 2 || ! (sampleRate > 0.0))
+            return {};
+
+        const auto pos = f * (double) winSize / sampleRate;
+        const auto i0 = juce::jlimit<size_t> (0, spectrum.size() - 2, (size_t) pos);
+        const auto t = juce::jlimit (0.0, 1.0, pos - (double) i0);
+        const std::complex<double> a (spectrum[i0].real(), spectrum[i0].imag());
+        const std::complex<double> b (spectrum[i0 + 1].real(), spectrum[i0 + 1].imag());
+
+        const auto magA = std::abs (a);
+        const auto magB = std::abs (b);
+        const auto mag = magA + (magB - magA) * t;
+
+        double phase = 0.0;
+
+        if (magA > 0.0 && magB > 0.0)
+            phase = std::arg (a) + std::remainder (std::arg (b) - std::arg (a), 2.0 * juce::MathConstants<double>::pi) * t;
+        else if (magB > 0.0)
+            phase = std::arg (b);
+        else if (magA > 0.0)
+            phase = std::arg (a);
+
+        return std::polar (mag, phase);
+    }
+}
+
 /** スイープの IR から、ユーザーの FFT サイズの伝達関数フレームを作る。
     refDelaySamples: 時間合わせ（Ref を遅らせる量）。ノイズ測定と同じく、その分を位相から除いたフレームになる。
-    コヒーレンスの代わりに、同じ長さの雑音区間（IR の中ほど）との比から γ² = S/(S+N) を入れる */
-inline void frameFromSweep (const SweepImpulse& impulse, int fftSize, int refDelaySamples, SpectrumFrame& out)
+    コヒーレンスの代わりに、同じ長さの雑音区間（IR の中ほど）との比から γ² = S/(S+N) を入れる。
+    useFdw: FDW（周波数依存窓）。残響室では fftSize の長い矩形窓に残響が全域で混ざり、高域の位相が
+    折り返す（W5-3 / A-8）。true のとき MTW と同じ短窓（48 kHz 基準で 8192/2048/512）を
+    1/6 oct でクロスフェードし、残響の混入を高域ほど短い時間に制限する（既定 true） */
+inline void frameFromSweep (const SweepImpulse& impulse, int fftSize, int refDelaySamples, SpectrumFrame& out,
+                            bool useFdw = true)
 {
     using namespace sweepdetail;
     const auto n = (int) impulse.ir.size();
@@ -307,6 +345,95 @@ inline void frameFromSweep (const SweepImpulse& impulse, int fftSize, int refDel
         }
         out.refPowerDb[k] = (float) (10.0 * std::log10 (std::max (refSum / (double) (b - a), 1.0e-20)));
         out.measPowerDb[k] = (float) (10.0 * std::log10 (std::max (measSum / (double) (b - a), 1.0e-20)));
+    }
+
+    out.coherenceIsSnrProxy = true; // スイープ由来は useFdw の有無にかかわらず S/N 擬似コヒーレンス
+
+    if (! useFdw)
+        return;
+
+    // fftSize <= 512 では短窓が取れない（メイン窓のみ）
+    if (fftSize <= 512)
+        return;
+
+    // 短窓は 48 kHz 基準の窓長をレートに比例させ、fftSize/2 以下に制限する
+    const auto scale = juce::jmax (1, (int) std::lround (impulse.sampleRate / 48000.0));
+    const int baseSizes[] = { 8192, 2048, 512 };
+    std::vector<int> shortSizes;
+    std::vector<std::vector<std::complex<float>>> shortSpectra;
+    std::vector<double> crossovers;
+
+    for (const auto base : baseSizes)
+    {
+        const auto size = juce::jmin (fftSize / 2, base * scale);
+
+        if (size < 256 || std::find (shortSizes.begin(), shortSizes.end(), size) != shortSizes.end())
+            continue;
+
+        shortSizes.push_back (size);
+        shortSpectra.push_back (segmentSpectrum (impulse.ir, refDelaySamples, size));
+        crossovers.push_back (30.0 * impulse.sampleRate / (double) size);
+    }
+
+    const auto count = (int) shortSizes.size();
+
+    if (count <= 0)
+        return;
+
+    std::vector<double> weight ((size_t) count + 1, 0.0), share ((size_t) count + 1, 0.0);
+
+    for (size_t k = 1; k < bins; ++k)
+    {
+        const auto f = (double) k * impulse.sampleRate / (double) fftSize;
+
+        // weight[w+1] = 境目 w（短い窓 w の受け持ち開始）より上にある割合。1/6 oct で 0→1（MTW と同じ）
+        for (int w = 0; w < count; ++w)
+            weight[(size_t) w + 1] = juce::jlimit (0.0, 1.0, std::log2 (f / crossovers[(size_t) w]) * 6.0 + 0.5);
+
+        share[0] = 1.0 - weight[1];
+
+        for (int w = 1; w <= count; ++w)
+            share[(size_t) w] = weight[(size_t) w] - (w < count ? weight[(size_t) w + 1] : 0.0);
+
+        // 振幅はパワー平均、位相は最初に使う窓を基準にローカルアンラップして補間する
+        double magSqSum = 0.0, phaseSum = 0.0, refPhase = 0.0, used = 0.0;
+        bool havePhase = false;
+
+        for (int i = 0; i <= count; ++i)
+        {
+            const auto s = share[(size_t) i];
+
+            if (s <= 1.0e-6)
+                continue;
+
+            const auto h = i == 0 ? std::complex<double> (signal[k].real(), signal[k].imag())
+                                  : interpolateSegment (shortSpectra[(size_t) i - 1], shortSizes[(size_t) i - 1],
+                                                        impulse.sampleRate, f);
+
+            magSqSum += std::norm (h) * s;
+            const auto p = std::arg (h);
+
+            if (! havePhase)
+            {
+                refPhase = p;
+                havePhase = true;
+                phaseSum += p * s;
+            }
+            else
+            {
+                phaseSum += (refPhase + std::remainder (p - refPhase, 2.0 * juce::MathConstants<double>::pi)) * s;
+            }
+
+            used += s;
+        }
+
+        if (used <= 1.0e-9)
+            continue;
+
+        const auto h = std::polar (std::sqrt (magSqSum / used), phaseSum / used);
+        out.transfer[k] = { (float) h.real(), (float) h.imag() };
+        out.magnitudeDb[k] = (float) (10.0 * std::log10 (std::max (magSqSum / used, 1.0e-24)));
+        out.phaseDeg[k] = (float) (std::arg (h) * 180.0 / juce::MathConstants<double>::pi);
     }
 }
 
@@ -477,6 +604,7 @@ namespace sweepdetail
         // Lundeby 解析的テール補正（ISO 3382-1）: 打ち切り点 cross 以降の残余減衰エネルギーを
         // 交差手前の対数傾きから外挿して Schroeder 積分の初期値に足す（打ち切り崖による偽 T30 と短め偏りを防ぐ）
         double tailEnergy = 0.0;
+        double tailCentreSeconds = 0.0; // 外挿テールのエネルギー重心時刻（明瞭度の Ts 計算用）
         if (cross >= 12)
         {
             double sx = 0, sy = 0, sxx = 0, sxy = 0;
@@ -502,7 +630,11 @@ namespace sweepdetail
                         const auto ratio = std::pow (10.0, slopeDbPerBlock / 10.0);
                         const auto excessAtCross = std::max (0.0, smooth[(size_t) (cross - 1)] - noise);
                         if (ratio < 0.9999)
+                        {
                             tailEnergy = std::min (blockPeak * 100.0, excessAtCross * ratio / (1.0 - ratio));
+                            // 幾何分布の平均（ブロック単位）を打ち切り位置に足したものを重心とする
+                            tailCentreSeconds = ((double) cross + ratio / (1.0 - ratio)) * (double) step / sampleRate;
+                        }
                     }
                 }
             }
@@ -548,15 +680,19 @@ namespace sweepdetail
 
             if (total > 0.0)
             {
+                // 打ち切り以降の残余エネルギー（Lundeby 外挿）も全エネルギーに含める（A-15 / W7-3）。
+                // これで Schroeder EDC のテール補正と明瞭度の分母が一致する
+                const auto totalWithTail = total + tailEnergy;
                 // 後部が雑音より小さい（近いマイクで全部 50 ms 以内に収まる）ときは 60 dB で頭打ちにする
-                const auto floorEnergy = total * 1.0e-6;
+                const auto floorEnergy = totalWithTail * 1.0e-6;
                 band.hasClarity = true;
-                band.c50 = 10.0 * std::log10 (early50 / std::max (total - early50, floorEnergy));
-                band.c80 = 10.0 * std::log10 (early80 / std::max (total - early80, floorEnergy));
-                band.d50 = early50 / total;
-                band.centreTimeMs = moment / total * 1000.0;
+                band.c50 = 10.0 * std::log10 (early50 / std::max (totalWithTail - early50, floorEnergy));
+                band.c80 = 10.0 * std::log10 (early80 / std::max (totalWithTail - early80, floorEnergy));
+                band.d50 = early50 / totalWithTail;
+                band.centreTimeMs = (moment + tailEnergy * tailCentreSeconds) / totalWithTail * 1000.0;
 
-                // 変調伝達関数 m(F) = |Σ e(t)·exp(−j2πFt)| / Σ e(t)（Schroeder）。14 の変調周波数で TI を平均する
+                // 変調伝達関数 m(F) = |Σ e(t)·exp(−j2πFt)| / Σ e(t)（Schroeder）。14 の変調周波数で TI を平均する。
+                // 外挿テールは緩やかな減衰（低い変調周波数ほどよく通す）なので、分子にはそのエネルギーを加算する
                 const double modulation[] = { 0.63, 0.8, 1.0, 1.25, 1.6, 2.0, 2.5, 3.15, 4.0, 5.0, 6.3, 8.0, 10.0, 12.5 };
                 double tiSum = 0.0;
                 for (const auto F : modulation)
@@ -567,7 +703,7 @@ namespace sweepdetail
                         const auto e = std::max (0.0, blocks[(size_t) i] - noise);
                         sum += e * std::polar (1.0, -2.0 * juce::MathConstants<double>::pi * F * ((double) i + 0.5) * stepSeconds);
                     }
-                    const auto m = juce::jlimit (1.0e-6, 1.0 - 1.0e-6, std::abs (sum) / total);
+                    const auto m = juce::jlimit (1.0e-6, 1.0 - 1.0e-6, (std::abs (sum) + tailEnergy) / totalWithTail);
                     const auto snr = juce::jlimit (-15.0, 15.0, 10.0 * std::log10 (m / (1.0 - m)));
                     tiSum += (snr + 15.0) / 30.0;
                 }

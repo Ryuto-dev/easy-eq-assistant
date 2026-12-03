@@ -2,6 +2,7 @@
 
 #include <juce_dsp/juce_dsp.h>
 
+#include "Core/DelayService.h"
 #include "DSP/DelayEstimator.h"
 #include "DSP/SweepGenerator.h"
 
@@ -323,4 +324,157 @@ TEST (DelayEstimator, PhatFindsTheTrueDelayInsideASweep)
         else
             EXPECT_NEAR (e.delaySamples, (double) delay, 2.0) << "sweep window at " << startSecond << " s";
     }
+}
+
+namespace
+{
+// ループバック相当の周波数応答フレームを作る（検証帯域 200 Hz〜5 kHz にリップルを乗せる）
+eeq::dsp::SpectrumFrame makeLoopbackFrame (float coherenceValue, float amplitudeRippleDb, float measPowerDb)
+{
+    eeq::dsp::SpectrumFrame frame;
+    frame.fftSize = 4096;
+    frame.sampleRate = 48000.0;
+    frame.averages = 8;
+
+    const auto bins = (size_t) (frame.fftSize / 2 + 1);
+    frame.transfer.assign (bins, { 1.0f, 0.0f });
+    frame.magnitudeDb.assign (bins, 0.0f);
+    frame.phaseDeg.assign (bins, 0.0f);
+    frame.coherence.assign (bins, coherenceValue);
+    frame.refPowerDb.assign (bins, measPowerDb);
+    frame.measPowerDb.assign (bins, measPowerDb);
+
+    const auto binWidth = frame.sampleRate / (double) frame.fftSize;
+
+    for (size_t k = 0; k < bins; ++k)
+    {
+        const auto frequency = (double) k * binWidth;
+
+        if (frequency >= 200.0 && frequency <= 5000.0)
+            frame.magnitudeDb[k] = amplitudeRippleDb * std::sin ((float) k * 0.3f);
+    }
+
+    return frame;
+}
+} // namespace
+
+// H-4: 安価なオーディオインターフェースでも通るよう検証を緩和する
+// （200 Hz〜5 kHz、コヒーレンス ≥ 0.90 が 80% 以上、振幅レンジ ≤ 12 dB）。
+// 部屋の音が入った測定は従来どおり不合格になる。
+TEST (DelayService, ValidateLoopbackAcceptsBudgetInterfaceAndRejectsRoom)
+{
+    EXPECT_EQ (eeq::core::DelayService::loopbackRequiredAverages (16), 16);
+    EXPECT_EQ (eeq::core::DelayService::loopbackRequiredAverages (2), 4);
+
+    // コヒーレンス 0.92（旧 0.95 基準では落ちる）・振幅 ±5 dB（旧 ±3 dB 基準では落ちる）でも合格
+    const auto budgetInterface = makeLoopbackFrame (0.92f, 5.0f, -20.0f);
+    EXPECT_TRUE (eeq::core::DelayService::validateLoopbackFrame (budgetInterface, 8).isEmpty());
+
+    // 部屋の音（低コヒーレンス）は不合格
+    const auto room = makeLoopbackFrame (0.60f, 5.0f, -20.0f);
+    EXPECT_FALSE (eeq::core::DelayService::validateLoopbackFrame (room, 8).isEmpty());
+
+    // 振幅レンジが ±6 dB を超えるものは不合格（±8 dB → 16 dB）
+    const auto notFlat = makeLoopbackFrame (0.95f, 8.0f, -20.0f);
+    EXPECT_FALSE (eeq::core::DelayService::validateLoopbackFrame (notFlat, 8).isEmpty());
+}
+
+// W5-1 / #163: 往復遅延 2400 サンプルの純電気系で、仮遅延（frame.refDelaySamples = D_hw）を
+// 合わせた検証が合格し、合算した往復遅延が 2400 ± 0.1 サンプルとして復元できること
+TEST (DelayService, LoopbackRangingCompensatesHardwareRoundtrip)
+{
+    constexpr int fftSize = 16384;
+    constexpr double sampleRate = 48000.0;
+    constexpr double roundtripSamples = 2400.0;
+
+    const auto reference = makeExcitation (fftSize * 24);
+    const auto meas = delayed (reference, roundtripSamples, 0.0005f, 41);
+
+    // MeasurementEngine の仮遅延適用（Ref を D_hw 遅らせてから平均）を模擬する
+    std::vector<float> delayedRef (reference.size(), 0.0f);
+
+    for (size_t i = (size_t) std::lround (roundtripSamples); i < reference.size(); ++i)
+        delayedRef[i] = reference[i - (size_t) std::lround (roundtripSamples)];
+
+    eeq::dsp::TransferFunctionAccumulator accumulator;
+    accumulator.configure (fftSize, sampleRate, { eeq::dsp::AveragingConfig::Mode::cumulative, 256 },
+                           juce::dsp::WindowingFunction<float>::hann);
+
+    for (int offset = 0; offset + fftSize <= (int) reference.size(); offset += fftSize / 2)
+        accumulator.feedSamples (delayedRef.data() + offset, meas.data() + offset, fftSize);
+
+    eeq::dsp::SpectrumFrame frame;
+    accumulator.copyResult (frame);
+    frame.refDelaySamples = roundtripSamples; // 仮遅延として適用した量（= 推定した D_hw）
+
+    ASSERT_GT (frame.averages, 8);
+    EXPECT_TRUE (eeq::core::DelayService::validateLoopbackFrame (frame, 8).isEmpty());
+
+    // 生の Ref/Meas から測った全体の往復遅延から、frame.refDelaySamples を差し引いた残差を合算する
+    const auto estimate = eeq::dsp::estimateDelay (reference.data() + fftSize, meas.data() + fftSize,
+                                                   fftSize, true, 1.0);
+    ASSERT_TRUE (estimate.valid);
+
+    const auto residual = std::max (0.0, estimate.delaySamples - frame.refDelaySamples);
+    EXPECT_NEAR (frame.refDelaySamples + residual, roundtripSamples, 0.1);
+}
+
+// W5-1: 実部屋相当（拡散残響でコヒーレンスが低い）フレームは不合格のまま。
+// 詳細版は実測の中央値 γ² と帯域レンジを診断用に返すこと
+TEST (DelayService, ValidateLoopbackDetailedRejectsDiffuseRoomAndReportsMetrics)
+{
+    const auto room = makeLoopbackFrame (0.45f, 6.0f, -20.0f);
+    const auto detail = eeq::core::DelayService::validateLoopbackFrameDetailed (room, 8);
+
+    EXPECT_FALSE (detail.error.isEmpty());
+    EXPECT_NEAR (detail.medianCoherence, 0.45, 0.01);
+    EXPECT_NEAR (detail.bandRangeDb, 12.0f, 0.5f); // ±6 dB のリップル → 約 12 dB
+    EXPECT_EQ (detail.averages, 8);
+    EXPECT_EQ (detail.requiredAverages, 8);
+    EXPECT_GT (detail.bandHighHz, detail.bandLowHz);
+
+    // 合格フレームでは error が空で、中央値 γ² が高い
+    const auto loopback = makeLoopbackFrame (0.95f, 2.0f, -20.0f);
+    const auto okDetail = eeq::core::DelayService::validateLoopbackFrameDetailed (loopback, 8);
+    EXPECT_TRUE (okDetail.error.isEmpty());
+    EXPECT_GT (okDetail.medianCoherence, 0.9);
+    EXPECT_LT (okDetail.bandRangeDb, 6.0f);
+}
+
+// H-1: 内部参照でループバック補正が無いとき、OS 申告値（バッファ込みの安全側値）を
+// 差し引いて距離を過小／負にしない。距離は確定せず、注意フラグを立てる。
+TEST (DelayService, DecomposeInternalRefWithoutLoopbackFlagsUncertainInsteadOfNegativeDistance)
+{
+    constexpr double sampleRate = 48000.0;
+
+    // 測定値 2400 サンプル（50 ms）に対し OS 申告 4800 サンプル（100 ms）。
+    // 旧実装は 50 − 100 を 0 に丸めて距離 0 m と表示していた
+    const auto decomposition = eeq::core::DelayService::decomposeDelay (
+        2400.0, sampleRate, 20.0, /*internalRef*/ true, /*loopbackActiveAndEnabled*/ false,
+        /*loopbackRoundtripSamples*/ 0.0, /*reportedOsRoundtripSamples*/ 4800);
+
+    EXPECT_TRUE (decomposition.osLatencyUncertain);
+    EXPECT_FALSE (decomposition.hasMeasuredLoopback);
+    EXPECT_NEAR (decomposition.totalMs, 50.0, 1.0e-9);
+    EXPECT_NEAR (decomposition.systemMs, 100.0, 1.0e-9); // 参考値としてのみ保持
+    EXPECT_DOUBLE_EQ (decomposition.acousticMs, 0.0);
+    EXPECT_DOUBLE_EQ (decomposition.distanceMetres, 0.0);
+}
+
+// P1-3: ループバック校正があるときは、実測の往復遅延だけを差し引く（OS 申告値は使わない）
+TEST (DelayService, DecomposeInternalRefWithLoopbackSubtractsMeasuredRoundtrip)
+{
+    constexpr double sampleRate = 48000.0;
+
+    const auto decomposition = eeq::core::DelayService::decomposeDelay (
+        7200.0, sampleRate, 20.0, /*internalRef*/ true, /*loopbackActiveAndEnabled*/ true,
+        /*loopbackRoundtripSamples*/ 2400.0, /*reportedOsRoundtripSamples*/ 999999);
+
+    EXPECT_TRUE (decomposition.hasMeasuredLoopback);
+    EXPECT_FALSE (decomposition.osLatencyUncertain);
+    EXPECT_NEAR (decomposition.totalMs, 150.0, 1.0e-9);
+    EXPECT_NEAR (decomposition.systemMs, 50.0, 1.0e-9);
+    EXPECT_NEAR (decomposition.acousticMs, 100.0, 1.0e-9);
+    // 20 ℃ の音速 343.42 m/s × 0.1 s
+    EXPECT_NEAR (decomposition.distanceMetres, 34.342, 0.01);
 }

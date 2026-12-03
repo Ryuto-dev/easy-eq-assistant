@@ -204,6 +204,7 @@ private:
     bool coherenceBlankingEnabled = false;
     float coherenceThreshold = 0.8f; // 仕様 4.1 の既定しきい値
     bool clipWarning = false;
+    bool liveCoherenceIsSnrProxy = false; // スイープ由来フレームは γ² ではなく S/N 指標（A-14）
     juce::StringArray notices;
 
     std::vector<Marker> markers;

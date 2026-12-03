@@ -3,8 +3,10 @@
 #include "Core/JuceModules.h"
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace eeq::automation
 {
@@ -35,6 +37,15 @@ public:
     bool isRunning() const noexcept { return running.load (std::memory_order_relaxed); }
     int getPort() const noexcept { return port.load (std::memory_order_relaxed); }
 
+    /** 1 秒あたりの最大リクエスト数を設定する。既定は 60、0 以下なら無制限。 */
+    void setRateLimitPerSecond (int maxRequestsPerSec) noexcept;
+
+    /** 読み取り専用トークンを設定する。空文字列なら読み取り専用トークンは無効。 */
+    void setReadOnlyToken (juce::String token);
+
+    /** そのコマンドが読み取り専用トークンで実行してよいか（副作用が無いか）を判定する。 */
+    static bool isReadOnlyCommand (const juce::String& command, const juce::var& request);
+
 private:
     void run() override;
     void handleClient (juce::StreamingSocket& client);
@@ -43,8 +54,15 @@ private:
     Handler handler;
     juce::StreamingSocket listener;
     juce::String expectedToken;
+    juce::String readOnlyToken;
+    mutable std::mutex tokenMutex;
     std::atomic<bool> running { false };
     std::atomic<int> port { 0 };
+
+    // レートリミット（スライディングウィンドウ）。直近 1000 ms の受付時刻を保持する。
+    std::atomic<int> rateLimitPerSecond { 60 };
+    std::mutex rateLimitMutex;
+    std::deque<double> requestTimes;
 
     // dispatch() の callAsync ラムダが寿命をまたいで参照するための共有トークン。
     // stop() / デストラクタで false にし、破棄済みオブジェクトへは絶対に触らない。

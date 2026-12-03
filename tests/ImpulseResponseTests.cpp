@@ -187,3 +187,36 @@ TEST (ImpulseResponse, NegativeRelativeDelayWrapsWithoutBecomingMinusOneAsNMinus
     EXPECT_NEAR (ir.peakTimeSamples, embedded - 1.0, 0.1);
     EXPECT_NEAR (ir.peakValue, 1.0, 0.01);
 }
+
+// A-3 / W6-2: 織り込み遅延での配置を線形シフトにし、窓の末尾側（後期残響）が先頭へ
+// 折り返って 5.8 ms 付近に偽ピークを立てないこと
+TEST (ImpulseResponse, EmbeddedDelayDoesNotWrapLateReverbToEarlyTime)
+{
+    const auto fftSize = 16384;
+    const auto sampleRate = 48000.0;
+    const auto embedded = 2673.0;         // 55.7 ms
+    const auto lateIndex = 13920;         // 290 ms 後（相対）
+
+    const auto frame = makeFrame (fftSize, sampleRate, [&] (int k)
+    {
+        // 直接音（相対 0）+ 290 ms 後の 0.2 の残響ピーク
+        const auto phase = -2.0 * juce::MathConstants<double>::pi * (double) k * (double) lateIndex / (double) fftSize;
+        return std::complex<double> (1.0, 0.0) + std::polar (0.2, phase);
+    });
+
+    auto withDelay = frame;
+    withDelay.refDelaySamples = embedded;
+
+    const auto ir = eeq::dsp::buildImpulseResponse (withDelay);
+
+    ASSERT_EQ ((int) ir.samples.size(), fftSize);
+    EXPECT_NEAR (ir.peakTimeSamples, embedded, 0.05);
+
+    // 0..34 ms（旧実装で後期残響が折り返していた区間）は無音のまま
+    const auto guardSamples = (int) std::lround (0.034 * sampleRate);
+    for (int i = 0; i <= guardSamples; ++i)
+        EXPECT_NEAR (ir.samples[(size_t) i], 0.0, 1.0e-6) << "sample " << i;
+
+    // 直接音は embedded の位置に残っている
+    EXPECT_NEAR (ir.samples[(size_t) (int) std::lround (embedded)], 1.0, 0.01);
+}

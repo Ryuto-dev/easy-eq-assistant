@@ -188,6 +188,7 @@ target_sources(EasyEQAssistant PRIVATE
     src/UI/ReportRenderer.h
     src/Core/Idw.h
     src/Core/SystemCorrection.h
+    src/Core/DelayService.h
     src/Core/MicPermission.h
     src/Automation/AutomationServer.cpp
     src/Automation/AutomationServer.h

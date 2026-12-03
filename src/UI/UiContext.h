@@ -10,6 +10,7 @@
 
 #include "Core/JuceModules.h"
 
+#include <algorithm>
 #include <atomic>
 #include <vector>
 
@@ -18,11 +19,38 @@ namespace eeq::ui
 
 class SweepSession;
 
+/** 振幅（補正済み）の点列に、完全な生位相（補正なし）の位相だけを差し替えて返す（H-2）。
+    振幅・コヒーレンス・有効点数は magPoints を保持し、位相 phaseDeg と複素 H だけを
+    rawPhasePoints 側の値にする。どちらかの点が無効（count == 0）なら magPoints のまま残す。
+
+    EasyEQTests が追加リンクなしで呼べるよう、ヘッダオンリーのインライン関数にしている。 */
+[[nodiscard]] inline std::vector<eeq::dsp::GridPoint> mergeMagnitudeWithRawPhase (
+    const std::vector<eeq::dsp::GridPoint>& magPoints,
+    const std::vector<eeq::dsp::GridPoint>& rawPhasePoints)
+{
+    auto merged = magPoints;
+    const auto n = std::min (merged.size(), rawPhasePoints.size());
+
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (merged[i].count == 0 || rawPhasePoints[i].count == 0)
+            continue;
+
+        merged[i].phaseDeg = rawPhasePoints[i].phaseDeg;
+        merged[i].h = std::polar (std::pow (10.0, (double) merged[i].magnitudeDb / 20.0),
+                                  (double) merged[i].phaseDeg * juce::MathConstants<double>::pi / 180.0);
+    }
+
+    return merged;
+}
+
 // タブ間で共有するUI側の状態（位相の遅延補正値など。測定そのものは AudioEngine が持つ）
 struct UiState
 {
     std::atomic<double> appliedDelaySamples { 0.0 }; // 位相表示の遅延補正（仕様 3.3）
     std::atomic<bool> showRawPhase { false };        // 補正前の生位相に切り替え（仕様 3.1）
+    // 完全な生位相（遅延・ループバック・マイクの位相補正をすべてバイパス。振幅は補正を維持）（H-2）
+    std::atomic<bool> showUncorrectedRawPhase { false };
     std::atomic<double> manualDelayMs { 0.0 };       // 手動入力の遅延（ms。仕様 3.3.2）
     std::atomic<double> airTemperatureC { 20.0 };    // 気温（既定 20 ℃。仕様 3.3.2）
     std::atomic<bool> loopbackEnabled { true };      // システム補正のON/OFF（仕様 6.1）
@@ -30,6 +58,9 @@ struct UiState
     std::atomic<uint32_t> eqVersion { 0 };           // ターゲット/予測カーブの更新カウンタ
     // Ref 遅延補償を一時的に 0 にする（ループバック校正中。往復遅延だけの系を測るため: issue #106）
     std::atomic<bool> suspendReferenceDelay { false };
+    // ループバック校正中に自動推定したハードウェア往復遅延（仮の Ref 遅延。issue #163 / W5-1）。
+    // MainComponent の Ref 遅延同期は suspendReferenceDelay 中にこの値を優先して使う
+    std::atomic<double> loopbackTempRefDelaySamples { 0.0 };
     // ゲイン設定の完了ラッチ（一度設定・確認したら、閾値付近の揺れで「1 準備」の✓をちらつかせない）
     std::atomic<bool> gainConfigured { false };
     std::atomic<float> smoothedMeasPeakDb { -100.0f };

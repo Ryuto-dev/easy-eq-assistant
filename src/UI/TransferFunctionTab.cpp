@@ -6,6 +6,7 @@
 #include "Strings.h"
 #include "Theme.h"
 
+#include <bit>
 #include <cmath>
 
 namespace eeq::ui
@@ -24,6 +25,7 @@ public:
         int plotWidth = 2;
         double appliedDelaySamples = 0.0; // 適用中の全遅延。フレームに織り込み済みの分を引いて平滑化の前に回す（#106/#107）
         bool applyCorrection = false;
+        bool bypassPhaseCorrections = false; // 位相は完全な生位相（遅延・ループバック・マイク補正をバイパス）(H-2)
         std::uint64_t correctionGeneration = 0;
         eeq::core::SystemCorrection* correction = nullptr;
         eeq::core::SystemCorrection::ReferenceMode referenceMode = eeq::core::SystemCorrection::ReferenceMode::internal;
@@ -119,6 +121,19 @@ private:
                                            std::min (request.viewMax, displayFrame->sampleRate * 0.5),
                                            request.plotWidth, 80.0f,
                                            displayFrame->residualDelayFor (request.appliedDelaySamples)));
+
+            // H-2: 位相だけを完全な生位相（未補正フレーム・遅延補正なし）に差し替える。
+            // 振幅はループバック・マイク補正済みの displayFrame のまま残す。
+            if (request.bypassPhaseCorrections)
+            {
+                const auto rawPhasePoints = eeq::dsp::smoothToLogGrid (
+                    *request.frame, request.smoothing, request.viewMin,
+                    std::min (request.viewMax, request.frame->sampleRate * 0.5),
+                    request.plotWidth, 80.0f, 0.0);
+
+                calculated = std::make_shared<std::vector<eeq::dsp::GridPoint>> (
+                    eeq::ui::mergeMagnitudeWithRawPhase (*calculated, rawPhasePoints));
+            }
 
             Result result;
             result.generation = request.generation;
@@ -297,7 +312,7 @@ private:
 namespace
 {
 constexpr int smoothingOverrideDenoms[] = { -1, 0, 48, 24, 12, 6, 3, 2, 1 }; // コンボ id 1..9
-constexpr float coherenceThresholds[] = { 0.5f, 0.6f, 0.7f, 0.8f, 0.9f };    // コンボ id 1..5
+constexpr float coherenceThresholds[] = { 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f }; // コンボ id 1..7（既定は 0.5）
 
 juce::String snapshotKey (std::uint64_t id) { return "s" + juce::String ((juce::int64) id); }
 } // namespace
@@ -361,11 +376,11 @@ TransferFunctionTab::TransferFunctionTab (UiContext& context)
     for (int i = 0; i < (int) std::size (coherenceThresholds); ++i)
         coherenceThresholdCombo.addItem (strings::gammaSquared + " " + juce::String (coherenceThresholds[i], 1), i + 1);
 
-    coherenceThresholdCombo.setSelectedId (4, juce::dontSendNotification);
+    coherenceThresholdCombo.setSelectedId (tfDefaultCoherenceThresholdId, juce::dontSendNotification);
     coherenceThresholdCombo.setTooltip (strings::coherenceThresholdTooltip);
     coherenceThresholdCombo.onChange = [this]
     {
-        graph.setCoherenceThreshold (coherenceThresholds[juce::jlimit (1, 5, coherenceThresholdCombo.getSelectedId()) - 1]);
+        graph.setCoherenceThreshold (coherenceThresholds[juce::jlimit (1, 7, coherenceThresholdCombo.getSelectedId()) - 1]);
         saveViewSettings();
     };
     addAndMakeVisible (coherenceThresholdCombo);
@@ -669,7 +684,7 @@ void TransferFunctionTab::setSettings (juce::PropertiesFile* settingsToUse)
 
     viewModeCombo.setSelectedId (juce::jlimit (1, 3, settings->getIntValue ("tfViewMode", 1)), juce::sendNotificationSync);
     scaleCombo.setSelectedId (juce::jlimit (1, 5, settings->getIntValue ("tfScalePreset", 1)), juce::sendNotificationSync);
-    coherenceThresholdCombo.setSelectedId (juce::jlimit (1, 5, settings->getIntValue ("tfCoherenceThreshold", 4)),
+    coherenceThresholdCombo.setSelectedId (juce::jlimit (1, 7, settings->getIntValue ("tfCoherenceThreshold", tfDefaultCoherenceThresholdId)),
                                            juce::sendNotificationSync);
     blankingToggle.setToggleState (settings->getBoolValue ("tfCoherenceBlanking", false), juce::dontSendNotification);
     graph.setCoherenceBlanking (blankingToggle.getToggleState());
@@ -718,7 +733,10 @@ void TransferFunctionTab::timerTick()
     const auto viewMax = graph.getViewMaxForCache();
     const bool applyCorrection = ctx.correction.isActive() && ctx.state.loopbackEnabled.load();
     const auto correctionGeneration = ctx.correction.getGeneration();
-    const auto delaySamples = ctx.state.showRawPhase.load() ? 0.0 : ctx.state.appliedDelaySamples.load();
+    const bool bypassPhase = ctx.state.showUncorrectedRawPhase.load();
+    const auto delaySamples = (bypassPhase || ctx.state.showRawPhase.load())
+                                  ? 0.0
+                                  : ctx.state.appliedDelaySamples.load();
 
     if (framePtr != nullptr)
     {
@@ -727,6 +745,7 @@ void TransferFunctionTab::timerTick()
                                    || std::abs (viewMax - liveViewMax) > 1.0e-9
                                    || plotWidth != livePlotWidth
                                    || applyCorrection != requestedCorrectionEnabled
+                                   || bypassPhase != requestedBypassPhaseCorrections
                                    || correctionGeneration != requestedCorrectionGeneration
                                    || std::abs (delaySamples - requestedDelaySamples) > 1.0e-9
                                    || ctx.state.micCalibration.get() != requestedMicCalibration;
@@ -745,6 +764,7 @@ void TransferFunctionTab::timerTick()
             request.plotWidth = plotWidth;
             request.appliedDelaySamples = delaySamples;
             request.applyCorrection = applyCorrection;
+            request.bypassPhaseCorrections = bypassPhase;
             request.correctionGeneration = correctionGeneration;
             request.correction = &ctx.correction;
             request.referenceMode = ctx.currentReferenceMode();
@@ -754,6 +774,7 @@ void TransferFunctionTab::timerTick()
             lastRequestedFrame = std::move (framePtr);
             requestedSmoothing = smoothing;
             requestedCorrectionEnabled = applyCorrection;
+            requestedBypassPhaseCorrections = bypassPhase;
             requestedCorrectionGeneration = correctionGeneration;
             requestedDelaySamples = delaySamples;
             requestedMicCalibration = ctx.state.micCalibration.get();
@@ -784,9 +805,16 @@ void TransferFunctionTab::timerTick()
         juce::StringArray notices;
         auto& measurement = ctx.engine.getMeasurement();
 
+        // M-4: 測定していない間は継続カウンタをリセットする
+        if (! measurement.isMeasuring())
+            refSilentTicks = 0;
+
         const auto sweepPhase = ctx.sweep != nullptr ? ctx.sweep->getPhase() : SweepSession::Phase::idle;
         const auto sweepRunning = sweepPhase == SweepSession::Phase::playing || sweepPhase == SweepSession::Phase::tail
                                || sweepPhase == SweepSession::Phase::analysing;
+
+        if (bypassPhase)
+            notices.add (juce::String (u8"完全な生位相を表示中（遅延・ループバック・マイク位相補正をバイパス）"));
 
         if (sweepRunning)
             notices.add (strings::noticeSweepRunning);
@@ -797,9 +825,23 @@ void TransferFunctionTab::timerTick()
             const auto refPeak = ctx.engine.getRefMeter().peakLinear.load();
 
             if (refPeak < 1.0e-4f) // −80 dBFS 未満
+            {
+                // 内部参照の発振開始直後はフェードイン（0.3 秒）で Ref が小さいため、
+                // しばらく継続したときだけ「鳴っていません」を出す（M-4）
+                ++refSilentTicks;
+            }
+            else
+            {
+                refSilentTicks = 0;
+
+                if (measurement.getAverages() < 4)
+                    notices.add (strings::noticeFewAverages);
+            }
+
+            const int silentThreshold = (ctx.engine.isRefInternal() && ctx.engine.isExcitationAudible()) ? 18 : 3;
+
+            if (refSilentTicks >= silentThreshold)
                 notices.add (strings::noticeRefSilent);
-            else if (measurement.getAverages() < 4)
-                notices.add (strings::noticeFewAverages);
 
             if (std::abs (ctx.state.appliedDelaySamples.load()) < 0.5)
                 notices.add (measurement.isMtwEnabled() ? strings::noticeNoDelayMtw : strings::noticeNoDelay);
@@ -808,6 +850,18 @@ void TransferFunctionTab::timerTick()
         if (ctx.correction.isActive() && ctx.state.loopbackEnabled.load())
             if (const auto latest = measurement.getLatestFrame(); latest != nullptr && ! ctx.correction.matches (*latest, ctx.currentReferenceMode()))
                 notices.add (strings::noticeCorrectionStale);
+
+        // A-14: 異クロック集約デバイス・デュアル出力では位相/コヒーレンスが揺れやすいので非モーダルに注意する
+        const auto noticeFlags = transferFunctionNoticeFlags (
+            ctx.engine.getSelectedInputDeviceName() != ctx.engine.getSelectedOutputDeviceName(),
+            ctx.engine.isRefInternal(),
+            (int) std::popcount (ctx.engine.getOutputRoutingMask()));
+
+        if (noticeFlags.crossClockAggregate)
+            notices.add (strings::noticeCrossClockAggregate);
+
+        if (noticeFlags.dualOutput)
+            notices.add (strings::noticeDualOutput);
 
         graph.setNotices (notices);
     }
@@ -1375,6 +1429,7 @@ void TransferFunctionTab::clearDisplayedData()
     displayedFrame.reset();
     displayedPoints.reset();
     displayedSmoothing = -1;
+    refSilentTicks = 0;
     graph.clearLive();
     graph.clearMarkers();
     graph.setClipWarning (false);

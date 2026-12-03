@@ -35,25 +35,31 @@ public:
         if (inputDeviceName.trim().isEmpty())
             return {};
 
-        const auto mapVar = juce::JSON::parse (settings.getValue (mapKey));
-        if (auto* obj = mapVar.getDynamicObject())
+        const auto mapText = settings.getValue (mapKey);
+        const auto mapVar = juce::JSON::parse (mapText);
+        auto* obj = mapVar.getDynamicObject();
+        const bool mapHasEntries = obj != nullptr && ! obj->getProperties().isEmpty();
+
+        if (obj != nullptr && obj->hasProperty (inputDeviceName))
         {
-            if (obj->hasProperty (inputDeviceName))
+            const auto entryVar = obj->getProperty (inputDeviceName);
+            if (auto* entryObj = entryVar.getDynamicObject())
             {
-                const auto entryVar = obj->getProperty (inputDeviceName);
-                if (auto* entryObj = entryVar.getDynamicObject())
-                {
-                    Entry e;
-                    const auto v = (double) entryObj->getProperty ("offsetDb");
-                    e.offsetDb = std::isfinite (v) ? v : 0.0;
-                    e.savedAt = entryObj->getProperty ("savedAt").toString();
-                    return e;
-                }
+                Entry e;
+                const auto v = (double) entryObj->getProperty ("offsetDb");
+                e.offsetDb = std::isfinite (v) ? v : 0.0;
+                e.savedAt = entryObj->getProperty ("savedAt").toString();
+                return e;
             }
         }
 
         // 旧グローバルキーからの安全マイグレーション:
-        // 前回使っていた inputDeviceName と一致する場合のみ移行する（別マイクへ流用しない）
+        // mapKey が未作成（初回）のときだけ、保存されていた inputDeviceName と一致する
+        // デバイスに限って移行する。すでに他デバイスが登録済みなら、未登録デバイスには
+        // 必ず未校正 { 0.0, "" } を返す（別マイクへ校正値を流用しない: W5-2）
+        if (mapHasEntries)
+            return {};
+
         const auto legacyOffset = settings.getDoubleValue (legacyOffsetKey, 0.0);
         const auto legacyDevice = settings.getValue (legacyInputDeviceKey);
         if (std::isfinite (legacyOffset) && std::abs (legacyOffset) >= 1.0e-9
@@ -92,9 +98,7 @@ public:
         rootObj->setProperty (inputDeviceName, juce::var (entryObj));
 
         settings.setValue (mapKey, juce::JSON::toString (mapVar, true));
-        // 互換性のために直近デバイス値も同期するが、読み込みは常に mapKey 経由で行う
-        settings.setValue (legacyOffsetKey, safeOffset);
-        settings.setValue (legacySavedAtKey, savedAt);
+        // 旧グローバルキーは書き戻さない（書き戻すと次のデバイス切替で誤マイグレーションする: W5-2）
         settings.saveIfNeeded();
     }
 
@@ -110,11 +114,7 @@ public:
             settings.setValue (mapKey, juce::JSON::toString (mapVar, true));
         }
 
-        if (settings.getValue (legacyInputDeviceKey) == inputDeviceName)
-        {
-            settings.setValue (legacyOffsetKey, 0.0);
-            settings.setValue (legacySavedAtKey, juce::String());
-        }
+        // 旧グローバルキーは削除しない（mapKey のみを正とする: W5-2）
         settings.saveIfNeeded();
     }
 };

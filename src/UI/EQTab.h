@@ -42,6 +42,12 @@ private:
     void loadTargetCsv();
     void updateEqGraph(); // Issue #149: グラフ更新
     void refreshTargetTraceCombo(); // 対象トレース選択コンボの更新
+    // 既存 EQ（卓・プロセッサーに既に入っている EQ。W7-4 / Issue #164）
+    void loadExistingEqFromProject();
+    void updateExistingBandsFromEditor();
+    void refreshExistingBandsEditor();
+    void updateExistingCountLabel();
+    [[nodiscard]] eeq::dsp::ExistingEqMode selectedExistingEqMode() const;
 
     UiContext& ctx;
 
@@ -57,6 +63,13 @@ private:
     // 対象トレース選択（測定停止後や空間平均後でも EQ 案を作成可能にする）
     juce::ComboBox targetTraceCombo;
     juce::Label targetTraceLabel;
+
+    // 既存 EQ（W7-4 / Issue #164）: モード選択・記録済み EQ 読込・手動入力
+    juce::Label existingTitle, existingCountLabel;
+    juce::ComboBox existingModeCombo;
+    juce::TextButton existingLoadButton, existingClearButton;
+    juce::TextEditor existingBandsEditor;
+    std::vector<eeq::dsp::peq::Band> existingBands;
 
     // Issue #149: EQ専用グラフ
     FrequencyGraphView eqGraph;
@@ -77,6 +90,7 @@ private:
     double targetDisplayOffsetDb = 0.0; // ターゲットを測定の全体レベルに合わせて表示する量（issue #109）
     std::vector<double> gridFrequencies;
     std::vector<double> measuredDb;
+    std::vector<double> predictionBaselineDb; // 予測カーブの基準（reoptimize 時は復元した素特性）
     std::vector<double> weight;
     // CSV読み込みしたターゲット（freq, dB）
     std::vector<std::pair<double, double>> csvTargetPoints;

@@ -10,6 +10,7 @@
 #include "Audio/AudioEngine.h"
 #include "Automation/AutomationServer.h"
 #include "Core/Log.h"
+#include "Core/MicPermission.h"
 #include "Core/ProjectStore.h"
 #include "Core/SystemCorrection.h"
 #include "UI/ApplyValues.h"
@@ -41,7 +42,8 @@
 //         道具 = RTA・SPL / 上限測定 / 計算ツール / 会場・記録
 //   右: 測定・遅延・EQ のページでだけ、測定設定（MeasurementPanel）と入れる値の要約を出す
 // 本番モード（5.4）はワンボタンで切り替わる専用画面（LiveModeOverlay）。
-class MainComponent : public juce::Component, private juce::Timer, private juce::KeyListener
+class MainComponent : public juce::Component, private juce::Timer, private juce::KeyListener,
+                      private juce::MenuBarModel
 {
 public:
     MainComponent();
@@ -54,6 +56,11 @@ public:
     /** 画面の確認用（--screenshot）: ページ・テーマ・本番モードを切り替える */
     void prepareScreenshot (int page, bool light, bool live, bool measure = false, bool sweep = false);
     bool keyPressed (const juce::KeyPress& key, juce::Component* originatingComponent) override;
+
+    // macOS のメニューバー（H-2）: 「表示」メニューから生位相の切り替えを出す
+    juce::StringArray getMenuBarNames() override;
+    juce::PopupMenu getMenuForIndex (int topLevelMenuIndex, const juce::String& menuName) override;
+    void menuItemSelected (int menuItemID, int topLevelMenuIndex) override;
 
 private:
     void timerCallback() override;
@@ -142,6 +149,9 @@ private:
     int currentPage = pageMeasure;
     uint32_t lastSeenGeneration = 0;
     juce::String lastSeenInputDeviceName;
+    // マイク許可が拒否されたまま起動した場合の復帰検知（M-2）
+    eeq::mic::Status lastMicStatus { eeq::mic::Status::undetermined };
+    std::uint32_t lastMicPermissionCheckMs = 0;
     std::uint32_t uiWatchdogWarningUntilMs = 0;
     std::uint32_t deviceStopNoticeUntilMs = 0;
     bool errorDialogOpen = false;

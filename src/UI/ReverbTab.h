@@ -29,8 +29,8 @@ private:
     UiContext& ctx;
     SweepSession& sweep;
 
-    juce::Label titleLabel, hintLabel, statusLabel, lengthLabel, pointLabel;
-    juce::ComboBox lengthCombo, pointCombo;
+    juce::Label titleLabel, hintLabel, statusLabel, lengthLabel, pointLabel, tailLabel;
+    juce::ComboBox lengthCombo, pointCombo, tailCombo;
     juce::TextButton measureButton;
 
     std::vector<juce::Rectangle<int>> cardRects;

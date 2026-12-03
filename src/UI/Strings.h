@@ -122,7 +122,11 @@ inline const juce::String delayNotDetected { u8"遅延を検出できません" 
 inline const juce::String delayApplyButton { u8"遅延を適用" };
 inline const juce::String delayApplyManualButton { u8"手動値を適用" };
 inline const juce::String delayClearButton { u8"補正を解除" };
-inline const juce::String delayRawPhaseToggle { u8"生位相を表示" };
+// トグルは「遅延補正だけを外す」もので、ループバック・マイク補正は維持される（H-2）。
+// 完全な生位相（すべての補正を外す）は macOS 上部メニュー「表示 > 完全な生位相」から切り替える。
+inline const juce::String delayRawPhaseToggle { u8"遅延補正前の位相" };
+inline const juce::String delayRawPhaseTooltip
+    { u8"遅延補正（位相の回転）だけを外して表示します。ループバック校正とマイク補正は維持されます。すべての補正を外した完全な生位相は、macOS の上部メニュー「表示 > 完全な生位相」から切り替えられます" };
 inline const juce::String delayPhatToggle { u8"GCC-PHAT" };
 inline const juce::String delayTemperatureLabel { u8"気温" };
 inline const juce::String delayDistanceLabel { u8"距離" };
@@ -130,6 +134,8 @@ inline const juce::String delayProposalLabel { u8"提案" };
 inline const juce::String delayDistanceCheckLabel { u8"スピーカーからマイクまで約" };
 inline const juce::String delayDistanceCheckSuffix { u8"m。実際の距離と合っているか確認してください" };
 inline const juce::String delayDistanceMismatch { u8"入力した距離と10%以上ずれています。ピーク誤検出・反射・機器内の処理遅延の可能性があります" };
+inline const juce::String delayOsLatencyUncertain
+    { u8"OS 申告遅延（上限目安）を含むため空間距離を確定できません。正確な距離確認にはループバック校正を行ってください" };
 inline const juce::String irLabel { u8"インパルス応答" };
 inline const juce::String irPeakAlignToggle { u8"ピークを0 msに揃える" };
 inline const juce::String irEtcToggle { u8"ETC（対数エンベロープ）" };
@@ -137,7 +143,7 @@ inline const juce::String systemDelayLabel { u8"システム遅延（ループ�
 inline const juce::String spatialDelayLabel { u8"空間伝播時間" };
 inline const juce::String loopbackSection { u8"システム補正（ループバック校正）" };
 inline const juce::String loopbackMeasureButton { u8"システム補正を測定" };
-inline const juce::String loopbackMeasuring { u8"測定中…（平均が16回以上たまったら再度押す）" };
+inline const juce::String loopbackMeasuring { u8"測定中…（遅延を検出したら自動で平均・検証・保存します）" };
 inline const juce::String loopbackClearButton { u8"補正を削除" };
 inline const juce::String loopbackEnableToggle { u8"補正を適用" };
 inline const juce::String loopbackStaleWarning { u8"接続・サンプルレート・ゲインが変わったら再測定してください" };
@@ -664,6 +670,8 @@ inline const juce::String navThemeButton { u8"テーマ" };
 inline const juce::String graphAmpCaption { u8"振幅 dB" };
 inline const juce::String graphPhaseCaption { u8"位相 °" };
 inline const juce::String graphCohCaption { u8"コヒーレンス γ²" };
+inline const juce::String graphSnrCaption { u8"S/N 指標 (スイープ)" };
+inline const juce::String graphSnrAxisLabel { u8"S/N" };
 
 inline const juce::String applyRecordedShort { u8"✓ 記録しました" };
 inline const juce::String applyReport { u8"レポート作成 (PDF/PNG)" };
@@ -708,6 +716,8 @@ inline const juce::String noticeFewAverages { u8"平均がまだ少ない（数�
 inline const juce::String noticeNoDelay { u8"遅延が未設定です（D で検出）。位相が回り、コヒーレンスも下がります" };
 inline const juce::String noticeNoDelayMtw { u8"遅延が未設定です（D で検出）。合わせると MTW（高域を短い窓で）に切り替わります" };
 inline const juce::String noticeCorrectionStale { u8"ループバック補正を測ったときと FFT サイズ・レートが違うため、補正していません" };
+inline const juce::String noticeCrossClockAggregate { u8"入力と出力が異なるデバイスの集約構成です（内部参照では位相・コヒーレンスが揺れることがあります）" };
+inline const juce::String noticeDualOutput { u8"2 系統以上の出力を使用中です（デュアル出力では出力間の位相・コヒーレンスに注意してください）" };
 
 inline const juce::String transportWavLoading { u8"読み込み中…" };
 

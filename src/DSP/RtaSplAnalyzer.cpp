@@ -279,6 +279,12 @@ void RtaSplAnalyzer::configure (double newSampleRate, int newBandsPerOctave, dou
         fastAlpha = 1.0 - std::exp (-1.0 / (0.125 * sampleRate));
         slowAlpha = 1.0 - std::exp (-1.0 / (1.0 * sampleRate));
         mediumAlpha = 1.0 - std::exp (-1.0 / (0.5 * sampleRate));
+        // 長い時定数（W7-1）。alpha = 1 - exp(-1/(tau·fs))
+        avg2sAlpha = 1.0 - std::exp (-1.0 / (2.0 * sampleRate));
+        avg3sAlpha = 1.0 - std::exp (-1.0 / (3.0 * sampleRate));
+        avg5sAlpha = 1.0 - std::exp (-1.0 / (5.0 * sampleRate));
+        avg10sAlpha = 1.0 - std::exp (-1.0 / (10.0 * sampleRate));
+        avg30sAlpha = 1.0 - std::exp (-1.0 / (30.0 * sampleRate));
         weightingFilter.design (weighting, sampleRate);
 
         assembly.assign ((size_t) fftSize, 0.0f);
@@ -472,6 +478,11 @@ void RtaSplAnalyzer::processSplSample (double sample)
     fastEnergy += (energy - fastEnergy) * fastAlpha;
     slowEnergy += (energy - slowEnergy) * slowAlpha;
     mediumEnergy += (energy - mediumEnergy) * mediumAlpha;
+    avg2sEnergy += (energy - avg2sEnergy) * avg2sAlpha;
+    avg3sEnergy += (energy - avg3sEnergy) * avg3sAlpha;
+    avg5sEnergy += (energy - avg5sEnergy) * avg5sAlpha;
+    avg10sEnergy += (energy - avg10sEnergy) * avg10sAlpha;
+    avg30sEnergy += (energy - avg30sEnergy) * avg30sAlpha;
 
     pendingEnergy += energy;
     // ゼロ埋めされた入力だけでは校正基準にならない。無音時間は Leq に含める。
@@ -529,8 +540,23 @@ void RtaSplAnalyzer::copySplUnlocked (SplSnapshot& out) const
     if (! hasSignal)
         return;
 
-    const auto& energy = timeConstant == TimeConstant::fast ? fastEnergy
-                       : timeConstant == TimeConstant::slow ? slowEnergy : mediumEnergy;
+    // 選択中の時定数のエネルギーを返す（W7-1: 2 s〜30 s の長い時定数を含む）
+    const auto energy = [this]
+    {
+        switch (timeConstant)
+        {
+            case TimeConstant::fast:   return fastEnergy;
+            case TimeConstant::slow:   return slowEnergy;
+            case TimeConstant::medium: return mediumEnergy;
+            case TimeConstant::avg2s:  return avg2sEnergy;
+            case TimeConstant::avg3s:  return avg3sEnergy;
+            case TimeConstant::avg5s:  return avg5sEnergy;
+            case TimeConstant::avg10s: return avg10sEnergy;
+            case TimeConstant::avg30s: return avg30sEnergy;
+        }
+
+        return mediumEnergy;
+    }();
     // dBFS基準（フルスケール正弦波=0 dB）に正規化（RTAと同じ基準。仕様 3.4:
     // 校正しない状態のSPLは相対値で、校正オフセットを足して絶対値にする）
     auto toDb = [this] (double meanSquare)
@@ -623,6 +649,11 @@ void RtaSplAnalyzer::resetSplUnlocked (bool keepPeak)
     fastEnergy = 0.0;
     slowEnergy = 0.0;
     mediumEnergy = 0.0;
+    avg2sEnergy = 0.0;
+    avg3sEnergy = 0.0;
+    avg5sEnergy = 0.0;
+    avg10sEnergy = 0.0;
+    avg30sEnergy = 0.0;
     pendingEnergy = 0.0;
     pendingSamples = 0;
     sessionEnergyTime = 0.0;

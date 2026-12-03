@@ -89,6 +89,7 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     stopAllButton.onClick = [this]
     {
         resetOverLimitConfirmation(); // 停止後は上限確認からやり直す
+        eeq::log::write ("excitation: stop-all clicked");
         engine.emergencyStop();
     };
     addAndMakeVisible (stopAllButton);
@@ -134,7 +135,9 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     // 上限は「クリップしない最大 RMS」: ピンクノイズのクレスト（約 14.3 dB）ぶんの
     // 余裕を残す。これを超えると生成器の出力が天井でクリップし、
     // 測定そのものが歪むため、スライダーで入れられないようにする
-    levelSlider.setRange (-60.0, (double) -eeq::audio::AudioEngine::excitationCrestDb, 0.5);
+    levelSlider.setRange (-60.0,
+                          (double) eeq::audio::AudioEngine::maxSafeNoiseLevelDbForCeiling (engine.getOutputCeilingDb()),
+                          0.5);
     levelSlider.setValue (engine.getNoiseLevelDb(), juce::dontSendNotification);
     levelSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 84, 28);
     levelSlider.setTextValueSuffix (" dBFS");
@@ -186,6 +189,15 @@ void BottomBar::applyExcitationSource (int comboId)
 
         case 3:
         {
+            // W5-4 / A-9: WAV 選択ダイアログ（iCloud Drive 等）は macOS のネイティブ
+            // メッセージループを止めることがある。発振中に開くと UI watchdog の誤発動や
+            // 状態競合を招くため、安全側で先に止めてから開く
+            if (engine.isExcitationAudible())
+            {
+                engine.stopExcitation();
+                eeq::log::write ("excitation: stopped before WAV file chooser");
+            }
+
             // WAVファイルを選んで読み込む
             auto chooser = std::make_shared<juce::FileChooser> (strings::wavFileChooserTitle,
                                                                 juce::File::getSpecialLocation (juce::File::userDocumentsDirectory),
@@ -201,7 +213,10 @@ void BottomBar::applyExcitationSource (int comboId)
 
                     if (file == juce::File())
                     {
+                        // キャンセル: 元の選択へ安全に戻す（発振は停止したまま。必要なら N で再開）
+                        safeThis->lastExcitationId = 1;
                         safeThis->excitationCombo.setSelectedId (1, juce::sendNotificationSync);
+                        eeq::log::write ("excitation: WAV file chooser cancelled; restored pink noise source");
                         return;
                     }
 
@@ -228,7 +243,9 @@ void BottomBar::applyExcitationSource (int comboId)
                             {
                                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
                                     strings::wavLoadFailed, error, strings::okButton, nullptr, nullptr);
+                                safeThis2->lastExcitationId = 1;
                                 safeThis2->excitationCombo.setSelectedId (1, juce::sendNotificationSync);
+                                eeq::log::write ("excitation: WAV load failed; restored pink noise source");
                                 return;
                             }
 
@@ -287,6 +304,25 @@ void BottomBar::update()
     const auto measuring = engine.getMeasurement().isMeasuring();
     measurementButton.setButtonText (measuring ? strings::transportMeasureOn : strings::transportMeasureOff);
     measurementButton.setToggleState (measuring, juce::dontSendNotification);
+
+    // C-2: 出力天井（テスト中の一時天井を含む）が変わったら、スライダーの上限を
+    // 「天井でクリップしない最大 RMS」へ追従させる。ドラッグ中は範囲を書き換えない
+    const auto ceilingDb = engine.getOutputCeilingDb();
+
+    if (! levelSlider.isMouseButtonDown() && std::abs (ceilingDb - lastCeilingDb) > 1.0e-4f)
+    {
+        lastCeilingDb = ceilingDb;
+        const auto maxSafe = (double) eeq::audio::AudioEngine::maxSafeNoiseLevelDbForCeiling (ceilingDb);
+
+        updatingSliderRange = true;
+        levelSlider.setRange (-60.0, juce::jmax (-60.0, maxSafe), 0.5);
+
+        // 現在値が新しい上限を超えていたら下げる（通知しない。無限再帰・確認ダイアログを避ける）
+        if (levelSlider.getValue() > maxSafe)
+            levelSlider.setValue (maxSafe, juce::dontSendNotification);
+
+        updatingSliderRange = false;
+    }
 
     // 出力レベルは他タブからも変更されるため、ドラッグ中に
     // なければエンジンの現在値へ同期する
@@ -380,6 +416,10 @@ void BottomBar::resized()
 void BottomBar::sliderValueChanged (juce::Slider* slider)
 {
     if (slider != &levelSlider)
+        return;
+
+    // update() が天井に合わせて範囲・値を調整している間の通知は無視する（C-2）
+    if (updatingSliderRange)
         return;
 
     const auto value = (float) levelSlider.getValue();

@@ -232,28 +232,32 @@ LimitTestTab::LimitTestTab (UiContext& context)
 
 LimitTestTab::~LimitTestTab()
 {
-    // テスト中に閉じられたら必ず止める（安全設計: 仕様 3.7）
-    if (stepPhase != Phase::idle || thdPhase != ThdPhase::idle || thermalRunning)
-    {
-        ctx.engine.getMeasurement().stopMeasurement();
-        ctx.engine.stopExcitation();
-    }
+    // テスト中に閉じられたら必ず止める（安全設計: 仕様 3.7）。
+    // 破棄時はフェード完了を待てないので、即座に天井・レベルを戻す（M-3）
+    restoreForShutdown();
 
     if (thdAnalysisThread.joinable())
         thdAnalysisThread.join();
+}
 
-    // フェードアウト完了を待てない場面（破棄時）は、念のためここで天井・レベルを戻す
-    if (pendingCeilingRestore || ceilingOverridden)
-    {
-        restoreCeilingAfterTest();
-        pendingCeilingRestore = false;
-    }
+void LimitTestTab::restoreForShutdown()
+{
+    // 実行中のテストがあれば停止する（このあと即座にレベル・天井を戻す）
+    if (stepPhase != Phase::idle || thdPhase != ThdPhase::idle || thermalRunning)
+        stopTest (false);
+
+    // 通常終了時の saveSettings() にテスト用の天井が残らないよう、
+    // フェードアウト完了を待たずに一時天井とレベルをベースラインへ戻す（M-3 / P0-4）
+    restoreCeilingAfterTest();
+    pendingCeilingRestore = false;
 }
 
 void LimitTestTab::overrideCeilingForTest()
 {
     if (! ceilingOverridden)
     {
+        // ベースラインの天井を確実に読むため、残っている一時天井があれば先に解除する（M-3）
+        ctx.engine.clearTemporaryOutputCeilingDb();
         ceilingBeforeTestDb = ctx.engine.getOutputCeilingDb();
         // 出力レベルもテスト前の値を退避して、終了時に必ず戻す（issue #100）
         levelBeforeTestDb = ctx.engine.getNoiseLevelDb();
@@ -280,12 +284,20 @@ void LimitTestTab::restoreCeilingAfterTest()
 {
     if (ceilingOverridden)
     {
+        // M-3 / P0-4: テスト中の一時天井を解除してベースラインへ戻す。
+        // ベースライン（設定ファイルに保存される値）はテスト中に変更していない
+        ctx.engine.clearTemporaryOutputCeilingDb();
         ctx.engine.setOutputCeilingDb (ceilingBeforeTestDb);
         ctx.engine.setNoiseLevelDb (levelBeforeTestDb);
         ceilingOverridden = false;
         eeq::log::write ("limit test: output level restored to " + juce::String (levelBeforeTestDb, 1) + " dBFS");
         eeq::log::write ("limit test: output ceiling restored to "
                          + juce::String (ceilingBeforeTestDb, 1) + " dBFS");
+    }
+    else
+    {
+        // 念のため、上書きフラグが無くても一時天井が残っていれば解除する
+        ctx.engine.clearTemporaryOutputCeilingDb();
     }
 }
 
@@ -359,7 +371,7 @@ void LimitTestTab::startStepTest()
     }
 
     overrideCeilingForTest();
-    ctx.engine.setOutputCeilingDb ((float) ceiling);
+    ctx.engine.setTemporaryOutputCeilingDb ((float) ceiling);
     ctx.settings.setValue (settingsCeilingKey, ceiling);
     ctx.settings.saveIfNeeded();
 
@@ -424,7 +436,7 @@ void LimitTestTab::startThdTest()
     level = juce::jmax (-60.0, level);
 
     overrideCeilingForTest();
-    ctx.engine.setOutputCeilingDb ((float) ceiling);
+    ctx.engine.setTemporaryOutputCeilingDb ((float) ceiling);
     ctx.engine.setNoiseLevelDb ((float) level);
 
     // 対数スイープを鳴らしてIRから高調波を分離する（仕様 3.7）
@@ -434,6 +446,7 @@ void LimitTestTab::startThdTest()
     auto sweep = eeq::dsp::LogSweepGenerator::generate (thdSampleRate, 10.0, 20.0, 20000.0, 1.0f);
     ctx.engine.setSweep (std::move (sweep));
     ctx.engine.startExcitation();
+    eeq::log::write (juce::String ("limit test: excitation started (thd sweep, level=") + juce::String (level, 1) + ")");
     ctx.engine.getMeasurement().startMeasurement();
 
     thdPhase = ThdPhase::playing;
@@ -458,7 +471,7 @@ void LimitTestTab::startThermalTest()
 
     const auto ceiling = *ceilingInput;
     overrideCeilingForTest();
-    ctx.engine.setOutputCeilingDb ((float) ceiling);
+    ctx.engine.setTemporaryOutputCeilingDb ((float) ceiling);
     // 熱圧縮テストのレベルも、ピークが天井でクリップしない範囲に抑える（issue #103）
     thermalLevel = juce::jmin ((double) ctx.engine.getNoiseLevelDb(), ceiling - eeq::audio::AudioEngine::excitationCrestDb);
     thermalRunning = true;
@@ -584,6 +597,7 @@ void LimitTestTab::timerTick()
     {
         thdPhase = ThdPhase::waiting;
         ctx.engine.stopExcitation();
+        eeq::log::write ("limit test: excitation stopped (thd sweep finished)");
         ctx.engine.getMeasurement().stopMeasurement();
         const auto sampleRate = thdSampleRate;
         const auto captureSamples = (int) std::llround (11.5 * std::max (8000.0, sampleRate));

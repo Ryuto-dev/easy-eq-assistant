@@ -8,6 +8,7 @@
 #include "Strings.h"
 #include "Theme.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace eeq::ui
@@ -173,6 +174,51 @@ EQTab::EQTab (UiContext& context)
     targetTraceCombo.onChange = [this] { buildTargetPoints(); updateEqGraph(); };
     addAndMakeVisible (targetTraceCombo);
     refreshTargetTraceCombo();
+
+    // 既存 EQ（W7-4 / Issue #164）: 卓・プロセッサーに既に入っている EQ を考慮する
+    existingTitle.setText (juce::String (u8"既存 EQ"), juce::dontSendNotification);
+    styleLabel (existingTitle, 12.0f, false);
+    existingTitle.setTooltip (juce::String (u8"測定時に既に掛かっている EQ の扱いを選びます"));
+    addAndMakeVisible (existingTitle);
+
+    existingModeCombo.addItem (juce::String (u8"考慮しない"), 1);
+    existingModeCombo.addItem (juce::String (u8"既存を維持して追加"), 2);
+    existingModeCombo.addItem (juce::String (u8"既存を外して全体再計算"), 3);
+    existingModeCombo.setSelectedId (1, juce::dontSendNotification);
+    styleCombo (existingModeCombo);
+    existingModeCombo.setTooltip (juce::String (u8"既存 EQ を無視するか、維持したまま追加するか、外して全体を再計算するか"));
+    addAndMakeVisible (existingModeCombo);
+
+    styleButton (existingLoadButton);
+    existingLoadButton.setButtonText (juce::String (u8"記録済み EQ を読込"));
+    existingLoadButton.setTooltip (juce::String (u8"現在の系統に記録されている EQ を読み込みます"));
+    existingLoadButton.onClick = [this] { loadExistingEqFromProject(); };
+    addAndMakeVisible (existingLoadButton);
+
+    styleButton (existingClearButton);
+    existingClearButton.setButtonText (juce::String (u8"クリア"));
+    existingClearButton.setTooltip (juce::String (u8"既存 EQ の入力を消します"));
+    existingClearButton.onClick = [this]
+    {
+        existingBands.clear();
+        existingBandsEditor.clear();
+        updateExistingCountLabel();
+    };
+    addAndMakeVisible (existingClearButton);
+
+    styleTextEditor (existingBandsEditor);
+    existingBandsEditor.setMultiLine (true, true);
+    existingBandsEditor.setReturnKeyStartsNewLine (true);
+    existingBandsEditor.setScrollbarsShown (true);
+    existingBandsEditor.setTextToShowWhenEmpty (juce::String (u8"freq,gain,Q（1行に1バンド）"), theme::get (theme::ColourId::textDim));
+    existingBandsEditor.setTooltip (juce::String (u8"既存 EQ を 1 行に 周波数(Hz),ゲイン(dB),Q の順で入力（Q 省略時 1.0）"));
+    existingBandsEditor.onTextChange = [this] { updateExistingBandsFromEditor(); };
+    addAndMakeVisible (existingBandsEditor);
+
+    existingCountLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
+    existingCountLabel.setFont (juce::Font (juce::FontOptions (11.0f)));
+    addAndMakeVisible (existingCountLabel);
+    updateExistingCountLabel();
 
     // Issue #149: EQ専用グラフ
     addAndMakeVisible (eqGraph);
@@ -376,6 +422,113 @@ void EQTab::refreshTargetTraceCombo()
     }
 
     targetTraceCombo.setSelectedId (1, juce::dontSendNotification);
+}
+
+eeq::dsp::ExistingEqMode EQTab::selectedExistingEqMode() const
+{
+    switch (existingModeCombo.getSelectedId())
+    {
+        case 2:  return eeq::dsp::ExistingEqMode::appendDelta;
+        case 3:  return eeq::dsp::ExistingEqMode::reoptimizeFromRaw;
+        default: return eeq::dsp::ExistingEqMode::ignore;
+    }
+}
+
+void EQTab::updateExistingCountLabel()
+{
+    existingCountLabel.setText (existingBands.empty()
+                                    ? juce::String (u8"未設定")
+                                    : juce::String ((int) existingBands.size()) + juce::String (u8" バンド"),
+                                juce::dontSendNotification);
+}
+
+void EQTab::refreshExistingBandsEditor()
+{
+    juce::StringArray lines;
+
+    for (const auto& band : existingBands)
+        if (band.enabled)
+            lines.add (juce::String (band.frequency, 1) + "," + juce::String (band.gainDb, 2) + ","
+                       + juce::String (band.q, 2));
+
+    existingBandsEditor.setText (lines.joinIntoString ("\n"), false);
+    updateExistingCountLabel();
+}
+
+void EQTab::updateExistingBandsFromEditor()
+{
+    existingBands.clear();
+
+    juce::StringArray lines;
+    lines.addLines (existingBandsEditor.getText());
+
+    for (auto line : lines)
+    {
+        line = line.trim();
+
+        if (line.isEmpty() || line.startsWith ("#"))
+            continue;
+
+        juce::StringArray tokens;
+        tokens.addTokens (line, ",;\t", "");
+
+        if (tokens.size() < 2)
+            continue;
+
+        const auto frequency = tokens[0].trim().getDoubleValue();
+        const auto gainDb = tokens[1].trim().getDoubleValue();
+        auto q = tokens.size() >= 3 ? tokens[2].trim().getDoubleValue() : 1.0;
+
+        if (! (frequency > 0.0) || ! std::isfinite (frequency) || ! std::isfinite (gainDb))
+            continue;
+
+        if (! (q > 0.0) || ! std::isfinite (q))
+            q = 1.0;
+
+        eeq::dsp::peq::Band band;
+        band.type = eeq::dsp::peq::Band::Type::bell;
+        band.frequency = frequency;
+        band.gainDb = gainDb;
+        band.q = q;
+        band.enabled = true;
+        existingBands.push_back (band);
+    }
+
+    updateExistingCountLabel();
+}
+
+void EQTab::loadExistingEqFromProject()
+{
+    const auto wanted = ctx.state.currentSystemName;
+    const auto& systems = ctx.project.currentVenue().systems;
+
+    for (const auto& system : systems)
+    {
+        if (system.name != wanted)
+            continue;
+
+        existingBands = system.eqBands;
+        existingBands.erase (std::remove_if (existingBands.begin(), existingBands.end(),
+                                             [] (const eeq::dsp::peq::Band& band) { return ! band.enabled; }),
+                             existingBands.end());
+        refreshExistingBandsEditor();
+
+        if (existingBands.empty())
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
+                strings::eqSection,
+                juce::String (u8"現在の系統に記録済みの EQ はありません。"),
+                strings::okButton, this, nullptr);
+
+        return;
+    }
+
+    existingBands.clear();
+    refreshExistingBandsEditor();
+    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
+        strings::eqSection,
+        juce::String (u8"現在の系統（") + (wanted.isEmpty() ? juce::String (u8"未選択") : wanted)
+            + juce::String (u8"）の記録済み EQ が見つかりません。"),
+        strings::okButton, this, nullptr);
 }
 
 void EQTab::timerTick()
@@ -639,9 +792,17 @@ void EQTab::runProposal()
     input.maxFrequency = fMax;
     input.maxBands = juce::jlimit (1, 8, (int) maxBandsSlider.getValue());
     input.allowValleyBoost = valleyBoostToggle.getToggleState();
+    input.existingBands = existingBands;
+    input.existingEqMode = selectedExistingEqMode();
 
     lastResult = eeq::dsp::proposeEQ (input);
     hasResult = true;
+
+    // reoptimizeFromRaw では素特性（rawEstimatedDb）を基準に予測を描く。
+    // appendDelta / ignore は測定カーブそのものが基準になる
+    predictionBaselineDb = lastResult.rawEstimatedDb.size() == measuredDb.size()
+                               ? lastResult.rawEstimatedDb
+                               : measuredDb;
 
     // ターゲットは測定の全体レベル（補正範囲内の中央値）に合わせてから比べている（issue #109）。
     // 表示も同じだけずらして、予測とターゲットが同じ基準で重なるようにする
@@ -695,9 +856,12 @@ void EQTab::updatePrediction()
     eeq::dsp::peq::Cascade cascade;
     cascade.setBands (ctx.state.proposedBands, ctx.engine.getCurrentSampleRate());
 
+    const auto& baseline = predictionBaselineDb.size() == gridFrequencies.size() ? predictionBaselineDb
+                                                                                 : measuredDb;
+
     for (size_t i = 0; i < gridFrequencies.size(); ++i)
     {
-        const auto predicted = measuredDb[i] + cascade.magnitudeDbAt (gridFrequencies[i], ctx.engine.getCurrentSampleRate());
+        const auto predicted = baseline[i] + cascade.magnitudeDbAt (gridFrequencies[i], ctx.engine.getCurrentSampleRate());
 
         eeq::dsp::GridPoint point;
         point.freq = gridFrequencies[i];
@@ -947,6 +1111,18 @@ void EQTab::resized()
     targetTraceLabel.setBounds (row (20));
     targetTraceCombo.setBounds (row (30));
 
+    // 既存 EQ（W7-4 / Issue #164）: 1100×700 でも収まるよう左カード内にコンパクトに置く
+    left.removeFromTop (6);
+    existingTitle.setBounds (row (18));
+    existingModeCombo.setBounds (row (26));
+    auto existingButtonRow = row (26);
+    existingLoadButton.setBounds (existingButtonRow.removeFromLeft (juce::jmin (150, existingButtonRow.getWidth() * 2 / 3)));
+    existingButtonRow.removeFromLeft (6);
+    existingClearButton.setBounds (existingButtonRow.removeFromLeft (juce::jmin (70, existingButtonRow.getWidth())));
+    existingButtonRow.removeFromLeft (6);
+    existingCountLabel.setBounds (existingButtonRow);
+    existingBandsEditor.setBounds (row (50));
+
     // 右上: グラフ
     auto graphCard = bounds.removeFromTop (bounds.getHeight() * 52 / 100);
     bounds.removeFromTop (14);
@@ -998,6 +1174,7 @@ void EQTab::clearDisplayedData()
     targetDisplayOffsetDb = 0.0;
     gridFrequencies.clear();
     measuredDb.clear();
+    predictionBaselineDb.clear();
     weight.clear();
 
     levelAlignLabel.setText ({}, juce::dontSendNotification);
