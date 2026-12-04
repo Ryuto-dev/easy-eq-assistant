@@ -83,9 +83,25 @@ add_custom_target(EasyEQBuildInfo
 add_dependencies(EasyEQAssistant EasyEQBuildInfo)
 target_include_directories(EasyEQAssistant PRIVATE "${EEQ_GENERATED_DIR}")
 
-# スプラッシュ用の画像など（BinaryData）
-juce_add_binary_data(EasyEQAssets SOURCES assets/icons/splash_monogram.png)
-target_link_libraries(EasyEQAssistant PRIVATE EasyEQAssets)
+# スプラッシュ用の画像（BinaryData）。juceaide は Windows の非 ASCII パスで例外終了するため
+# CMake スクリプトで直接 BinaryData.h / BinaryData.cpp を生成する
+set(EEQ_BINARY_DATA_H "${EEQ_GENERATED_DIR}/BinaryData.h")
+set(EEQ_BINARY_DATA_CPP "${EEQ_GENERATED_DIR}/BinaryData.cpp")
+add_custom_command(
+    OUTPUT "${EEQ_BINARY_DATA_H}" "${EEQ_BINARY_DATA_CPP}"
+    COMMAND "${CMAKE_COMMAND}"
+        -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/splash_monogram.png
+        -DOUT_H=${EEQ_BINARY_DATA_H}
+        -DOUT_CPP=${EEQ_BINARY_DATA_CPP}
+        -DSYMBOL=splash_monogram_png
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateBinaryData.cmake"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/splash_monogram.png"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateBinaryData.cmake"
+    COMMENT "Generating BinaryData for splash_monogram.png"
+    VERBATIM
+)
+target_sources(EasyEQAssistant PRIVATE "${EEQ_BINARY_DATA_CPP}" "${EEQ_BINARY_DATA_H}")
 
 target_sources(EasyEQAssistant PRIVATE
     src/Main.cpp
