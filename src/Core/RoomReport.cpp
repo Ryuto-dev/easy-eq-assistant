@@ -318,7 +318,9 @@ section { break-inside: avoid-page; }
 }
 )CSS";
 
-const char* script = R"JS(
+// MSVC (VS 2022) は単一文字列リテラルが 16,380 バイトを超えると C2026 になるため分割する
+const char* const scriptParts[] = {
+    R"JS(
 (function () {
   'use strict';
   var D = JSON.parse(document.getElementById('eeq-data').textContent);
@@ -522,7 +524,8 @@ const char* script = R"JS(
   vb = document.getElementById('view-top'); if (vb) vb.onclick = function () { setView(Math.PI, 1.5); };
   vb = document.getElementById('view-front'); if (vb) vb.onclick = function () { setView(Math.PI, 0.05); };
   vb = document.getElementById('view-side'); if (vb) vb.onclick = function () { setView(Math.PI * 1.5, 0.15); };
-
+)JS",
+    R"JS(
   // ---- 平面図（上から。ステージ側が上）----
   function renderPlan() {
     var svg = document.getElementById('plan'); if (!svg) return; clear(svg);
@@ -678,7 +681,8 @@ const char* script = R"JS(
   var rs = document.getElementById('rt-metric'); if (rs) rs.addEventListener('change', renderRt);
   renderMetricViews(); renderFreq(); renderRt();
 })();
-)JS";
+)JS"
+};
 
 } // namespace
 
@@ -1196,7 +1200,10 @@ juce::String buildHtml (const ReportData& data, bool summary)
     auto json = juce::JSON::toString (dataJson (data), true);
     json = json.replace ("</", "<\\/"); // </script> で切れないように
     h << "<script type=\"application/json\" id=\"eeq-data\">" << json << "</script>\n";
-    h << "<script>" << script << "</script>\n";
+    h << "<script>";
+    for (const auto* part : scriptParts)
+        h << part;
+    h << "</script>\n";
     h << "</main>\n</body>\n</html>\n";
     return h;
 }
