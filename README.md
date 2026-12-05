@@ -1,13 +1,53 @@
 # Easy EQ assistant
 
-PA・音響調整用の伝達関数測定ソフト（個人用）。詳細は `Easy EQ assistant 仕様書.md` を参照。
-進捗・残タスク・トラブルシュート記録は `docs/PROGRESS.md`。
+[![Build](https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml/badge.svg)](https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
 
-- 言語 / FW: C++20 + JUCE 8（`libs/JUCE` は git submodule で固定）
-- ビルド: CMake（macOS はユニバーサルバイナリ arm64 + x86_64、macOS 12 以降）
-- テスト: GoogleTest（`ctest`）
+> **English Summary:** Easy EQ assistant is an open-source dual-channel acoustic measurement and PA tuning desktop application built with C++20 and JUCE 8 (macOS 12+ Universal Binary & Windows). It provides real-time transfer function (H1 / coherence / phase / Multi-Time-Window), delay & impulse response analysis, RTA/SPL monitoring, PEQ proposal & existing-EQ compensation, reverb/STI analysis, live show mode, and PDF/PNG/HTML report export. Licensed under **GNU AGPLv3** (aligned with JUCE 8 open-source licensing).
 
-## ビルド（macOS / コマンドライン）
+PA・音響調整用のデュアルチャンネル伝達関数測定・チューニングソフト（C++20 + JUCE 8）です。
+詳細な仕様は [Easy EQ assistant 仕様書.md](Easy%20EQ%20assistant%20%E4%BB%95%E6%A7%98%E6%9B%B8.md)、開発経緯は [docs/PROGRESS.md](docs/PROGRESS.md) を参照してください。
+
+---
+
+## 主な機能
+
+- **伝達関数測定（Dual-Channel FFT）**: H1 推定量・振幅/位相・コヒーレンス（$\gamma^2$）・Multi-Time-Window (MTW)・スナップショット比較
+- **遅延・インパルス応答（IR）**: 2 段階ループバック校正（ハードウェア往復遅延・周波数特性補正）、相互相関/IR ピークによる自動遅延検出
+- **EQ 提案・既存 EQ 補正**: ターゲット曲線（フラット / ハウスカーブ / CSV インポート）に沿った PEQ 提案と、既存 EQ 設定を考慮した追加最適化
+- **スイープ測定・残響解析**: Log-sine sweep による FDW（周波数依存窓）伝達関数、T20/T30・EDT・C50/C80・STI 解析
+- **RTA / SPL・限界試験**: 1/3 oct RTA、A/C/Z 重み SPL メーター、GainFinder、ステップ/熱圧縮上限測定
+- **本番モード（Live Mode）**: SPL 履歴・ウォーターフォール表示・ログ記録
+- **ネイティブレポート出力**: ブラウザ不要の PDF / PNG / HTML レポート生成（A4 ライブプレビュー付き）
+
+---
+
+## 動作環境・技術スタック
+
+- **言語 / フレームワーク**: C++20 + JUCE 8（`libs/JUCE` は git submodule で固定）
+- **対応 OS**:
+  - macOS 12 以降（Universal Binary: `arm64` + `x86_64`）
+  - Windows 10 / 11（Visual Studio 2022、WASAPI / 任意の ASIO）
+- **ビルドシステム / テスト**: CMake 3.22+ / GoogleTest (`ctest`)
+
+---
+
+## ビルド方法
+
+`libs/JUCE` をサブモジュールとして含んでいるため、クローン時は `--recursive` を指定してください。
+
+```sh
+git clone --recursive https://github.com/Ryuto-dev/easy-eq-assistant.git
+cd easy-eq-assistant
+```
+
+既に通常クローンした場合は以下でサブモジュールを取得します：
+
+```sh
+git submodule update --init --recursive
+```
+
+### macOS（コマンドライン / Ninja）
 
 ```sh
 cmake -B build -G Ninja
@@ -15,44 +55,61 @@ cmake --build build
 open "build/EasyEQAssistant_artefacts/EasyEQAssistant.app"
 ```
 
-Xcode 本体をインストール済みなら、`-G Xcode` で Xcode プロジェクトを生成してデバッグもできる。
+Xcode 本体をインストール済みの場合は `-G Xcode` で Xcode プロジェクトを生成してデバッグできます。
 
-## ビルド（Windows / Visual Studio 2022）
+### Windows（Visual Studio 2022）
 
-Visual Studio 2022 BuildTools 同梱の CMake を使う（PATH に CMake があれば `cmake` でよい）:
+Visual Studio 2022（または Build Tools）同梱の CMake を使用します：
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022"
 cmake --build build --config Release
-# 実行ファイル: build\EasyEQAssistant_artefacts\Release\Easy EQ assistant.exe
+# 実行ファイル: build\EasyEQAssistant_artefacts\Release\EasyEQAssistant.exe
 ```
 
-**重要（日本語パスの回避）**: プロジェクトのパスに日本語（`開発` など）が含まれると、
-JUCE のアイコン生成ツール（juceaide）が静かに失敗して CMake Configure が通りません。
-ドライブ文字を割り当てて ASCII パスからビルドしてください（実体は同じ場所です）:
+> **重要（日本語パスの回避）**: プロジェクトの配置パスに非 ASCII 文字（日本語フォルダ名など）が含まれると、JUCE のアイコン生成ツール（`juceaide`）が失敗して CMake Configure が通らない場合があります。その場合は `subst` 等で ASCII パスへ割り当ててビルドしてください：
+>
+> ```powershell
+> subst X: "C:\path\to\easy-eq-assistant"
+> cmake -S X:\ -B X:\build -G "Visual Studio 17 2022"
+> cmake --build X:\build --config Release
+> ```
 
-```powershell
-subst X: "C:\Users\ryuto\開発\easy-eq-assistant"
-cmake -S X:\ -B X:\build -G "Visual Studio 17 2022"
-cmake --build X:\build --config Release
-```
+---
 
-（`subst` は再起動で外れるので、ビルドし直すときは再度実行する）
-
-## テスト
+## テストの実行
 
 ```sh
 cmake --build build --target EasyEQTests
 ctest --test-dir build --output-on-failure
 ```
 
-## メモ
+実機オーディオデバイスを必要とするテスト（3 件）はデフォルトでスキップされます。実機接続下で実行する場合は環境変数 `EEQ_HARDWARE_TESTS=1` を設定してください。
 
-- UI 文字列は `src/UI/Strings.h` に集約する。非 ASCII を含むリテラルには必ず `u8` プレフィックスを付ける（JUCE の `String(const char*)` は ASCII 前提のため文字化けする）。MSVC では `/utf-8` を付けてある（CMakeLists）
-- アプリのアイコンは `tools/make_icon.swift`（CoreGraphics 描画）で生成する: `swift tools/make_icon.swift assets/icons/icon_1024.png`
-- 初回起動時にマイクへのアクセス許可を求められる（macOS の標準ダイアログ）。許可しないと入力メーターは動かない。Windows にはアプリごとの承認ダイアログがないため、OS 側の設定に従う（`src/Core/MicPermissionStub.cpp`）
-- ASIO 対応（Windows・任意）: Steinberg の ASIO SDK を `libs/asio_sdk/` に展開すると自動で有効になる（規約によりリポジトリへはコミット不可）。ない場合は WASAPI で動く
-- Apple のフレームワーク（IOKit / AVFoundation 等）を include するときは **JUCE モジュールより必ず先に**読む（MacTypes の `Point` と `juce::Point` の衝突を避ける）。`JuceHeader.h` は使わず `src/Core/JuceModules.h` を使う
-- 実行ファイル名（CFBundleExecutable / PRODUCT_NAME）に**空白を含めない**。空白入りだと TCC の帰属処理が壊れ、マイク許可ダイアログが出ずに自動拒否される（表示名は `cmake/display_name.plist` で「Easy EQ assistant」を維持）
-- マイク許可は **デバイスオープン前に** `AVAudioApplication`（macOS 14+）で要求する（`src/Core/MicPermission.mm`）。**ロック画面中は TCC ダイアログを出せず、要求は約1秒で自動拒否される**点に注意（ログの "DENIED by user" は実際にはユーザー操作とは限らない）
-- ライセンス: JUCE 8 Personal（個人利用・非商用・非配布）
+---
+
+## 開発・ビルド上の技術メモ
+
+- **UI 文字列**: `src/UI/Strings.h` に集約します。非 ASCII を含むリテラルには必ず `u8` プレフィックスを付けてください（JUCE の `String(const char*)` は ASCII 前提のため文字化けします）。MSVC 向けに `CMakeLists.txt` で `/utf-8` を有効にしています。
+- **アプリアイコン**: `tools/make_icon.swift`（CoreGraphics 描画）で生成します：`swift tools/make_icon.swift assets/icons/icon_1024.png`
+- **macOS マイク権限・TCC**:
+  - 実行ファイル名（`CFBundleExecutable` / `PRODUCT_NAME`）に空白を含めないでください（空白入りだと TCC の帰属処理が壊れ、マイク許可ダイアログが出ずに自動拒否されます。表示名は `cmake/display_name.plist` で `Easy EQ assistant` を維持しています）。
+  - マイク許可はデバイスオープン前に `AVAudioApplication`（macOS 14+）で要求します（`src/Core/MicPermission.mm`）。ロック画面中は TCC ダイアログを出せず約 1 秒で自動拒否される点に注意してください。
+  - Apple フレームワーク（IOKit / AVFoundation 等）を include する際は **JUCE モジュールより必ず先に**読み込んでください（`MacTypes` の `Point` と `juce::Point` の衝突回避のため、`JuceHeader.h` は使わず `src/Core/JuceModules.h` を使用します）。
+- **ASIO 対応（Windows・任意）**: Steinberg の ASIO SDK を `libs/asio_sdk/` に展開すると自動で有効になります（Steinberg のライセンス規約によりリポジトリへはコミットしないでください）。未配置の場合は WASAPI で動作します。
+
+---
+
+## コントリビューション
+
+バグ報告・機能提案・Pull Request を歓迎します。詳細は [CONTRIBUTING.md](CONTRIBUTING.md) をご覧ください。
+セキュリティ上の問題を見つけた場合は [SECURITY.md](SECURITY.md) に従ってご報告ください。
+
+---
+
+## ライセンス
+
+Copyright (C) 2026 Ryuto Asanuma (Ryuto-dev)
+
+本プロジェクトは **GNU Affero General Public License v3.0 (AGPL-3.0)** のもとで公開されています（詳細は [LICENSE](LICENSE) を参照）。
+本ソフトウェアは [JUCE 8](https://juce.com/) のオープンソース版（AGPLv3）および GoogleTest 等を利用しています。
