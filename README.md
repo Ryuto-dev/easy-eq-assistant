@@ -1,7 +1,15 @@
-# Easy EQ assistant
+<p align="center">
+  <img src="docs/banner.jpg" alt="Easy EQ Assistant — Open-Source Dual-Channel Acoustic Measurement &amp; PA Tuning" width="100%">
+</p>
 
-[![Build](https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml/badge.svg)](https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml)
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml"><img src="https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPLv3-blue.svg" alt="License: AGPL v3"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%2010%2F11-lightgrey" alt="macOS 12+ and Windows 10/11">
+  <img src="https://img.shields.io/badge/C%2B%2B-20-blue" alt="C++20">
+  <img src="https://img.shields.io/badge/JUCE-8-2ea44f" alt="JUCE 8">
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs welcome"></a>
+</p>
 
 > **English Summary:** Easy EQ assistant is an open-source dual-channel acoustic measurement and PA tuning desktop application built with C++20 and JUCE 8 (macOS 12+ Universal Binary & Windows). It provides real-time transfer function (H1 / coherence / phase / Multi-Time-Window), delay & impulse response analysis, RTA/SPL monitoring, PEQ proposal & existing-EQ compensation, reverb/STI analysis, live show mode, and PDF/PNG/HTML report export. Licensed under **GNU AGPLv3** (aligned with JUCE 8 open-source licensing).
 
