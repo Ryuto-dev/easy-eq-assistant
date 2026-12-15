@@ -386,6 +386,20 @@ TransferFunctionTab::TransferFunctionTab (UiContext& context)
     };
     addAndMakeVisible (coherenceThresholdCombo);
 
+    // #179: macOS メニューバーだけでなく Windows / Linux でも操作できる「完全生位相」トグル
+    styleToggle (rawPhaseBypassToggle);
+    rawPhaseBypassToggle.setButtonText (juce::String (u8"完全生位相"));
+    rawPhaseBypassToggle.setTooltip (juce::String (u8"遅延・ループバック・マイク位相補正をすべてバイパスした生位相を表示します（H-2）"));
+    rawPhaseBypassToggle.setToggleState (ctx.state.showUncorrectedRawPhase.load(), juce::dontSendNotification);
+    rawPhaseBypassToggle.onClick = [this]
+    {
+        const bool next = rawPhaseBypassToggle.getToggleState();
+        ctx.state.showUncorrectedRawPhase.store (next);
+        ctx.settings.setValue ("showUncorrectedRawPhase", next);
+        ctx.settings.saveIfNeeded();
+    };
+    addAndMakeVisible (rawPhaseBypassToggle);
+
     styleButton (peakMarkerButton);
     peakMarkerButton.setButtonText (strings::markerPeakButton);
     peakMarkerButton.setTooltip (strings::markerTooltip);
@@ -735,6 +749,8 @@ void TransferFunctionTab::timerTick()
     const bool applyCorrection = ctx.correction.isActive() && ctx.state.loopbackEnabled.load();
     const auto correctionGeneration = ctx.correction.getGeneration();
     const bool bypassPhase = ctx.state.showUncorrectedRawPhase.load();
+    if (rawPhaseBypassToggle.getToggleState() != bypassPhase)
+        rawPhaseBypassToggle.setToggleState (bypassPhase, juce::dontSendNotification);
     const auto delaySamples = (bypassPhase || ctx.state.showRawPhase.load())
                                   ? 0.0
                                   : ctx.state.appliedDelaySamples.load();
@@ -806,9 +822,13 @@ void TransferFunctionTab::timerTick()
         juce::StringArray notices;
         auto& measurement = ctx.engine.getMeasurement();
 
-        // M-4: 測定していない間は継続カウンタをリセットする
+        // M-4: 測定していない間は継続タイマーをリセットする（実時間ベース）
+        const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const auto dt = refSilentLastTimeSec > 0.0 ? juce::jlimit (0.001, 0.5, nowSec - refSilentLastTimeSec) : 0.0;
+        refSilentLastTimeSec = nowSec;
+
         if (! measurement.isMeasuring())
-            refSilentTicks = 0;
+            refSilentElapsedSec = 0.0;
 
         const auto sweepPhase = ctx.sweep != nullptr ? ctx.sweep->getPhase() : SweepSession::Phase::idle;
         const auto sweepRunning = sweepPhase == SweepSession::Phase::playing || sweepPhase == SweepSession::Phase::tail
@@ -829,19 +849,19 @@ void TransferFunctionTab::timerTick()
             {
                 // 内部参照の発振開始直後はフェードイン（0.3 秒）で Ref が小さいため、
                 // しばらく継続したときだけ「鳴っていません」を出す（M-4）
-                ++refSilentTicks;
+                refSilentElapsedSec += dt;
             }
             else
             {
-                refSilentTicks = 0;
+                refSilentElapsedSec = 0.0;
 
                 if (measurement.getAverages() < 4)
                     notices.add (strings::noticeFewAverages);
             }
 
-            const int silentThreshold = (ctx.engine.isRefInternal() && ctx.engine.isExcitationAudible()) ? 18 : 3;
+            const double silentThresholdSec = (ctx.engine.isRefInternal() && ctx.engine.isExcitationAudible()) ? 0.6 : 0.1;
 
-            if (refSilentTicks >= silentThreshold)
+            if (refSilentElapsedSec >= silentThresholdSec)
                 notices.add (strings::noticeRefSilent);
 
             if (std::abs (ctx.state.appliedDelaySamples.load()) < 0.5)
@@ -1423,7 +1443,8 @@ void TransferFunctionTab::clearDisplayedData()
     displayedFrame.reset();
     displayedPoints.reset();
     displayedSmoothing = -1;
-    refSilentTicks = 0;
+    refSilentElapsedSec = 0.0;
+    refSilentLastTimeSec = 0.0;
     graph.clearLive();
     graph.clearMarkers();
     graph.setClipWarning (false);
@@ -1616,11 +1637,10 @@ void TransferFunctionTab::resized()
 
     // ---- グラフ ----
     auto graphArea = graphCard.reduced (12, 10);
-    auto toolbar = graphArea.removeFromTop (30);
-
     // ツールバーを 1100px 対応で柔軟に配置（右側ボタンが見切れないように）
-    const auto tbWidth = toolbar.getWidth();
-    const auto isNarrow = tbWidth < 900;
+    const auto tbWidth = graphCard.reduced (12, 10).getWidth();
+    const auto isNarrow = tbWidth < 960;
+    auto toolbar = graphArea.removeFromTop (isNarrow ? 60 : 30);
 
     if (isNarrow)
     {
@@ -1633,19 +1653,22 @@ void TransferFunctionTab::resized()
         auto coherenceWidth = juce::jmax (minCoherenceWidth, row1.getWidth());
         coherenceThresholdCombo.setBounds (row1.removeFromLeft (coherenceWidth));
 
+        toolbar.removeFromTop (4);
         auto row2 = toolbar;
-        clearMarkersButton.setBounds (row2.removeFromRight (juce::jmin (110, (int) (row2.getWidth() * 0.30)))); row2.removeFromRight (8);
-        peakMarkerButton.setBounds (row2.removeFromRight (juce::jmin (130, (int) (row2.getWidth() * 0.35))));
+        rawPhaseBypassToggle.setBounds (row2.removeFromLeft (112));
+        clearMarkersButton.setBounds (row2.removeFromRight (juce::jmin (110, (int) (row2.getWidth() * 0.35)))); row2.removeFromRight (8);
+        peakMarkerButton.setBounds (row2.removeFromRight (juce::jmin (130, juce::jmax (0, row2.getWidth()))));
     }
     else
     {
         // 横幅がある場合: 1段レイアウト
-        viewModeCombo.setBounds (toolbar.removeFromLeft (170)); toolbar.removeFromLeft (8);
-        scaleCombo.setBounds (toolbar.removeFromLeft (110)); toolbar.removeFromLeft (14);
-        blankingToggle.setBounds (toolbar.removeFromLeft (150)); toolbar.removeFromLeft (4);
-        coherenceThresholdCombo.setBounds (toolbar.removeFromLeft (90)); toolbar.removeFromLeft (10);
-        clearMarkersButton.setBounds (toolbar.removeFromRight (120)); toolbar.removeFromRight (8);
-        peakMarkerButton.setBounds (toolbar.removeFromRight (juce::jmin (140, juce::jmax (0, toolbar.getWidth()))));
+        viewModeCombo.setBounds (toolbar.removeFromLeft (160)); toolbar.removeFromLeft (8);
+        scaleCombo.setBounds (toolbar.removeFromLeft (104)); toolbar.removeFromLeft (10);
+        blankingToggle.setBounds (toolbar.removeFromLeft (140)); toolbar.removeFromLeft (4);
+        coherenceThresholdCombo.setBounds (toolbar.removeFromLeft (88)); toolbar.removeFromLeft (8);
+        rawPhaseBypassToggle.setBounds (toolbar.removeFromLeft (108)); toolbar.removeFromLeft (8);
+        clearMarkersButton.setBounds (toolbar.removeFromRight (116)); toolbar.removeFromRight (8);
+        peakMarkerButton.setBounds (toolbar.removeFromRight (juce::jmin (136, juce::jmax (0, toolbar.getWidth()))));
     }
     graphArea.removeFromTop (8);
     graph.setBounds (graphArea);

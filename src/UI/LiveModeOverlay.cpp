@@ -176,7 +176,7 @@ LiveModeOverlay::LiveModeOverlay (eeq::audio::AudioEngine& engineIn)
     };
     addAndMakeVisible (exitButton);
 
-    // ウォーターフォール切替（仕様 5.4.1） - デフォルトON（垂直表示・RTAと帯域合わせ）
+    // ウォーターフォール / Spectrograph 切替・設定（仕様 5.4.1 / Issue #81）
     styleButton (waterfallButton);
     waterfallButton.setButtonText (strings::liveWaterfallToggle);
     waterfallButton.onClick = [this]
@@ -185,16 +185,52 @@ LiveModeOverlay::LiveModeOverlay (eeq::audio::AudioEngine& engineIn)
 
         if (waterfallVisible)
         {
-            // RTAと同じ帯域分解能（1/3オクターブ）で垂直ウォーターフォール
-            waterfall.configure (3, (double) waterfallSeconds, -100.0, -40.0);
             waterfall.clear();
             waterfallImage = juce::Image();
             lastWaterfallPush = {};
         }
+
+        resized();
+        repaint();
     };
     waterfallVisible = true; // デフォルトON
-    waterfall.configure (3, (double) waterfallSeconds, -100.0, -40.0);
     addAndMakeVisible (waterfallButton);
+
+    styleCombo (specSpanCombo);
+    specSpanCombo.addItem ("30s", 1);
+    specSpanCombo.addItem (juce::String (u8"2分"), 2);
+    specSpanCombo.addItem (juce::String (u8"5分"), 3);
+    specSpanCombo.addItem (juce::String (u8"10分"), 4);
+    specSpanCombo.setSelectedId (3, juce::dontSendNotification);
+    specSpanCombo.onChange = [this] { applySpectrographConfig(); };
+    addAndMakeVisible (specSpanCombo);
+
+    styleCombo (specResCombo);
+    specResCombo.addItem ("1/3 oct", 1);
+    specResCombo.addItem ("1/6 oct", 2);
+    specResCombo.addItem ("1/12 oct", 3);
+    specResCombo.setSelectedId (1, juce::dontSendNotification);
+    specResCombo.onChange = [this] { applySpectrographConfig(); };
+    addAndMakeVisible (specResCombo);
+
+    styleCombo (specRangeCombo);
+    specRangeCombo.addItem (juce::String (u8"自動レンジ"), 1);
+    specRangeCombo.addItem ("-100..-40", 2);
+    specRangeCombo.addItem ("-80..-20", 3);
+    specRangeCombo.addItem ("40..110", 4);
+    specRangeCombo.setSelectedId (1, juce::dontSendNotification);
+    specRangeCombo.onChange = [this] { applySpectrographConfig(); };
+    addAndMakeVisible (specRangeCombo);
+
+    styleCombo (specPaletteCombo);
+    specPaletteCombo.addItem ("Classic", 1);
+    specPaletteCombo.addItem ("Thermal", 2);
+    specPaletteCombo.addItem ("Viridis", 3);
+    specPaletteCombo.setSelectedId (1, juce::dontSendNotification);
+    specPaletteCombo.onChange = [this] { applySpectrographConfig(); };
+    addAndMakeVisible (specPaletteCombo);
+
+    waterfall.configure (waterfallBandsPerOctave, (double) waterfallSpanSeconds, waterfallRangeLo, waterfallRangeHi);
 
     for (auto* label : { &splLabel, &leqLabel, &peakLabel, &sessionLabel })
         addAndMakeVisible (label);
@@ -358,6 +394,36 @@ void LiveModeOverlay::updateThresholdLockState()
     limitThresholdCombo.setEnabled (editable);
     warnThresholdTitle.setEnabled (editable);
     limitThresholdTitle.setEnabled (editable);
+}
+
+void LiveModeOverlay::applySpectrographConfig()
+{
+    const int spanId = specSpanCombo.getSelectedId();
+    waterfallSpanSeconds = spanId == 1 ? 30 : (spanId == 2 ? 120 : (spanId == 4 ? 600 : 300));
+
+    const int resId = specResCombo.getSelectedId();
+    const int newBpo = resId == 2 ? 6 : (resId == 3 ? 12 : 3);
+    if (newBpo != waterfallBandsPerOctave)
+    {
+        waterfallBandsPerOctave = newBpo;
+        const double sr = engine.getCurrentSampleRate() > 0.0 ? engine.getCurrentSampleRate() : 48000.0;
+        engine.getSplAnalyzer().configure (sr, waterfallBandsPerOctave, 1.0);
+    }
+
+    const int rangeId = specRangeCombo.getSelectedId();
+    waterfallAutoRange = (rangeId == 1);
+    if (rangeId == 2)      { waterfallRangeLo = -100.0; waterfallRangeHi = -40.0; }
+    else if (rangeId == 3) { waterfallRangeLo = -80.0;  waterfallRangeHi = -20.0; }
+    else if (rangeId == 4) { waterfallRangeLo = 40.0;   waterfallRangeHi = 110.0; }
+
+    const int palId = specPaletteCombo.getSelectedId();
+    waterfallColourMap = palId == 2 ? eeq::dsp::Waterfall::ColourMap::thermal
+                       : palId == 3 ? eeq::dsp::Waterfall::ColourMap::viridis
+                                    : eeq::dsp::Waterfall::ColourMap::classic;
+
+    waterfall.configure (waterfallBandsPerOctave, (double) waterfallSpanSeconds, waterfallRangeLo, waterfallRangeHi);
+    waterfallImage = juce::Image();
+    repaint();
 }
 
 void LiveModeOverlay::beginLiveMode()
@@ -613,7 +679,7 @@ void LiveModeOverlay::pushWaterfallColumn()
     for (const auto level : rtaLevels)
         peakLevel = juce::jmax (peakLevel, level);
 
-    if (peakLevel > -200.0f)
+    if (waterfallAutoRange && peakLevel > -200.0f)
         waterfall.setDbRange (peakLevel - 55.0, peakLevel - 5.0);
 
     waterfall.push (rtaLevels, 0.5);
@@ -624,14 +690,14 @@ void LiveModeOverlay::pushWaterfallColumn()
     if (bands < 1 || rows < 1)
         return;
 
-    // 0.5 秒ごとに全列を描き直す（最大 600 列 × 36 帯域。paint は画像を貼るだけなので
-    // 毎フレームの再描画コストは増えない: issue #24）
+    // 0.5 秒ごとに全列を描き直す（最大 1200 列。paint は画像を貼るだけなので
+    // 毎フレームの再描画コストは増えない: issue #24 / #81）
     juce::Image rendered (juce::Image::ARGB, imgW, imgH, true);
     {
         juce::Graphics gs (rendered);
         const auto lo = (float) waterfall.getMinDb();
         const auto hi = (float) waterfall.getMaxDb();
-        const auto colW = (float) imgW / (float) juce::jmax (1, waterfallSeconds * 2); // 0.5 秒 = 1 列
+        const auto colW = (float) imgW / (float) juce::jmax (1, waterfallSpanSeconds * 2); // 0.5 秒 = 1 列
         const auto rowH = (float) imgH / (float) juce::jmax (1, bands);
 
         for (int r = 0; r < rows; ++r)
@@ -645,7 +711,7 @@ void LiveModeOverlay::pushWaterfallColumn()
                     continue;
 
                 const auto normalized = juce::jlimit (0.0f, 1.0f, (levels[(size_t) b] - lo) / (hi - lo));
-                gs.setColour (waterfallColour (normalized));
+                gs.setColour (eeq::dsp::Waterfall::colourFor (normalized, waterfallColourMap));
                 // 下が低域（対数周波数軸）。1px 未満の列/行は 1px に切り上げて途切れを防ぐ
                 gs.fillRect (x, (float) imgH - ((float) b + 1.0f) * rowH,
                              juce::jmax (1.0f, colW), juce::jmax (1.0f, rowH));
@@ -683,7 +749,14 @@ void LiveModeOverlay::paint (juce::Graphics& g)
         g.drawText ("LIVE", r.removeFromLeft (48), juce::Justification::centredLeft);
         g.setColour (text);
         g.setFont (juce::Font (juce::FontOptions (22.0f)));
-        g.drawText (juce::Time::getCurrentTime().formatted ("%H:%M:%S"), r.removeFromLeft (96), juce::Justification::centredLeft);
+        const auto now = juce::Time::getCurrentTime();
+        const auto sec = now.toMilliseconds() / 1000;
+        if (sec != cachedClockSecond)
+        {
+            cachedClockSecond = sec;
+            cachedClockString = now.formatted ("%H:%M:%S");
+        }
+        g.drawText (cachedClockString, r.removeFromLeft (96), juce::Justification::centredLeft);
     }
 
     // ---- 安全表示帯（仕様 §4）: 未校正バッジ / しきい値超過バッジ。色だけでなく文字で知らせる ----
@@ -808,6 +881,27 @@ void LiveModeOverlay::paint (juce::Graphics& g)
         tile (strings::splPeakLabel, spl.peakDb);
     }
 
+    // ---- #74: 統計（C-A・L10/L50/L90・曝露量 OSHA / NIOSH） ----
+    {
+        g.setColour (dim);
+        g.setFont (juce::Font (juce::FontOptions (11.5f)));
+        juce::String statsLine;
+        if (spl.hasSignal)
+        {
+            statsLine << "C-A: " << (spl.cMinusADb >= 0.0 ? "+" : "") << juce::String (spl.cMinusADb, 1) << " dB"
+                      << "   |   L10: " << (spl.l10Db > -200.0 ? juce::String (spl.l10Db, 1) : "--")
+                      << "  L50: " << (spl.l50Db > -200.0 ? juce::String (spl.l50Db, 1) : "--")
+                      << "  L90: " << (spl.l90Db > -200.0 ? juce::String (spl.l90Db, 1) : "--")
+                      << "   |   OSHA: " << juce::String (spl.oshaDosePercent, 2) << "%"
+                      << "  NIOSH: " << juce::String (spl.nioshDosePercent, 2) << "%";
+        }
+        else
+        {
+            statsLine = "C-A / L10-L90 / OSHA-NIOSH Dose: --";
+        }
+        g.drawText (statsLine, statStripArea, juce::Justification::centredLeft, true);
+    }
+
     // ---- 右: 推移（またはウォーターフォール）と RTA ----
     for (const auto& card : { historyArea, rtaArea })
     {
@@ -826,21 +920,44 @@ void LiveModeOverlay::paint (juce::Graphics& g)
     else
         paintHistory (g, historyPlotArea(), stateColour);
 
-    // 時間軸ラベル（推移・ウォーターフォール共通）
+    // 時間軸ラベル（推移・ウォーターフォール共通）＋色凡例（#81）
     g.setColour (dim);
     g.setFont (juce::Font (juce::FontOptions (11.5f)));
     {
         auto strip = historyArea.toFloat().reduced (12.0f, 0.0f).removeFromBottom (18.0f);
-        g.drawText (waterfallVisible ? juce::String (u8"← 5 分前") : juce::String (u8"← 60 分前"),
-                    strip.removeFromLeft (90), juce::Justification::centredLeft);
-        g.drawText (juce::String (u8"現在 →"), strip.removeFromRight (70), juce::Justification::centredRight);
+        const juce::String leftSpan = waterfallVisible
+                                          ? (waterfallSpanSeconds < 60
+                                                 ? (juce::String (u8"← ") + juce::String (waterfallSpanSeconds) + juce::String (u8" 秒前"))
+                                                 : (juce::String (u8"← ") + juce::String (waterfallSpanSeconds / 60) + juce::String (u8" 分前")))
+                                          : juce::String (u8"← 60 分前");
+        g.drawText (leftSpan, strip.removeFromLeft (90), juce::Justification::centredLeft);
+        g.drawText (juce::String (u8"現在 →"), strip.removeFromRight (66), juce::Justification::centredRight);
+
+        if (waterfallVisible && strip.getWidth() > 140.0f)
+        {
+            const auto lo = waterfall.getMinDb();
+            const auto hi = waterfall.getMaxDb();
+            auto leg = strip.withSizeKeepingCentre (150.0f, 10.0f);
+            g.setColour (dim);
+            g.drawText (juce::String (juce::roundToInt (lo)), (int) leg.getX() - 32, (int) leg.getY() - 2, 28, 14,
+                        juce::Justification::centredRight);
+            g.drawText (juce::String (juce::roundToInt (hi)) + " dB", (int) leg.getRight() + 4, (int) leg.getY() - 2, 46, 14,
+                        juce::Justification::centredLeft);
+            const int steps = 16;
+            const float stepW = leg.getWidth() / (float) steps;
+            for (int si = 0; si < steps; ++si)
+            {
+                g.setColour (eeq::dsp::Waterfall::colourFor ((float) si / (float) (steps - 1), waterfallColourMap));
+                g.fillRect (leg.getX() + (float) si * stepW, leg.getY(), stepW + 0.5f, leg.getHeight());
+            }
+        }
     }
 
     g.setColour (dim);
     g.setFont (juce::Font (juce::FontOptions (12.0f)));
-    g.drawText (waterfallVisible ? strings::liveWaterfallToggle + juce::String (u8"（横軸=時間・縦軸=周波数）")
+    g.drawText (waterfallVisible ? juce::String ("Spectrograph")
                                  : juce::String (strings::liveSplHistory),
-                historyArea.reduced (12, 6).removeFromTop (16), juce::Justification::centredLeft);
+                historyArea.reduced (12, 6).removeFromTop (18), juce::Justification::centredLeft);
     g.drawText ("RTA", rtaArea.reduced (12, 6).removeFromTop (16), juce::Justification::centredLeft);
     paintRta (g, rtaArea.toFloat().reduced (12.0f, 6.0f).withTrimmedTop (22.0f));
 
@@ -923,9 +1040,9 @@ void LiveModeOverlay::paintHistory (juce::Graphics& g, const juce::Rectangle<flo
         juce::Path path;
         const auto n = (int) historySpl.size();
 
-        // ウォーターフォール表示時は 5 分（waterfallSeconds）、通常は 60 分（historySeconds）の
-        // スパンで描く（#162）。履歴自体は 60 分ぶん保持したまま末尾だけを使う
-        const int spanSeconds = waterfallVisible ? waterfallSeconds : historySeconds;
+        // ウォーターフォール表示時は設定スパン（waterfallSpanSeconds）、通常は 60 分（historySeconds）の
+        // スパンで描く（#162 / #81）。履歴自体は 60 分ぶん保持したまま末尾だけを使う
+        const int spanSeconds = waterfallVisible ? waterfallSpanSeconds : historySeconds;
         const auto drawCount = juce::jmin (n, spanSeconds);
         const auto firstIndex = n - drawCount;
 
@@ -1064,15 +1181,36 @@ void LiveModeOverlay::resized()
     bounds.removeFromLeft (24);
     auto right = bounds;
 
-    tilesArea = left.removeFromBottom (juce::jlimit (80, 110, left.getHeight() / 5));
-    left.removeFromBottom (24);
+    statStripArea = left.removeFromBottom (20);
+    left.removeFromBottom (6);
+    tilesArea = left.removeFromBottom (juce::jlimit (76, 106, left.getHeight() / 5));
+    left.removeFromBottom (18);
     meterArea = left.removeFromBottom (40);
-    left.removeFromBottom (12);
+    left.removeFromBottom (10);
     numberArea = left;
 
     historyArea = right.removeFromTop ((int) (right.getHeight() * 0.56f));
     right.removeFromTop (14);
     rtaArea = right;
+
+    {
+        auto topBar = historyArea.reduced (10, 4).removeFromTop (22);
+        topBar.removeFromLeft (92); // "Spectrograph" タイトル余白
+        waterfallButton.setBounds (topBar.removeFromRight (88));
+        for (auto* c : { &specSpanCombo, &specResCombo, &specRangeCombo, &specPaletteCombo })
+            c->setVisible (waterfallVisible);
+        if (waterfallVisible)
+        {
+            topBar.removeFromRight (4);
+            specPaletteCombo.setBounds (topBar.removeFromRight (74));
+            topBar.removeFromRight (4);
+            specRangeCombo.setBounds (topBar.removeFromRight (84));
+            topBar.removeFromRight (4);
+            specResCombo.setBounds (topBar.removeFromRight (72));
+            topBar.removeFromRight (4);
+            specSpanCombo.setBounds (topBar.removeFromRight (56));
+        }
+    }
 
     waterfallImage = juce::Image(); // 大きさが変わったら作り直す
 }

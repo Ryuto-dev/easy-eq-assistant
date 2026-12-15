@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <string>
 
 #include "Automation/AutomationServer.h"
+#include "Core/FilePermissions.h"
 
 namespace
 {
@@ -14,21 +16,16 @@ juce::var echoHandler (const juce::String& command, const juce::var&)
     return juce::var (object);
 }
 
-// 1 行送って 1 行の応答を受け取る。応答が来なければ空文字列を返す。
-juce::String sendLineAndReadReply (int port, const juce::String& line)
+// 既存の開いた TCP 接続上で 1 行送って 1 行の応答を受け取る（連続送信テストで接続遅延による flaky を防ぐ）。
+juce::String sendLineOnSocketAndReadReply (juce::StreamingSocket& socket, const juce::String& line)
 {
-    juce::StreamingSocket socket;
-
-    if (! socket.connect ("127.0.0.1", port, 2000))
-        return {};
-
     const auto payload = line + "\n";
     const auto payloadBytes = payload.toRawUTF8();
 
     if (! socket.write (payloadBytes, (int) std::strlen (payloadBytes)))
         return {};
 
-    juce::String reply;
+    std::string replyBytes;
     char buffer[4096];
     const auto deadline = juce::Time::getMillisecondCounter() + 5000;
 
@@ -42,14 +39,26 @@ juce::String sendLineAndReadReply (int port, const juce::String& line)
         if (n <= 0)
             break;
 
-        reply += juce::String::fromUTF8 (buffer, n);
+        replyBytes.append (buffer, (size_t) n);
 
-        if (reply.containsChar ('\n'))
+        if (replyBytes.find ('\n') != std::string::npos)
             break;
     }
 
+    return juce::String::fromUTF8 (replyBytes.data(), (int) replyBytes.size()).trim();
+}
+
+// 1 行送って 1 行の応答を受け取る。応答が来なければ空文字列を返す。
+juce::String sendLineAndReadReply (int port, const juce::String& line)
+{
+    juce::StreamingSocket socket;
+
+    if (! socket.connect ("127.0.0.1", port, 2000))
+        return {};
+
+    auto reply = sendLineOnSocketAndReadReply (socket, line);
     socket.close();
-    return reply.trim();
+    return reply;
 }
 
 juce::var parseJson (const juce::String& text)
@@ -180,18 +189,22 @@ TEST (AutomationServer, RateLimitRejectsExcessiveRequests)
 
     server.setRateLimitPerSecond (1);
 
+    // 単一持続 TCP 接続上で連続送信し、TCP 再接続の遅延で 1 秒窓を跨いで flaky になるのを防ぐ（#179）。
+    juce::StreamingSocket socket;
+    ASSERT_TRUE (socket.connect ("127.0.0.1", port, 2000));
+
     // 1 件目は上限内なのでレート制限では弾かれない。
-    const auto firstReply = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"ping\"}"));
+    const auto firstReply = parseJson (sendLineOnSocketAndReadReply (socket, "{\"cmd\":\"ping\"}"));
     auto* firstObject = firstReply.getDynamicObject();
     ASSERT_NE (firstObject, nullptr) << "reply: " << firstReply.toString();
     EXPECT_NE (firstObject->getProperty ("error").toString(),
                juce::String (u8"レート制限を超えました"));
 
-    // 直後に送った 2 件目以降は上限超過になる。
+    // 直後に送った 2 件目以降の 3 件はすべて同秒窓内で上限超過になる。
     int rateLimited = 0;
     for (int i = 0; i < 3; ++i)
     {
-        const auto reply = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"ping\"}"));
+        const auto reply = parseJson (sendLineOnSocketAndReadReply (socket, "{\"cmd\":\"ping\"}"));
         auto* object = reply.getDynamicObject();
         ASSERT_NE (object, nullptr) << "reply: " << reply.toString();
 
@@ -199,7 +212,8 @@ TEST (AutomationServer, RateLimitRejectsExcessiveRequests)
             ++rateLimited;
     }
 
-    EXPECT_GE (rateLimited, 1);
+    socket.close();
+    EXPECT_EQ (rateLimited, 3);
 
     server.stop();
 }
@@ -258,4 +272,144 @@ TEST (AutomationServer, ReadOnlyTokenAllowsReadAndBlocksWrite)
     EXPECT_FALSE (Server::isReadOnlyCommand ("unknown", request ("{\"cmd\":\"unknown\"}")));
 
     server.stop();
+}
+
+// #179: expectedToken と readOnlyToken の両方を同時に設定したときのフォールバック挙動を検証する。
+TEST (AutomationServer, FullAndReadOnlyTokensWorkTogether)
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    eeq::automation::AutomationServer server;
+
+    const eeq::automation::AutomationServer::Handler noHandler;
+    const int port = server.start (0, noHandler, "admin-secret");
+    ASSERT_GT (port, 0);
+    server.setReadOnlyToken ("ro-secret");
+
+    // 1. admin トークンは書き込み系も認証を通過する（ハンドラ無しエラーに到達、認証拒否されない）
+    {
+        const auto reply = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"noise\",\"action\":\"start\",\"token\":\"admin-secret\"}"));
+        auto* obj = reply.getDynamicObject();
+        ASSERT_NE (obj, nullptr);
+        EXPECT_NE (obj->getProperty ("error").toString(), juce::String (u8"token が違います"));
+        EXPECT_NE (obj->getProperty ("error").toString(), juce::String (u8"読み取り専用トークンではこのコマンドを実行できません"));
+    }
+
+    // 2. readOnly トークンは読み取り系のみ認証通過・書き込み系は拒否
+    {
+        const auto readParsed = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"state\",\"token\":\"ro-secret\"}"));
+        auto* readObj = readParsed.getDynamicObject();
+        ASSERT_NE (readObj, nullptr);
+        EXPECT_NE (readObj->getProperty ("error").toString(), juce::String (u8"token が違います"));
+        EXPECT_NE (readObj->getProperty ("error").toString(), juce::String (u8"読み取り専用トークンではこのコマンドを実行できません"));
+
+        const auto writeParsed = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"noise\",\"action\":\"start\",\"token\":\"ro-secret\"}"));
+        auto* writeObj = writeParsed.getDynamicObject();
+        ASSERT_NE (writeObj, nullptr);
+        EXPECT_EQ (writeObj->getProperty ("error").toString(), juce::String (u8"読み取り専用トークンではこのコマンドを実行できません"));
+    }
+
+    // 3. 空トークンおよび不正トークンは拒否
+    {
+        const auto emptyParsed = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"state\"}"));
+        auto* emptyObj = emptyParsed.getDynamicObject();
+        ASSERT_NE (emptyObj, nullptr);
+        EXPECT_EQ (emptyObj->getProperty ("error").toString(), juce::String (u8"token が違います"));
+
+        const auto badParsed = parseJson (sendLineAndReadReply (port, "{\"cmd\":\"state\",\"token\":\"wrong\"}"));
+        auto* badObj = badParsed.getDynamicObject();
+        ASSERT_NE (badObj, nullptr);
+        EXPECT_EQ (badObj->getProperty ("error").toString(), juce::String (u8"token が違います"));
+    }
+
+    server.stop();
+}
+
+// #178-3: 4096 バイト読み取り境界を跨ぐマルチバイト UTF-8 行が文字化けせず処理されること、
+// および 1 MiB 超過の改行無しペイロードがエラーで拒否されること。
+TEST (AutomationServer, HandlesSplitMultibyteUtf8AndRejectsOversizedRawPayload)
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    eeq::automation::AutomationServer server;
+
+    const eeq::automation::AutomationServer::Handler noHandler;
+    const int port = server.start (0, noHandler, "tok");
+    ASSERT_GT (port, 0);
+
+    // 1. 4096B チャンク境界を跨ぐマルチバイト UTF-8 JSON（先頭に 4094 文字の 'x' を置き、3B 文字 "あ" を境界に配置）
+    {
+        const std::string prefix = "{\"cmd\":\"state\",\"token\":\"tok\",\"pad\":\"";
+        const std::string padding (4095 - prefix.size(), 'x');
+        const std::string line = prefix + padding + reinterpret_cast<const char*> (u8"あいうえお") + "\"}\n";
+        juce::StreamingSocket socket;
+        ASSERT_TRUE (socket.connect ("127.0.0.1", port, 2000));
+        ASSERT_TRUE (socket.write (line.data(), (int) line.size()));
+
+        std::string replyBytes;
+        char buf[4096];
+        const auto deadline = juce::Time::getMillisecondCounter() + 5000;
+        while (juce::Time::getMillisecondCounter() < deadline)
+        {
+            if (socket.waitUntilReady (true, 100) <= 0) continue;
+            const int n = socket.read (buf, (int) sizeof (buf), false);
+            if (n <= 0) break;
+            replyBytes.append (buf, (size_t) n);
+            if (replyBytes.find ('\n') != std::string::npos) break;
+        }
+        socket.close();
+        const auto replyStr = juce::String::fromUTF8 (replyBytes.data(), (int) replyBytes.size()).trim();
+        const auto parsed = parseJson (replyStr);
+        auto* obj = parsed.getDynamicObject();
+        ASSERT_NE (obj, nullptr) << "reply: " << replyStr;
+        // JSON パースエラーやトークン不一致にならず、ハンドラ未設定エラーに到達していること
+        EXPECT_NE (obj->getProperty ("error").toString(), juce::String (u8"リクエストが JSON オブジェクトではありません"));
+    }
+
+    // 2. 1 MiB 超の改行無しデータは即座に「リクエストが大きすぎます」を返して切断する
+    {
+        juce::StreamingSocket socket;
+        ASSERT_TRUE (socket.connect ("127.0.0.1", port, 2000));
+        const std::string chunk (16384, 'a');
+        for (int i = 0; i < 70; ++i) // > 1 MiB
+        {
+            if (socket.write (chunk.data(), (int) chunk.size()) <= 0)
+                break;
+        }
+        std::string replyBytes;
+        char buf[4096];
+        const auto deadline = juce::Time::getMillisecondCounter() + 5000;
+        while (juce::Time::getMillisecondCounter() < deadline)
+        {
+            if (socket.waitUntilReady (true, 100) <= 0) continue;
+            const int n = socket.read (buf, (int) sizeof (buf), false);
+            if (n <= 0) break;
+            replyBytes.append (buf, (size_t) n);
+            if (replyBytes.find ('\n') != std::string::npos) break;
+        }
+        socket.close();
+        const auto replyStr = juce::String::fromUTF8 (replyBytes.data(), (int) replyBytes.size()).trim();
+        const auto parsed = parseJson (replyStr);
+        auto* obj = parsed.getDynamicObject();
+        ASSERT_NE (obj, nullptr) << "reply: " << replyStr;
+        EXPECT_FALSE ((bool) obj->getProperty ("ok"));
+        EXPECT_EQ (obj->getProperty ("error").toString(), juce::String (u8"リクエストが大きすぎます"));
+    }
+
+    server.stop();
+}
+
+// #179: restrictFileToOwner が存在しないファイルで false、作成済みファイルで true を返すこと
+TEST (FilePermissions, RestrictsCreatedTokenFileToOwner)
+{
+    const auto tempFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+        .getChildFile ("eeq_perm_test_" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()) + ".token");
+    tempFile.deleteFile();
+
+    EXPECT_FALSE (eeq::core::restrictFileToOwner (tempFile));
+
+    ASSERT_TRUE (tempFile.replaceWithText ("secret-token-value"));
+    juce::String err;
+    EXPECT_TRUE (eeq::core::restrictFileToOwner (tempFile, &err)) << err.toStdString();
+    EXPECT_EQ (tempFile.loadFileAsString(), "secret-token-value");
+
+    tempFile.deleteFile();
 }

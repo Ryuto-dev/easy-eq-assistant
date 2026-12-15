@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../DSP/GEQ.h"
 #include "../DSP/ImpulseResponseBuilder.h"
 #include "../DSP/PEQ.h"
 #include "../DSP/TransferFunctionAccumulator.h"
@@ -35,11 +36,13 @@ namespace eeq::core::exporters
 /** インパルス応答を 32bit float の WAV で書き出す */
 [[nodiscard]] juce::String writeImpulseResponseWav (const eeq::dsp::ImpulseResponse& ir, const juce::File& file);
 
-/** 補正EQ案を CSV（type, freq, gain, Q）で書き出す */
-[[nodiscard]] juce::String writeEQProposalCsv (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file);
+/** 補正EQ案を CSV（type, freq, gain, Q）で書き出す（ミキサー GEQ があれば追記） */
+[[nodiscard]] juce::String writeEQProposalCsv (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file,
+                                                const eeq::dsp::geq::Settings* geq = nullptr);
 
-/** 補正EQ案を人が読めるテキストで書き出す（卓に手入力するときの控え） */
-[[nodiscard]] juce::String writeEQProposalText (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file);
+/** 補正EQ案を人が読めるテキストで書き出す（卓に手入力するときの控え。ミキサー GEQ があれば追記） */
+[[nodiscard]] juce::String writeEQProposalText (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file,
+                                                 const eeq::dsp::geq::Settings* geq = nullptr);
 
 /** SPLログ（本番モード）用: ヘッダ付きでCSVを開く。以降の追記は appendSplLogLine で */
 [[nodiscard]] bool createSplLogCsv (const juce::File& file);

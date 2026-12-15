@@ -279,13 +279,17 @@ void RtaSplAnalyzer::configure (double newSampleRate, int newBandsPerOctave, dou
         fastAlpha = 1.0 - std::exp (-1.0 / (0.125 * sampleRate));
         slowAlpha = 1.0 - std::exp (-1.0 / (1.0 * sampleRate));
         mediumAlpha = 1.0 - std::exp (-1.0 / (0.5 * sampleRate));
-        // 長い時定数（W7-1）。alpha = 1 - exp(-1/(tau·fs))
+        // 長い時定数（W7-1 / #180）。1 次指数平滑 alpha = 1 - exp(-1/(tau*fs))（t = tau で 1 - 1/e ≈ 63.2% 到達、矩形移動平均ではない）
         avg2sAlpha = 1.0 - std::exp (-1.0 / (2.0 * sampleRate));
         avg3sAlpha = 1.0 - std::exp (-1.0 / (3.0 * sampleRate));
         avg5sAlpha = 1.0 - std::exp (-1.0 / (5.0 * sampleRate));
         avg10sAlpha = 1.0 - std::exp (-1.0 / (10.0 * sampleRate));
         avg30sAlpha = 1.0 - std::exp (-1.0 / (30.0 * sampleRate));
         weightingFilter.design (weighting, sampleRate);
+        aWeightFilter.design (Weighting::aWeighted, sampleRate);
+        cWeightFilter.design (Weighting::cWeighted, sampleRate);
+        if (dailyOneSecEnergy.empty())
+            dailyOneSecEnergy.assign (86400, 0.0f);
 
         assembly.assign ((size_t) fftSize, 0.0f);
         assemblyPos = 0;
@@ -355,6 +359,16 @@ void RtaSplAnalyzer::setTimeConstant (TimeConstant newTimeConstant)
 {
     const juce::ScopedLock sl (lock);
     timeConstant = newTimeConstant;
+}
+
+void RtaSplAnalyzer::setCustomLeqWindowSeconds (double seconds)
+{
+    customLeqWindowSec.store (juce::jlimit (1.0, 86400.0, seconds), std::memory_order_relaxed);
+}
+
+double RtaSplAnalyzer::getCustomLeqWindowSeconds() const noexcept
+{
+    return customLeqWindowSec.load (std::memory_order_relaxed);
 }
 
 void RtaSplAnalyzer::process (const float* samples, int numSamples)
@@ -461,12 +475,34 @@ void RtaSplAnalyzer::processFrame()
         rtaOut.peakHoldDb[b] = (float) (10.0 * std::log10 (std::max (bandPeak[b], 1.0e-30)) - sineRefPowerDb
                                           + calibrationOffsetDb);
     }
+
+    // ---- #74: ISO 10 オクターブ帯域 (31.5 Hz .. 16 kHz) Leq / Peak ----
+    const double octHalfRatio = std::sqrt (2.0);
+    for (int ob = 0; ob < kOctaveBandCount; ++ob)
+    {
+        const double fLo = kOctaveFrequencies[(size_t) ob] / octHalfRatio;
+        const double fHi = kOctaveFrequencies[(size_t) ob] * octHalfRatio;
+        const int firstBin = juce::jlimit (1, halfBins - 1, (int) std::floor (fLo / binWidth - 0.5));
+        const int lastBin = juce::jlimit (1, halfBins - 1, (int) std::ceil (fHi / binWidth + 0.5));
+        double obEnergy = 0.0;
+        for (int k = firstBin; k <= lastBin; ++k)
+        {
+            const double binLo = ((double) k - 0.5) * binWidth;
+            const double binHi = ((double) k + 0.5) * binWidth;
+            const double overlap = std::max (0.0, std::min (fHi, binHi) - std::max (fLo, binLo)) / binWidth;
+            obEnergy += binPower[(size_t) k] * overlap;
+        }
+        octaveEnergySum[(size_t) ob] += obEnergy;
+        octavePeakEnergy[(size_t) ob] = std::max (octavePeakEnergy[(size_t) ob], obEnergy);
+    }
+    ++octaveFrameCount;
 }
 
 void RtaSplAnalyzer::processSplSample (double sample)
 {
     // 時間領域の SPL（IEC 61672）: 重み付け → 二乗 → 指数平滑（#111）
-    auto y = weightingFilter.process (std::isfinite (sample) ? sample : 0.0);
+    const double safeSample = std::isfinite (sample) ? sample : 0.0;
+    auto y = weightingFilter.process (safeSample);
 
     if (! std::isfinite (y)) // フィルタ状態が壊れたら作り直す
     {
@@ -474,10 +510,19 @@ void RtaSplAnalyzer::processSplSample (double sample)
         y = 0.0;
     }
 
+    double ya = aWeightFilter.process (safeSample);
+    double yc = cWeightFilter.process (safeSample);
+    if (! std::isfinite (ya)) { aWeightFilter.reset(); ya = 0.0; }
+    if (! std::isfinite (yc)) { cWeightFilter.reset(); yc = 0.0; }
+
     const auto energy = y * y;
+    const auto aEnergy = ya * ya;
+    const auto cEnergy = yc * yc;
     fastEnergy += (energy - fastEnergy) * fastAlpha;
     slowEnergy += (energy - slowEnergy) * slowAlpha;
     mediumEnergy += (energy - mediumEnergy) * mediumAlpha;
+    aSlowEnergy += (aEnergy - aSlowEnergy) * slowAlpha;
+    cSlowEnergy += (cEnergy - cSlowEnergy) * slowAlpha;
     avg2sEnergy += (energy - avg2sEnergy) * avg2sAlpha;
     avg3sEnergy += (energy - avg3sEnergy) * avg3sAlpha;
     avg5sEnergy += (energy - avg5sEnergy) * avg5sAlpha;
@@ -485,20 +530,56 @@ void RtaSplAnalyzer::processSplSample (double sample)
     avg30sEnergy += (energy - avg30sEnergy) * avg30sAlpha;
 
     pendingEnergy += energy;
+    pendingAEnergy += aEnergy;
+    oneSecEnergySum += energy;
     // ゼロ埋めされた入力だけでは校正基準にならない。無音時間は Leq に含める。
     hasSignal = hasSignal || energy > 1.e-30;
+
+    if (++oneSecSamples >= std::max (1, (int) std::lround (sampleRate)))
+    {
+        if (dailyOneSecEnergy.size() < 86400)
+            dailyOneSecEnergy.assign (86400, 0.0f);
+        dailyOneSecEnergy[(size_t) dailyWrite] = (float) (oneSecEnergySum / (double) oneSecSamples);
+        dailyWrite = (dailyWrite + 1) % 86400;
+        dailyCount = std::min (86400, dailyCount + 1);
+        oneSecEnergySum = 0.0;
+        oneSecSamples = 0;
+    }
 
     if (++pendingSamples >= splSliceSamples)
     {
         const auto duration = (double) pendingSamples / sampleRate;
+        const auto sliceEnergy = pendingEnergy / (double) pendingSamples;
+        const auto sliceAEnergy = pendingAEnergy / (double) pendingSamples;
         sessionEnergyTime += pendingEnergy / sampleRate;
         sessionSeconds += duration;
-        slices.push_back ({ sessionSeconds, pendingEnergy / (double) pendingSamples, duration });
+        slices.push_back ({ sessionSeconds, sliceEnergy, duration });
 
         while (! slices.empty() && sessionSeconds - slices.front().time > 900.0 + 1.0)
             slices.pop_front();
 
+        // #74: 統計分布ヒストグラム（校正オフセットを後付けできる相対 Fast dB）
+        if (hasSignal && fastEnergy > 1.0e-28)
+        {
+            const double relDb = 10.0 * std::log10 (std::max (fastEnergy, 1.0e-30) / sineMeanSquare);
+            const int bin = juce::jlimit (0, kHistBins - 1, (int) std::floor ((relDb + 140.0) * 2.0));
+            histBins[(size_t) bin] += 1;
+            ++histTotalCount;
+        }
+
+        // #74: OSHA / NIOSH 曝露量（8時間基準 = 28800 秒）
+        if (sliceAEnergy > 1.0e-28)
+        {
+            const double laDb = 10.0 * std::log10 (sliceAEnergy / sineMeanSquare) + calibrationOffsetDb.load();
+            if (laDb > 30.0)
+            {
+                oshaDosePercent += 100.0 * (duration / 28800.0) * std::pow (2.0, (laDb - 90.0) / 5.0);
+                nioshDosePercent += 100.0 * (duration / 28800.0) * std::pow (2.0, (laDb - 85.0) / 3.0);
+            }
+        }
+
         pendingEnergy = 0.0;
+        pendingAEnergy = 0.0;
         pendingSamples = 0;
     }
 }
@@ -535,7 +616,17 @@ void RtaSplAnalyzer::copySplUnlocked (SplSnapshot& out) const
     out.leq1minDb = -300.0;
     out.leq15minDb = -300.0;
     out.leqSessionDb = -300.0;
+    out.customLeqDb = -300.0;
+    out.customLeqWindowSec = customLeqWindowSec.load (std::memory_order_relaxed);
     out.peakDb = -300.0;
+    out.cMinusADb = 0.0;
+    out.l10Db = -300.0;
+    out.l50Db = -300.0;
+    out.l90Db = -300.0;
+    out.oshaDosePercent = oshaDosePercent;
+    out.nioshDosePercent = nioshDosePercent;
+    out.octaveLeqDb.fill (-300.0);
+    out.octavePeakDb.fill (-300.0);
 
     if (! hasSignal)
         return;
@@ -586,6 +677,22 @@ void RtaSplAnalyzer::copySplUnlocked (SplSnapshot& out) const
     out.leq1minDb = leqFor (60.0);
     out.leq15minDb = leqFor (900.0);
 
+    if (out.customLeqWindowSec <= 900.0)
+    {
+        out.customLeqDb = leqFor (out.customLeqWindowSec);
+    }
+    else if (dailyCount > 0 && ! dailyOneSecEnergy.empty())
+    {
+        const int wantSecs = std::min (dailyCount, (int) std::lround (out.customLeqWindowSec));
+        double sum = 0.0;
+        for (int k = 1; k <= wantSecs; ++k)
+        {
+            const int idx = (dailyWrite - k + 86400) % 86400;
+            sum += (double) dailyOneSecEnergy[(size_t) idx];
+        }
+        out.customLeqDb = toDb (sum / (double) wantSecs);
+    }
+
     const auto totalSeconds = sessionSeconds + pendingSeconds;
     const auto totalEnergyTime = sessionEnergyTime + pendingEnergy / sampleRate;
 
@@ -593,6 +700,45 @@ void RtaSplAnalyzer::copySplUnlocked (SplSnapshot& out) const
         out.leqSessionDb = toDb (totalEnergyTime / totalSeconds);
 
     out.sessionSeconds = totalSeconds;
+
+    // #74: C-A 比
+    if (cSlowEnergy > 1.0e-30 && aSlowEnergy > 1.0e-30)
+        out.cMinusADb = 10.0 * std::log10 (cSlowEnergy / aSlowEnergy);
+
+    // #74: L10 / L50 / L90 統計レベル（上位 p% 超過値）
+    if (histTotalCount > 0)
+    {
+        auto percentile = [&] (double exceedPercent) -> double
+        {
+            const int target = juce::jlimit (1, histTotalCount,
+                                             (int) std::ceil ((double) histTotalCount * (exceedPercent / 100.0)));
+            int acc = 0;
+            for (int b = kHistBins - 1; b >= 0; --b)
+            {
+                acc += histBins[(size_t) b];
+                if (acc >= target)
+                    return ((double) b * 0.5 - 140.0 + 0.25) + calibrationOffsetDb;
+            }
+            return -300.0;
+        };
+        out.l10Db = percentile (10.0);
+        out.l50Db = percentile (50.0);
+        out.l90Db = percentile (90.0);
+    }
+
+    // #74: ISO 10 オクターブ帯域 Leq / Peak
+    if (octaveFrameCount > 0)
+    {
+        const double off = calibrationOffsetDb.load();
+        for (int ob = 0; ob < kOctaveBandCount; ++ob)
+        {
+            const double meanE = octaveEnergySum[(size_t) ob] / (double) octaveFrameCount;
+            if (meanE > 1.0e-30)
+                out.octaveLeqDb[(size_t) ob] = 10.0 * std::log10 (meanE) - sineRefPowerDb + off;
+            if (octavePeakEnergy[(size_t) ob] > 1.0e-30)
+                out.octavePeakDb[(size_t) ob] = 10.0 * std::log10 (octavePeakEnergy[(size_t) ob]) - sineRefPowerDb + off;
+        }
+    }
 
     // Lpeak: 0 dB は正弦波の RMS 基準なので、ピーク振幅 |x| は √2 倍（+3.01 dB）して換算する（#112）。
     // （フルスケール正弦波は Leq 0 dB、Lpeak +3.01 dB）
@@ -646,18 +792,34 @@ void RtaSplAnalyzer::resetSpl()
 void RtaSplAnalyzer::resetSplUnlocked (bool keepPeak)
 {
     weightingFilter.reset();
+    aWeightFilter.reset();
+    cWeightFilter.reset();
     fastEnergy = 0.0;
     slowEnergy = 0.0;
     mediumEnergy = 0.0;
+    aSlowEnergy = 0.0;
+    cSlowEnergy = 0.0;
     avg2sEnergy = 0.0;
     avg3sEnergy = 0.0;
     avg5sEnergy = 0.0;
     avg10sEnergy = 0.0;
     avg30sEnergy = 0.0;
     pendingEnergy = 0.0;
+    pendingAEnergy = 0.0;
     pendingSamples = 0;
     sessionEnergyTime = 0.0;
     sessionSeconds = 0.0;
+    histBins.fill (0);
+    histTotalCount = 0;
+    oshaDosePercent = 0.0;
+    nioshDosePercent = 0.0;
+    dailyWrite = 0;
+    dailyCount = 0;
+    oneSecEnergySum = 0.0;
+    oneSecSamples = 0;
+    octaveEnergySum.fill (0.0);
+    octavePeakEnergy.fill (0.0);
+    octaveFrameCount = 0;
 
     if (! keepPeak)
         peakSample = 0.0;

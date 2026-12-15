@@ -66,6 +66,11 @@ AudioEngine::AudioEngine (juce::PropertiesFile* settingsToUse)
       measurementRing (1 << 18),
       measurement (measurementRing)
 {
+    for (int ch = 0; ch < maxOutputTrimChannels; ++ch)
+    {
+        outputChannelTrimDb[(size_t) ch].store (0.0f, std::memory_order_relaxed);
+        outputChannelTrimLinear[(size_t) ch].store (1.0f, std::memory_order_relaxed);
+    }
     formatManager.registerBasicFormats();
     measurement.setSplAnalyzer (&splAnalyzer);
     deviceManager.addAudioCallback (this);
@@ -450,7 +455,7 @@ bool AudioEngine::isExcitationAudible() const noexcept
     return state == NoiseState::fadeIn || state == NoiseState::running;
 }
 
-void AudioEngine::publishExcitationBuffer (std::vector<float> samples)
+void AudioEngine::publishExcitationBuffer (ExcitationBufferSlot& slot, std::vector<float> samples)
 {
     // 旧バッファの寿命（issue #33 / #54 / #94）:
     //  - 直近3世代（現行＋旧2世代）を常に保持する。オーディオスレッドがブロック先頭で
@@ -458,18 +463,18 @@ void AudioEngine::publishExcitationBuffer (std::vector<float> samples)
     //  - さらに、オーディオスレッドが「実際に鳴らしている」世代（adoptedBufferPtr）は、
     //    3世代より古くなっても解放しない。構成切替（issue #104）では鳴っている間は
     //    新しいバッファへ移らないため、その間に何度差し替えても古い世代を読み続けられる
-    if (ownedBuffers[2] != nullptr)
-        retiredBuffers.push_back (std::move (ownedBuffers[2]));
+    if (slot.ownedBuffers[2] != nullptr)
+        slot.retiredBuffers.push_back (std::move (slot.ownedBuffers[2]));
 
-    ownedBuffers[2] = std::move (ownedBuffers[1]);
-    ownedBuffers[1] = std::move (ownedBuffers[0]);
-    ownedBuffers[0] = std::make_shared<const std::vector<float>> (std::move (samples));
-    activeBufferPtr.store (ownedBuffers[0].get(), std::memory_order_release);
+    slot.ownedBuffers[2] = std::move (slot.ownedBuffers[1]);
+    slot.ownedBuffers[1] = std::move (slot.ownedBuffers[0]);
+    slot.ownedBuffers[0] = std::make_shared<const std::vector<float>> (std::move (samples));
+    slot.activeBufferPtr.store (slot.ownedBuffers[0].get(), std::memory_order_release);
 
-    const auto* adopted = adoptedBufferPtr.load (std::memory_order_acquire);
-    retiredBuffers.erase (std::remove_if (retiredBuffers.begin(), retiredBuffers.end(),
-                                          [adopted] (const auto& buffer) { return buffer.get() != adopted; }),
-                          retiredBuffers.end());
+    const auto* adopted = slot.adoptedBufferPtr.load (std::memory_order_acquire);
+    slot.retiredBuffers.erase (std::remove_if (slot.retiredBuffers.begin(), slot.retiredBuffers.end(),
+                                               [adopted] (const auto& buffer) { return buffer.get() != adopted; }),
+                               slot.retiredBuffers.end());
 }
 
 void AudioEngine::setSweep (std::vector<float> sweepSamples)
@@ -480,7 +485,7 @@ void AudioEngine::setSweep (std::vector<float> sweepSamples)
     eeq::log::write ("excitation: sweep set (" + juce::String (sweepSamples.size()) + " samples, "
                      + juce::String (logLength, 2) + " s)");
 
-    publishExcitationBuffer (std::move (sweepSamples));
+    publishExcitationBuffer (sweepBufferSlot, std::move (sweepSamples));
     excitationSource.store (ExcitationSource::sweep, std::memory_order_relaxed);
 }
 
@@ -582,7 +587,7 @@ void AudioEngine::publishWavExcitation (std::vector<float> samples, const juce::
 {
     const auto wasAudible = isExcitationAudible();
     eeq::log::write ("excitation: WAV loaded " + summary);
-    publishExcitationBuffer (std::move (samples));
+    publishExcitationBuffer (wavBufferSlot, std::move (samples));
     excitationSource.store (ExcitationSource::wavFile, std::memory_order_relaxed);
 
     // 鳴らしている最中に曲を選び直したら、そのまま新しい曲で鳴らし続ける（構成切替のフェードで切り替わる）
@@ -608,7 +613,7 @@ double AudioEngine::getExcitationProgress() const noexcept
         source == ExcitationSource::sweep || source == ExcitationSource::wavFile)
     {
         // ロックフリー読み（issue #33）。ポインタは publishExcitationBuffer が公開する
-        if (const auto* buffer = activeBufferPtr.load (std::memory_order_acquire);
+        if (const auto* buffer = activeBufferFor (source);
             buffer != nullptr && ! buffer->empty())
             return juce::jlimit (0.0, 1.0, (double) playbackPosition.load (std::memory_order_relaxed)
                                             / (double) buffer->size());
@@ -655,9 +660,9 @@ bool AudioEngine::consumeFallbackNotice (juce::String& messageOut)
 
 bool AudioEngine::consumeDeviceError (juce::String& messageOut)
 {
-    // M-1: デバイスが無い、または停止しているのに noiseState が fadeIn/running のまま
-    // 残ると、UI に「発振中」が残留する（実際には音は出ていない）。エラーの有無に
-    // 関わらず安全側（idle）へ倒す（audioDeviceError() からは直接書かない）。
+    // M-1（メッセージスレッド専用）: デバイスが無い、または停止しているのに noiseState が
+    // fadeIn/running のまま残ると、UI に「発振中」が残留する（実際には音は出ていない）。
+    // audioDeviceError() からは直接書かず、メッセージスレッド単一のこの関数から安全側（idle）へ倒す。
     if (auto* device = deviceManager.getCurrentAudioDevice())
     {
         if (! device->isPlaying())
@@ -795,7 +800,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     {
         const auto requestedSource = excitationSource.load (std::memory_order_relaxed);
         const auto requestedMask = outputMask.load (std::memory_order_relaxed);
-        const auto* requestedBuffer = activeBufferPtr.load (std::memory_order_acquire);
+        const auto* requestedBuffer = activeBufferFor (requestedSource);
         const bool changed = requestedSource != appliedSource || requestedMask != appliedMask
                           || requestedBuffer != appliedBuffer;
 
@@ -804,7 +809,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             appliedSource = requestedSource;
             appliedMask = requestedMask;
             appliedBuffer = requestedBuffer;
-            adoptedBufferPtr.store (appliedBuffer, std::memory_order_release);
+            sweepBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::sweep ? appliedBuffer : nullptr,
+                                                    std::memory_order_release);
+            wavBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::wavFile ? appliedBuffer : nullptr,
+                                                  std::memory_order_release);
             switchPending = false;
 
             // 実際に鳴らすソースが確定した（フェード中の旧ソースと区別できるよう公開する。W6-3 / A-5）
@@ -1086,6 +1094,14 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 sourceSample = (float) out;
                 break;
             }
+
+            case ExcitationSource::mNoise:
+                sourceSample = mNoise.nextSample();
+                break;
+
+            case ExcitationSource::iecProgramNoise:
+                sourceSample = iecNoise.nextSample();
+                break;
         }
 
         // 出力のハード上限（仕様 3.7 の安全設計）。包絡・RMS正規化・レベルを掛けた最終値に適用する
@@ -1096,11 +1112,22 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         outPeak = juce::jmax (outPeak, std::abs (sample));
         outSumSquares += (double) sample * (double) sample;
 
-        // 系統ルーティング（仕様 3.3.4）: マスクが立っている出力chへ同じ励起信号を出す。
+        // 系統ルーティング（仕様 3.3.4）: マスクが立っている出力chへ同じ励起信号を出す（ch別トリム＋天井クランプ）。
         // 64ch 以上ではシフトを未定義動作にしない（S-8）
         for (int ch = 0; ch < numOutputChannels && ch < 64; ++ch)
             if (auto* out = outputChannelData[ch])
-                out[i] = ((routingMask & ((uint64_t) 1 << ch)) != 0) ? sample : 0.0f;
+            {
+                if ((routingMask & ((uint64_t) 1 << ch)) != 0)
+                {
+                    const float chTrim = outputChannelTrimLinear[(size_t) ch].load (std::memory_order_relaxed);
+                    const float chRaw = sample * chTrim;
+                    out[i] = std::isfinite (chRaw) ? juce::jlimit (-ceilingGain, ceilingGain, chRaw) : 0.0f;
+                }
+                else
+                {
+                    out[i] = 0.0f;
+                }
+            }
 
         // 測定ストリーム（仕様 2. の (1)）: Ref/Meas のペアをリングバッファへ書く
         if (i < streamCount)
@@ -1173,6 +1200,9 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 
     fadeInLength.store ((int) (fadeInSeconds * sampleRate), std::memory_order_relaxed);
     fadeOutLength.store ((int) (fadeOutSeconds * sampleRate), std::memory_order_relaxed);
+    noise.prepare (sampleRate);
+    mNoise.prepare (sampleRate);
+    iecNoise.prepare (sampleRate);
     fadeOutLengthOverride.store (0, std::memory_order_relaxed);
     currentFadeOutLength = 0;
     uiWatchdogTimeoutSamples.store (uiWatchdogTimeoutSamplesFor (
@@ -1231,8 +1261,11 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     // 再開はユーザーが改めて開始する（抜線・ストール中に押した停止が無視されない）
     appliedSource = excitationSource.load (std::memory_order_relaxed);
     appliedMask = outputMask.load (std::memory_order_relaxed);
-    appliedBuffer = activeBufferPtr.load (std::memory_order_acquire);
-    adoptedBufferPtr.store (appliedBuffer, std::memory_order_release);
+    appliedBuffer = activeBufferFor (appliedSource);
+    sweepBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::sweep ? appliedBuffer : nullptr,
+                                            std::memory_order_release);
+    wavBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::wavFile ? appliedBuffer : nullptr,
+                                          std::memory_order_release);
     appliedSourceAtomic.store (appliedSource, std::memory_order_release); // UI 公開値を同期（W6-3 / A-5）
     switchPending = false;
     pendingResumeAfterSwitch = false;

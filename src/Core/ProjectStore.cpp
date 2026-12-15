@@ -551,6 +551,20 @@ juce::var ProjectStore::venueToVar (const Venue& venue)
             so->setProperty ("polaritySet", system.polaritySet);
             so->setProperty ("invertPolarity", system.invertPolarity);
             so->setProperty ("eqSet", system.eqSet);
+            so->setProperty ("geqSet", system.geqSet);
+            {
+                auto* go = new juce::DynamicObject();
+                go->setProperty ("enabled", system.geqSettings.enabled);
+                go->setProperty ("topology", (int) system.geqSettings.topology);
+                go->setProperty ("stepDb", system.geqSettings.stepDb);
+                go->setProperty ("maxCutDb", system.geqSettings.maxCutDb);
+                go->setProperty ("maxBoostDb", system.geqSettings.maxBoostDb);
+                juce::Array<juce::var> geqGains;
+                for (int bi = 0; bi < eeq::dsp::geq::kBandCount; ++bi)
+                    geqGains.add (system.geqSettings.gainsDb[(size_t) bi]);
+                go->setProperty ("gainsDb", geqGains);
+                so->setProperty ("geqSettings", juce::var (go));
+            }
             so->setProperty ("entered", system.entered);
             so->setProperty ("tuningNote", system.tuningNote);
             so->setProperty ("tuningUpdated", system.tuningUpdated.toMilliseconds());
@@ -677,6 +691,23 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
                     system.polaritySet = getPropertyWithDefault (so, "polaritySet", false);
                     system.invertPolarity = getPropertyWithDefault (so, "invertPolarity", false);
                     system.eqSet = getPropertyWithDefault (so, "eqSet", false);
+                    system.geqSet = getPropertyWithDefault (so, "geqSet", false);
+                    if (auto* go = so->getProperty ("geqSettings").getDynamicObject())
+                    {
+                        system.geqSettings.enabled = getPropertyWithDefault (go, "enabled", false);
+                        system.geqSettings.topology = (eeq::dsp::geq::Topology) juce::jlimit (
+                            0, 1, (int) getPropertyWithDefault (go, "topology", 0));
+                        system.geqSettings.stepDb = juce::jlimit (0.0, 3.0, getPropertyWithDefault (go, "stepDb", 0.5));
+                        system.geqSettings.maxCutDb = juce::jlimit (0.0, 24.0, getPropertyWithDefault (go, "maxCutDb", 12.0));
+                        system.geqSettings.maxBoostDb = juce::jlimit (0.0, 24.0, getPropertyWithDefault (go, "maxBoostDb", 6.0));
+                        system.geqSettings.gainsDb.fill (0.0);
+                        if (const auto* gains = go->getProperty ("gainsDb").getArray())
+                        {
+                            const int count = juce::jmin (gains->size(), eeq::dsp::geq::kBandCount);
+                            for (int bi = 0; bi < count; ++bi)
+                                system.geqSettings.gainsDb[(size_t) bi] = juce::jlimit (-24.0, 24.0, (double) (*gains)[bi]);
+                        }
+                    }
                     system.entered = getPropertyWithDefault (so, "entered", false);
                     system.tuningNote = so->getProperty ("tuningNote").toString();
                     system.tuningUpdated = juce::Time ((juce::int64) getPropertyWithDefault (so, "tuningUpdated", 0.0));

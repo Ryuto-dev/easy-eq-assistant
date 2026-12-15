@@ -23,9 +23,11 @@ static juce::String shortSourceName (eeq::audio::AudioEngine::ExcitationSource s
         case Source::wavFile:     return juce::String (u8"WAV");
         case Source::external:    return juce::String (u8"外部入力");
         case Source::tone1k:      return juce::String (u8"1kHzトーン");
-        case Source::bandNoise1k: return juce::String (u8"1kHz帯域");
+        case Source::bandNoise1k:     return juce::String (u8"1kHz帯域");
+        case Source::mNoise:          return juce::String (u8"M-noise");
+        case Source::iecProgramNoise: return juce::String (u8"IEC番組");
         case Source::pinkNoise:
-        default:                  return juce::String (u8"ピンクノイズ");
+        default:                      return juce::String (u8"ピンクノイズ");
     }
 }
 
@@ -45,6 +47,19 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
             measurement.startMeasurement();
     };
     addAndMakeVisible (measurementButton);
+
+    styleButton (pauseButton);
+    pauseButton.setButtonText (juce::String (u8"一時停止"));
+    pauseButton.setTooltip (juce::String (u8"蓄積データを保持したまま測定を一時停止 / 再開します（励起音には触れません）"));
+    pauseButton.onClick = [this]
+    {
+        auto& measurement = engine.getMeasurement();
+        if (measurement.isPaused())
+            measurement.resumeMeasurement();
+        else if (measurement.isMeasuring())
+            measurement.pauseMeasurement();
+    };
+    addAndMakeVisible (pauseButton);
 
     styleButton (resetButton);
     resetButton.setButtonText (strings::transportReset);
@@ -100,6 +115,8 @@ BottomBar::BottomBar (eeq::audio::AudioEngine& engineIn)
     excitationCombo.addItem (strings::excitationSweep, 2);
     excitationCombo.addItem (strings::excitationWav, 3);
     excitationCombo.addItem (strings::excitationExternal, 4);
+    excitationCombo.addItem (juce::String (u8"M-noise (AES75)"), 7);
+    excitationCombo.addItem (juce::String (u8"IEC プログラムノイズ"), 8);
     // 校正用の信号は各タブが切り替える。表示だけに使い、ここからは選ばせない
     excitationCombo.addItem (strings::excitationCalTone, 5);
     excitationCombo.addItem (strings::excitationCalBandNoise, 6);
@@ -261,6 +278,14 @@ void BottomBar::applyExcitationSource (int comboId)
             engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::external);
             break;
 
+        case 7:
+            engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::mNoise);
+            break;
+
+        case 8:
+            engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::iecProgramNoise);
+            break;
+
         case 1:
         default:
             engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::pinkNoise);
@@ -302,8 +327,12 @@ void BottomBar::update()
     }
 
     const auto measuring = engine.getMeasurement().isMeasuring();
+    const auto paused = engine.getMeasurement().isPaused();
     measurementButton.setButtonText (measuring ? strings::transportMeasureOn : strings::transportMeasureOff);
     measurementButton.setToggleState (measuring, juce::dontSendNotification);
+    pauseButton.setEnabled (measuring || paused);
+    pauseButton.setButtonText (paused ? juce::String (u8"再開") : juce::String (u8"一時停止"));
+    pauseButton.setToggleState (paused, juce::dontSendNotification);
 
     // C-2: 出力天井（テスト中の一時天井を含む）が変わったら、スライダーの上限を
     // 「天井でクリップしない最大 RMS」へ追従させる。ドラッグ中は範囲を書き換えない
@@ -359,10 +388,12 @@ int BottomBar::comboIdForSource (eeq::audio::AudioEngine::ExcitationSource sourc
         case Source::sweep:       return 2;
         case Source::wavFile:     return 3;
         case Source::external:    return 4;
-        case Source::tone1k:      return 5;
-        case Source::bandNoise1k: return 6;
+        case Source::tone1k:          return 5;
+        case Source::bandNoise1k:     return 6;
+        case Source::mNoise:          return 7;
+        case Source::iecProgramNoise: return 8;
         case Source::pinkNoise:
-        default:                  return 1;
+        default:                      return 1;
     }
 }
 
@@ -385,27 +416,28 @@ void BottomBar::resized()
         row.removeFromLeft (gapAfter);
     };
 
-    // 最小幅（1100px）でも重ならないよう、幅に合わせて縮める
-    const auto scale = juce::jlimit (0.72f, 1.0f, (float) getWidth() / 1500.0f);
+    // 最小幅（1100px）でも重ならないよう、幅に合わせて縮める（下限 0.75 で視認性と余裕を確保）
+    const auto scale = juce::jlimit (0.75f, 1.0f, (float) getWidth() / 1500.0f);
     auto w = [scale] (int width) { return (int) std::round ((float) width * scale); };
 
     // 右端固定: 全停止 Esc ボタン（赤強調、幅 112px 固定）
     stopAllButton.setBounds (row.removeFromRight (112).withSizeKeepingCentre (112, h));
     row.removeFromRight (16);
 
-    place (measurementButton, w (136), 8);
-    place (resetButton, w (108), w (22));
-    place (excitationCombo, w (132), 8);
-    place (noiseButton, w (132), 12);
+    place (measurementButton, w (120), 6);
+    place (pauseButton, w (82), 6);
+    place (resetButton, w (94), w (18));
+    place (excitationCombo, w (128), 6);
+    place (noiseButton, w (128), 10);
 
     // levelSlider 最小幅 140px を保証（1100px 時は右側の通知テキストを優先縮小）
     const int minSliderWidth = 140;
-    const auto sliderWidth = juce::jmax (minSliderWidth, getWidth() >= 1400 ? 250 : w (190));
+    const auto sliderWidth = juce::jmax (minSliderWidth, getWidth() >= 1400 ? 230 : w (180));
     levelSlider.setBounds (row.removeFromLeft (sliderWidth).withSizeKeepingCentre (sliderWidth, h));
-    row.removeFromLeft (w (22));
+    row.removeFromLeft (w (18));
 
-    place (delayButton, w (96), 8);
-    place (snapshotButton, w (96), 16);
+    place (delayButton, w (92), 6);
+    place (snapshotButton, w (92), 14);
 
     levelTitle.setVisible (false);
     shortcutsLabel.setVisible (false); // キーはボタンの文字に入れた。一覧はナビの「キー一覧」

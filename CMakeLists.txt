@@ -184,6 +184,8 @@ target_sources(EasyEQAssistant PRIVATE
     src/Core/Utilities.h
     src/Core/Log.cpp
     src/Core/Log.h
+    src/Core/FilePermissions.cpp
+    src/Core/FilePermissions.h
     src/Core/KeepAwake.h
     src/Core/ProjectStore.cpp
     src/Core/ProjectStore.h
@@ -208,6 +210,8 @@ target_sources(EasyEQAssistant PRIVATE
     src/Core/MicPermission.h
     src/Automation/AutomationServer.cpp
     src/Automation/AutomationServer.h
+    src/Automation/SplWebViewerServer.cpp
+    src/Automation/SplWebViewerServer.h
 )
 
 if(APPLE)
@@ -240,6 +244,8 @@ if(APPLE)
     add_custom_command(TARGET EasyEQAssistant POST_BUILD
         COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:EasyEQAssistant>"
         VERBATIM)
+elseif(WIN32)
+    target_link_libraries(EasyEQAssistant PRIVATE advapi32)
 endif()
 
 # ---- ASIO（Windows・任意）----
@@ -271,6 +277,7 @@ if(EASYEQ_BUILD_TESTS)
 
     add_executable(EasyEQTests
         tests/AcousticsTests.cpp
+        tests/RoomAcousticsAdvisorTests.cpp
         tests/TransferFunctionTests.cpp
         tests/MeasurementEngineTests.cpp
         tests/CoherenceSummaryTests.cpp
@@ -300,13 +307,16 @@ if(EASYEQ_BUILD_TESTS)
         tests/AutomationServerTests.cpp
         tests/ReportModelTests.cpp
         tests/ReportPdfTests.cpp
+        tests/Wave2B2Tests.cpp
         src/Audio/AudioEngine.cpp
         src/Audio/AggregateDevicePair.cpp
         src/Audio/BuiltInSpeakerKeepAlive.cpp
         src/Core/Log.cpp
+        src/Core/FilePermissions.cpp
         src/Core/ProjectStore.cpp
         src/Core/Exporters.cpp
         src/Automation/AutomationServer.cpp
+        src/Automation/SplWebViewerServer.cpp
         src/Core/RoomReport.cpp
         src/Core/ReportModel.cpp
         src/Core/ReportLayout.cpp
@@ -339,6 +349,8 @@ if(EASYEQ_BUILD_TESTS)
 
     if(APPLE)
         target_sources(EasyEQTests PRIVATE src/Core/ReportPdfMac.mm)
+    elseif(WIN32)
+        target_link_libraries(EasyEQTests PRIVATE advapi32)
     endif()
 
     include(GoogleTest)

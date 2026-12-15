@@ -9,6 +9,7 @@
 #endif
 
 #include "Core/Log.h"
+#include "Core/FilePermissions.h"
 #include "Core/DelayService.h"
 #include "Core/RoomReport.h"
 #include "Core/ReportExporter.h"
@@ -381,12 +382,12 @@ MainComponent::MainComponent()
             const auto requestedPort = settings->getIntValue ("automationPort", 47823);
 
             // トークンをログへ平文で出さない（S-3 / issue #155）。アプリ設定ディレクトリに
-            // automation.token を 0600 で作り、ログにはファイルパスだけを残す
+            // automation.token を所有者限定権限で作り、ログにはファイルパスだけを残す（#179）
             tokenFile.getParentDirectory().createDirectory();
             tokenFile.replaceWithText (token);
-#if JUCE_MAC || JUCE_LINUX || JUCE_BSD
-            ::chmod (tokenFile.getFullPathName().toRawUTF8(), 0600);
-#endif
+            juce::String permError;
+            if (! eeq::core::restrictFileToOwner (tokenFile, &permError))
+                eeq::log::write ("automation server: WARNING failed to restrict token file permissions: " + permError);
 
             const auto actualPort = automationServer.start (
                 requestedPort,

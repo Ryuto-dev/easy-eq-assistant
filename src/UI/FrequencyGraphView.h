@@ -65,10 +65,6 @@ public:
         std::shared_ptr<const std::vector<OverlayColumn>> columns;
     };
 
-    /** 直接計算モード（小さいフレーム向け）。重いフレームはタブ側で setLiveFrameCached を使う */
-    void setLiveFrame (const eeq::dsp::SpectrumFrame& frame, int smoothingOctDenom,
-                       double appliedDelaySamples, bool showRawPhase);
-
     /** ワーカーの事前計算結果を共有し、新しい点列が届いたときだけ描画列へ変換する */
     void setLiveFrameCached (std::shared_ptr<const std::vector<eeq::dsp::GridPoint>> points,
                              std::shared_ptr<const eeq::dsp::SpectrumFrame> frame,

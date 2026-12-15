@@ -179,6 +179,8 @@ private:
     int liveLimitExceedCount = 0;
     juce::Time lastLogTime;
     juce::Time lastWaterfallPush;
+    mutable juce::int64 cachedClockSecond = -1;
+    mutable juce::String cachedClockString;
     std::unique_ptr<eeq::core::KeepAwake> keepAwake;
 
     // ウォーターフォール（仕様 5.4.1）: 1/3 oct の帯域レベルを0.5秒間隔で溜める。
@@ -187,6 +189,8 @@ private:
     eeq::dsp::Waterfall waterfall;
     bool waterfallVisible = false;
     juce::Image waterfallImage;
+    juce::ComboBox specSpanCombo, specResCombo, specRangeCombo, specPaletteCombo;
+    void applySpectrographConfig();
 
     // CSVログ（仕様 5.4）
     juce::File currentLogFile;
@@ -221,14 +225,19 @@ private:
     void updateThresholdLockState();
 
     // 2026-11 リデザインのレイアウト（resized で決め、paint が使う）
-    juce::Rectangle<int> headerArea, noticeArea, numberArea, meterArea, tilesArea, historyArea, rtaArea, footerArea;
+    juce::Rectangle<int> headerArea, noticeArea, numberArea, meterArea, tilesArea, statStripArea, historyArea, rtaArea, footerArea;
     eeq::dsp::RtaSplAnalyzer::SplSnapshot latestSpl;
     juce::String unitText;
     bool calibrated = false;
     void paintTile (juce::Graphics& g, juce::Rectangle<int> area, const juce::String& title, const juce::String& value,
                     juce::Colour valueColour) const;
     static constexpr int historySeconds = 60 * 60;
-    static constexpr int waterfallSeconds = 300; // 表示長 5分（30秒〜10分の範囲内）
+    int waterfallSpanSeconds = 300; // 30秒〜10分の範囲で設定可能（#81）
+    int waterfallBandsPerOctave = 3;
+    double waterfallRangeLo = -100.0;
+    double waterfallRangeHi = -40.0;
+    bool waterfallAutoRange = true;
+    eeq::dsp::Waterfall::ColourMap waterfallColourMap = eeq::dsp::Waterfall::ColourMap::classic;
 };
 
 } // namespace eeq::ui

@@ -74,8 +74,13 @@ void StatusStrip::update()
         next.insert (next.begin(), p);
     }
 
-    // ゲイン設定後の過不足警告（1.2秒 EMA 平均 + ヒステリシス + 1.5秒持続判定でちらつき防止）
+    // ゲイン設定後の過不足警告（1.2秒 EMA 平均 + ヒステリシス + 1.5秒持続判定でちらつき防止。実時間ベース）
     {
+        const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const auto dt = lastGainTickSec > 0.0 ? juce::jlimit (0.001, 0.5, nowSec - lastGainTickSec) : 0.033;
+        lastGainTickSec = nowSec;
+        const float alpha = 1.0f - std::exp ((float) (-dt / 1.2));
+
         const auto rawPeakDb = toDb (engine.getMeasMeter().peakLinear.load (std::memory_order_relaxed));
         if (! slowPeakInit)
         {
@@ -84,7 +89,7 @@ void StatusStrip::update()
         }
         else
         {
-            slowPeakDb += 0.027f * (rawPeakDb - slowPeakDb);
+            slowPeakDb += alpha * (rawPeakDb - slowPeakDb);
         }
 
         const auto signalActive = engine.isNoiseAudible()
@@ -92,8 +97,8 @@ void StatusStrip::update()
         if (! ctx.state.gainConfigured.load (std::memory_order_relaxed) || ! deviceOpen || ! signalActive)
         {
             gainWarning = GainWarn::none;
-            gainWarnEnterTicks = 0;
-            gainWarnExitTicks = 0;
+            gainWarnEnterSec = 0.0;
+            gainWarnExitSec = 0.0;
         }
         else
         {
@@ -101,53 +106,57 @@ void StatusStrip::update()
             {
                 if (slowPeakDb > -3.0f)
                 {
-                    if (++gainWarnEnterTicks >= 45)
+                    gainWarnEnterSec += dt;
+                    if (gainWarnEnterSec >= 1.5)
                     {
                         gainWarning = GainWarn::high;
-                        gainWarnEnterTicks = 0;
+                        gainWarnEnterSec = 0.0;
                     }
                 }
                 else if (slowPeakDb < -42.0f)
                 {
-                    if (++gainWarnEnterTicks >= 45)
+                    gainWarnEnterSec += dt;
+                    if (gainWarnEnterSec >= 1.5)
                     {
                         gainWarning = GainWarn::low;
-                        gainWarnEnterTicks = 0;
+                        gainWarnEnterSec = 0.0;
                     }
                 }
                 else
                 {
-                    gainWarnEnterTicks = 0;
+                    gainWarnEnterSec = 0.0;
                 }
             }
             else if (gainWarning == GainWarn::high)
             {
                 if (slowPeakDb < -5.5f)
                 {
-                    if (++gainWarnExitTicks >= 45)
+                    gainWarnExitSec += dt;
+                    if (gainWarnExitSec >= 1.5)
                     {
                         gainWarning = GainWarn::none;
-                        gainWarnExitTicks = 0;
+                        gainWarnExitSec = 0.0;
                     }
                 }
                 else
                 {
-                    gainWarnExitTicks = 0;
+                    gainWarnExitSec = 0.0;
                 }
             }
             else // GainWarn::low
             {
                 if (slowPeakDb > -37.0f)
                 {
-                    if (++gainWarnExitTicks >= 45)
+                    gainWarnExitSec += dt;
+                    if (gainWarnExitSec >= 1.5)
                     {
                         gainWarning = GainWarn::none;
-                        gainWarnExitTicks = 0;
+                        gainWarnExitSec = 0.0;
                     }
                 }
                 else
                 {
-                    gainWarnExitTicks = 0;
+                    gainWarnExitSec = 0.0;
                 }
             }
         }

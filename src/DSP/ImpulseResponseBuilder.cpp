@@ -114,8 +114,8 @@ ImpulseResponse buildImpulseResponse (const SpectrumFrame& frame, const ImpulseR
     //
     // embedded 全体を長さ n の循環 IFFT の位相に折り込むと、embedded >= n/2 で mod n の
     // 循環エリアシングが起き、負の遅延は n-1 に化ける（D-2）。そこで整数部は IFFT の後で
-    // 循環シフト（表示波形用）、小数部だけを位相回転として IFFT に掛け、ピーク位置は
-    // 相対 IR のピークを [-n/2, n/2) に折り返してから embedded を足して求める。
+    // 線形シフト（表示波形用。末尾のはみ出しは捨て、循環折り返しを起こさない）、
+    // 小数部だけを位相回転として IFFT に掛け、ピーク位置は相対 IR のピークを [-n/2, n/2) に折り返してから embedded を足して求める。
     const auto embedded = frame.refDelaySamples;
     const auto intDelay = std::round (embedded);
     const auto fracDelay = embedded - intDelay;
@@ -175,6 +175,10 @@ ImpulseResponse buildImpulseResponse (const SpectrumFrame& frame, const ImpulseR
     // 折り返り、物理音の存在しない 5.8 ms 付近に偽ピークが立つ（A-3 / W6-2）。
     // 末尾からはみ出す分は捨て、負の相対時間（プリリンギング）は先頭前へは折り返さない。
     const auto intShift = std::llround (intDelay);
+    // preGuard = n / 16（#180）:
+    // 直接音付近の負の相対時間（帯域制限・最小位相外成分によるプリリンギング）を intShift の手前側に
+    // 収めつつ、後半側 [n/16, n - n/16) に位置する後期残響が循環 IFFT の負時間側へ折り返して
+    // 偽ピークを作らないよう切り分ける保護幅。前提: 実測遅延 < IR長 (n) / 2。
     const auto preGuard = n / 16;
     out.samples.assign ((size_t) n, 0.0f);
 

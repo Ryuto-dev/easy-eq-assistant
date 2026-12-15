@@ -24,13 +24,16 @@ public:
 
     void resetLatch() noexcept
     {
-        optimalHoldTicks = 0;
+        optimalHoldSec = 0.0;
         latchNotified = false;
     }
 
     void update (bool signalActive, float rawPeakDb, float rawRmsDb, double expectedRiseDb, bool clipped)
     {
-        constexpr float alpha = 0.08f; // 30 Hz で時定数約 0.4 秒
+        const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const auto dt = lastUpdateSec > 0.0 ? juce::jlimit (0.001, 0.5, nowSec - lastUpdateSec) : 0.033;
+        lastUpdateSec = nowSec;
+        const float alpha = 1.0f - std::exp ((float) (-dt / 0.4));
 
         if (! initialized)
         {
@@ -47,15 +50,16 @@ public:
         if (rawPeakDb > holdPeakDb)
         {
             holdPeakDb = rawPeakDb;
-            holdTicksRemaining = 45;
+            holdRemainingSec = 1.5;
         }
-        else if (holdTicksRemaining > 0)
+        else if (holdRemainingSec > 0.0)
         {
-            --holdTicksRemaining;
+            holdRemainingSec = std::max (0.0, holdRemainingSec - dt);
         }
         else
         {
-            holdPeakDb += 0.15f * (smoothPeakDb - holdPeakDb);
+            const float decayAlpha = 1.0f - std::exp ((float) (-dt / 0.2));
+            holdPeakDb += decayAlpha * (smoothPeakDb - holdPeakDb);
         }
 
         lastExpectedRiseDb = expectedRiseDb;
@@ -71,12 +75,12 @@ public:
         if (! signalActive || smoothRmsDb < -65.0f)
         {
             nextZone = Zone::idle;
-            optimalHoldTicks = 0;
+            optimalHoldSec = 0.0;
         }
         else if (clipped || smoothPeakDb > maxPeakAllowed + (currentZone == Zone::clip ? -1.5f : 0.0f))
         {
             nextZone = Zone::clip;
-            optimalHoldTicks = 0;
+            optimalHoldSec = 0.0;
         }
         else
         {
@@ -94,8 +98,8 @@ public:
 
         if (nextZone == Zone::optimal)
         {
-            ++optimalHoldTicks;
-            if (optimalHoldTicks >= 45 && ! latchNotified)
+            optimalHoldSec += dt;
+            if (optimalHoldSec >= 1.5 && ! latchNotified)
             {
                 latchNotified = true;
                 if (onStableOptimal)
@@ -104,7 +108,7 @@ public:
         }
         else
         {
-            optimalHoldTicks = 0;
+            optimalHoldSec = 0.0;
         }
 
         currentZone = nextZone;
@@ -254,12 +258,13 @@ private:
     float smoothPeakDb = -100.0f;
     float smoothRmsDb = -100.0f;
     float holdPeakDb = -100.0f;
-    int holdTicksRemaining = 0;
+    double lastUpdateSec = 0.0;
+    double holdRemainingSec = 0.0;
     double lastExpectedRiseDb = 0.0;
     float deltaDb = -100.0f;
     float suggestedStepDb = 0.0f;
     Zone currentZone = Zone::idle;
-    int optimalHoldTicks = 0;
+    double optimalHoldSec = 0.0;
     bool latchNotified = false;
 };
 

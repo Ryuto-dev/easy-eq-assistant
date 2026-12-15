@@ -141,3 +141,49 @@ TEST (MeasurementEngine, ReferenceDelayCompensationRemovesWindowMisalignmentBias
     const auto k = (size_t) std::lround (1000.0 / (48000.0 / 8192.0));
     EXPECT_NEAR (std::arg (std::complex<double> (compensated.transfer[k])), 0.0, 0.05);
 }
+
+TEST (MeasurementEngine, PauseAndResumePreservesAveragesWithoutReset)
+{
+    eeq::dsp::SampleRingBuffer ring (32768);
+    eeq::dsp::MeasurementEngine engine (ring);
+    engine.configure (256, 48000.0,
+                      { eeq::dsp::AveragingConfig::Mode::cumulative, 256 },
+                      juce::dsp::WindowingFunction<float>::hann);
+
+    std::array<float, 256> samples {};
+    for (size_t i = 0; i < samples.size(); ++i)
+        samples[i] = 0.25f * (float) std::sin (2.0 * 3.14159265 * (double) (i * 11) / 256.0);
+
+    engine.startMeasurement();
+    const auto deadline1 = std::chrono::steady_clock::now() + std::chrono::seconds (2);
+    while (engine.getAverages() < 4 && std::chrono::steady_clock::now() < deadline1)
+    {
+        ring.write (samples.data(), samples.data(), (int) samples.size());
+        std::this_thread::sleep_for (std::chrono::milliseconds (2));
+    }
+    ASSERT_GE (engine.getAverages(), 4);
+
+    engine.pauseMeasurement();
+    EXPECT_TRUE (engine.isPaused());
+    std::this_thread::sleep_for (std::chrono::milliseconds (30));
+    const int pausedAvgs = engine.getAverages();
+
+    for (int i = 0; i < 12; ++i)
+    {
+        ring.write (samples.data(), samples.data(), (int) samples.size());
+        std::this_thread::sleep_for (std::chrono::milliseconds (8));
+    }
+    EXPECT_EQ (engine.getAverages(), pausedAvgs);
+    EXPECT_NE (engine.getLatestFrame(), nullptr);
+
+    engine.resumeMeasurement();
+    EXPECT_FALSE (engine.isPaused());
+    const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds (2);
+    while (engine.getAverages() <= pausedAvgs + 2 && std::chrono::steady_clock::now() < deadline2)
+    {
+        ring.write (samples.data(), samples.data(), (int) samples.size());
+        std::this_thread::sleep_for (std::chrono::milliseconds (2));
+    }
+    EXPECT_GT (engine.getAverages(), pausedAvgs);
+    engine.stopMeasurement();
+}

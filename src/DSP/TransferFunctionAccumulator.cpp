@@ -154,7 +154,7 @@ int TransferFunctionAccumulator::feedSamples (const float* refSamples, const flo
     const juce::ScopedLock sl (lock);
 
     int framesDone = 0;
-    const auto hop = fftSize / 2; // 50% オーバーラップ（仕様 3.1）
+    const auto hop = std::max (1, hopSizeFor (fftSize, currentWindowMethod)); // Blackman-Harris / Flat-top は 75%、その他は 50%
 
     for (int i = 0; i < numSamples; ++i)
     {

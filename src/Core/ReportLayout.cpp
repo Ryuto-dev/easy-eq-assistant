@@ -57,15 +57,16 @@ float estimateSectionHeightPt (SectionKind kind, const ReportDocument& doc, floa
 
         case SectionKind::systemsAndEq:
         {
-            // 系統ごとの EQ バンド表示
-            float h = baseHeight;
+            // 上下カード余白 (36) + タイトル (16) + ヘッダ (20) + 余白 (8) = 80 pt に各行と EQ 表を足す
+            float h = 80.0f + 22.0f * (float) std::max<size_t> (1, doc.systems.size());
             for (const auto& sys : doc.systems)
             {
-                h += 25.0f; // 系統ヘッダ
-                if (sys.eqSet)
-                    h += 15.0f * std::min (8, (int) sys.eqBands.size()); // バンドごと
+                if (sys.eqSet && ! sys.eqBands.empty())
+                    h += 42.0f + 22.0f * (float) std::min (8, (int) sys.eqBands.size());
+                if (sys.geqSet && sys.geqSettings.hasActiveBands())
+                    h += 76.0f;
             }
-            return std::max (h, 60.0f);
+            return std::max (h, 102.0f);
         }
 
         case SectionKind::transferCurves:

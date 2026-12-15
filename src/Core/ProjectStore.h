@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../DSP/GEQ.h"
 #include "../DSP/PEQ.h"
 #include "../DSP/SweepAnalysis.h"
 #include "../DSP/TransferFunctionAccumulator.h"
@@ -95,6 +96,8 @@ struct SpeakerSystemInfo
     bool invertPolarity = false;
     bool eqSet = false;
     std::vector<eeq::dsp::peq::Band> eqBands;
+    bool geqSet = false;
+    eeq::dsp::geq::Settings geqSettings;
     bool entered = false;          // 卓・プロセッサーに入力済み（チェックリスト）
     juce::String tuningNote;       // 決めた根拠など（「サブ基準 +2.1 ms、FOH で測定」）
     juce::Time tuningUpdated;

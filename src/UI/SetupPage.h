@@ -88,7 +88,8 @@ private:
     bool ready = false, attention = false, inputVerified = false;
     float smoothedPeakDb = -100.0f;
     bool smoothedPeakInit = false;
-    int optimalHoldTicks = 0;
+    double lastPeakTickSec = 0.0;
+    double optimalHoldSec = 0.0;
 };
 
 } // namespace eeq::ui

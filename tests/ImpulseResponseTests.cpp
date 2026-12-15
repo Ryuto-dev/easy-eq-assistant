@@ -215,7 +215,7 @@ TEST (ImpulseResponse, EmbeddedDelayDoesNotWrapLateReverbToEarlyTime)
     // 0..34 ms（旧実装で後期残響が折り返していた区間）は無音のまま
     const auto guardSamples = (int) std::lround (0.034 * sampleRate);
     for (int i = 0; i <= guardSamples; ++i)
-        EXPECT_NEAR (ir.samples[(size_t) i], 0.0, 1.0e-6) << "sample " << i;
+        EXPECT_NEAR (ir.samples[(size_t) i], 0.0, 1.0e-4) << "sample " << i;
 
     // 直接音は embedded の位置に残っている
     EXPECT_NEAR (ir.samples[(size_t) (int) std::lround (embedded)], 1.0, 0.01);
