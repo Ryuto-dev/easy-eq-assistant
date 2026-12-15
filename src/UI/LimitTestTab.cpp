@@ -8,6 +8,7 @@
 #include "../DSP/ThdAnalyzer.h"
 #include "Buttons.h"
 #include "Strings.h"
+#include "SweepSession.h"
 #include "Theme.h"
 
 #include <cmath>
@@ -249,6 +250,9 @@ void LimitTestTab::restoreForShutdown()
     // 通常終了時の saveSettings() にテスト用の天井が残らないよう、
     // フェードアウト完了を待たずに一時天井とレベルをベースラインへ戻す（M-3 / P0-4）
     restoreCeilingAfterTest();
+    // #187-2: シャットダウン時も外部テストフラグを確実に下げる
+    if (ctx.sweep != nullptr)
+        ctx.sweep->setExternalTestActive (false);
     pendingCeilingRestore = false;
 }
 
@@ -261,6 +265,10 @@ void LimitTestTab::overrideCeilingForTest()
         ceilingBeforeTestDb = ctx.engine.getOutputCeilingDb();
         // 出力レベルもテスト前の値を退避して、終了時に必ず戻す（issue #100）
         levelBeforeTestDb = ctx.engine.getNoiseLevelDb();
+        // #187-2: 励起ソースを退避し、外部テスト中フラグを立てる
+        savedExcitationSource = ctx.engine.getExcitationSource();
+        if (ctx.sweep != nullptr)
+            ctx.sweep->setExternalTestActive (true);
         ceilingOverridden = true;
     }
 }
@@ -289,6 +297,10 @@ void LimitTestTab::restoreCeilingAfterTest()
         ctx.engine.clearTemporaryOutputCeilingDb();
         ctx.engine.setOutputCeilingDb (ceilingBeforeTestDb);
         ctx.engine.setNoiseLevelDb (levelBeforeTestDb);
+        // #187-2: 励起ソースを復元し、外部テスト中フラグを下げる
+        ctx.engine.setExcitationSource (savedExcitationSource);
+        if (ctx.sweep != nullptr)
+            ctx.sweep->setExternalTestActive (false);
         ceilingOverridden = false;
         eeq::log::write ("limit test: output level restored to " + juce::String (levelBeforeTestDb, 1) + " dBFS");
         eeq::log::write ("limit test: output ceiling restored to "
@@ -298,6 +310,8 @@ void LimitTestTab::restoreCeilingAfterTest()
     {
         // 念のため、上書きフラグが無くても一時天井が残っていれば解除する
         ctx.engine.clearTemporaryOutputCeilingDb();
+        if (ctx.sweep != nullptr)
+            ctx.sweep->setExternalTestActive (false);
     }
 }
 
@@ -382,10 +396,18 @@ void LimitTestTab::startStepTest()
     phaseDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (settleSeconds);
     testStartTime = juce::Time::getCurrentTime();
 
+    // #187-2: ステップテスト中の低域コヒーレンス監視用ローカルアキュムレータを初期化
+    const auto sampleRate = ctx.engine.getCurrentSampleRate();
+    limitCoherenceAcc.configure (4096, sampleRate,
+                                 eeq::dsp::AveragingConfig { eeq::dsp::AveragingConfig::Mode::fifo, 8 },
+                                 juce::dsp::WindowingFunction<float>::WindowingMethod::hann);
+    limitCoherenceRefBuf.assign (4096 * 4, 0.0f);
+    limitCoherenceMeasBuf.assign (4096 * 4, 0.0f);
+
     ctx.engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::pinkNoise);
     ctx.engine.setNoiseLevelDb ((float) stepLevel);
     ctx.engine.startExcitation();
-    ctx.engine.getMeasurement().startMeasurement();
+    // #187-2: MeasurementEngine::startMeasurement() を呼ばない（heldFrame やライブ測定フレームを破壊しないため）
     startButton.setButtonText (strings::limitStopButton);
     updateControlState();
     eeq::log::write (juce::String ("limit test: step test started, ceiling=") + juce::String (ceiling, 1));
@@ -398,7 +420,7 @@ void LimitTestTab::stopTest (bool automatic)
     thdPhase = ThdPhase::idle;
     thermalRunning = false;
     ctx.engine.stopExcitation();
-    ctx.engine.getMeasurement().stopMeasurement();
+    // #187-2: MeasurementEngine::stopMeasurement() を呼ばない（heldFrame やライブ測定フレームを破壊しないため）
     // 安全設計: テスト終了・停止時に acknowledgeToggle を未チェックへ戻す（仕様 3.7）
     acknowledgeToggle.setToggleState (false, juce::dontSendNotification);
     // 天井はすぐ戻さない（S-1: 150ms フェードアウト中に戻すと大音量バーストになる）。
@@ -447,7 +469,7 @@ void LimitTestTab::startThdTest()
     ctx.engine.setSweep (std::move (sweep));
     ctx.engine.startExcitation();
     eeq::log::write (juce::String ("limit test: excitation started (thd sweep, level=") + juce::String (level, 1) + ")");
-    ctx.engine.getMeasurement().startMeasurement();
+    // #187-2: MeasurementEngine::startMeasurement() を呼ばない（heldFrame やライブ測定フレームを破壊しないため）
 
     thdPhase = ThdPhase::playing;
     thdDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (11.5);
@@ -516,14 +538,10 @@ void LimitTestTab::timerTick()
         }
     }
 
-    // 新しい解析フレームの到着時だけ要約する。paint()は描画だけに保つ（issue #61）。
-    auto frame = ctx.engine.getMeasurement().getLatestFrame();
-
-    if (frame != lastCoherenceFrame)
-    {
-        lastCoherenceFrame = frame;
-        updateCoherenceNote (frame.get());
-    }
+    // #187-2: ステップテスト中の低域コヒーレンス監視はローカルアキュムレータで独立実行
+    // （MeasurementEngine::getLatestFrame() を購読して上書きしない）
+    eeq::dsp::SpectrumFrame localFrame;
+    bool haveLocalFrame = false;
 
     // ---- レベルステップ ----
     if (stepPhase != Phase::idle)
@@ -547,6 +565,21 @@ void LimitTestTab::timerTick()
         }
         else if (stepPhase == Phase::measuring && now > phaseDeadline)
         {
+            // #187-2: ローカルアキュムレータへ直近サンプルを供給してコヒーレンスを算出（Ref 遅延補償を反映）
+            const int blockSize = 4096 * 4;
+            const int refDelay = juce::jmax (0, ctx.engine.getMeasurement().getReferenceDelaySamples());
+            const int totalSamples = blockSize + refDelay;
+            const auto copied = ctx.engine.getMeasurement().copyRecentSamplesExact (totalSamples, limitCoherenceRefBuf, limitCoherenceMeasBuf);
+            if (copied && (int) limitCoherenceRefBuf.size() >= totalSamples && (int) limitCoherenceMeasBuf.size() >= totalSamples)
+            {
+                limitCoherenceAcc.resetAverages();
+                limitCoherenceAcc.feedSamples (limitCoherenceRefBuf.data(),
+                                               limitCoherenceMeasBuf.data() + refDelay,
+                                               blockSize);
+                limitCoherenceAcc.copyResult (localFrame);
+                haveLocalFrame = true;
+            }
+
             const auto spl = tryReadSpl();
             if (! spl)
                 return;
@@ -566,6 +599,10 @@ void LimitTestTab::timerTick()
                                        + juce::String (stepSpl.back(), 1) + "   "
                                        + strings::limitCompressionLabel + " " + juce::String (compression, 2) + " dB",
                                    juce::dontSendNotification);
+
+            // #187-2: ローカルフレームでコヒーレンス表示を更新
+            if (haveLocalFrame)
+                updateCoherenceNote (&localFrame);
 
             // 圧縮が1 dB に達したら自動停止（仕様 3.7）
             if (compression >= compressionLimitDb)
@@ -598,7 +635,7 @@ void LimitTestTab::timerTick()
         thdPhase = ThdPhase::waiting;
         ctx.engine.stopExcitation();
         eeq::log::write ("limit test: excitation stopped (thd sweep finished)");
-        ctx.engine.getMeasurement().stopMeasurement();
+        // #187-2: MeasurementEngine::stopMeasurement() を呼ばない（heldFrame やライブ測定フレームを破壊しないため）
         const auto sampleRate = thdSampleRate;
         const auto captureSamples = (int) std::llround (11.5 * std::max (8000.0, sampleRate));
         auto* inFlight = &thdAnalysisInFlight;

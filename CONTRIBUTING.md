@@ -1,6 +1,6 @@
-# Contributing to Easy EQ assistant
+# Contributing to Easy EQ Assistant
 
-Easy EQ assistant へのコントリビューションありがとうございます！
+Easy EQ Assistant へのコントリビューションありがとうございます！
 バグ報告、機能要望、ドキュメント改善、Pull Request いずれも歓迎します。
 
 ---

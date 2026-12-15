@@ -34,7 +34,7 @@
      - `juce::Rectangle<float> getPageSizePt() const noexcept;`
      - `void paintPage (juce::Graphics& g, int pageIndex, juce::Rectangle<float> targetBounds) const;`
        - `targetBounds` に対して `(targetBounds.getWidth() / pageWidthPt, targetBounds.getHeight() / pageHeightPt)` のスケーリング＋平行移動を適用し、A4 ポイント座標系で全要素を描画する（プレビュー UI でも PDF/PNG でも完全 WYSIWYG）。
-       - **ヘッダ帯**（各ページ上部）: タイトル `Easy EQ assistant — PA 調整レポート`、会場名・日付・気温/湿度・クロスオーバー、ページ番号 `1 / N`。
+       - **ヘッダ帯**（各ページ上部）: タイトル `Easy EQ Assistant — PA 調整レポート`、会場名・日付・気温/湿度・クロスオーバー、ページ番号 `1 / N`。
        - **フッタ＆必須注記帯**（各ページ下部）: `doc.notices` を折り返しまたは連結で明瞭に描画（補正状態・マイク補正・SPL 未校正警告・±1.5 dB 精度注記）、右側に `doc.footerMemo` と生成日時。
        - **7 セクション描画**（すべて `juce::Graphics` で重なりゼロ・見切れゼロ・クリップ保護付き）:
          1. `venueInfo`: 会場名・日付・温湿度・部屋寸法・使用機材・自由メモ（`juce::TextLayout` で折り返し描画）。

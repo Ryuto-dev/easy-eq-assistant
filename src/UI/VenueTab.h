@@ -31,6 +31,9 @@ public:
     /** 新しいレポート作成ダイアログを開くコールバック（T016: 旧 exportReportPng / exportRoomReport を置換） */
     std::function<void()> onReportDialogRequested;
 
+    /** プロジェクト読み込み完了時のコールバック（T044: 他タブへの同期通知用） */
+    std::function<void()> onProjectLoaded;
+
 private:
     // ListBoxModel（会場一覧）
     int getNumRows() override;
@@ -43,8 +46,6 @@ private:
     void saveProject();
     void loadProject();
     void loadProjectConfirmed();
-    void exportReportPng();        // 旧実装（互換用・将来削除）
-    void exportRoomReport();       // 旧実装（互換用・将来削除）
     void loadMicPointFields (int row);
     void saveMicPointFields();
 
@@ -75,7 +76,7 @@ private:
     juce::ListBox sessionList { {}, nullptr };
     std::unique_ptr<juce::ListBoxModel> sessionModel;
 
-    juce::TextButton saveProjectButton, loadProjectButton, reportButton, reportHtmlButton, clearProjectButton;
+    juce::TextButton saveProjectButton, loadProjectButton, reportButton, clearProjectButton;
     juce::TextButton newSessionButton; // 「＋ 新規セッション」ボタン
     juce::Label statusLabel;
 

@@ -843,8 +843,8 @@ void RtaSplTab::updateSnHint()
         if (snr < 10.0)
             lowSnr = true;
 
-        // コヒーレンスはTF測定から近傍binを拾う
-        if (frame.averages > 0 && ! frame.coherence.empty())
+        // コヒーレンスはTF測定から近傍binを拾う（平均1回の未確定フレームは無視する: #176-2）
+        if (frame.hasReliableCoherence() && ! frame.coherence.empty())
         {
             const auto binWidth = frame.sampleRate / (double) frame.fftSize;
             const auto k = juce::jlimit (1, (int) frame.coherence.size() - 1,

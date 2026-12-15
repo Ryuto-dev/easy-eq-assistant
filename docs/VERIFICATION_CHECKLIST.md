@@ -1,4 +1,4 @@
-# 仕様 7.2 通し検証チェックリスト（Easy EQ assistant）
+# 仕様 7.2 通し検証チェックリスト（Easy EQ Assistant）
 
 > **目的**: ノイズ測定 → スナップショット → EQ案 → 適用後の再測定（Before/After 比較）を実機で一連実行し、仕様通り動くか確認する。
 > **前提**: `cmake --build build` と `ctest --test-dir build` がパスしていること。マイク許可はロック解除状態で取得済み。

@@ -7,6 +7,7 @@
 #include "Strings.h"
 #include "UiContext.h"
 #include "../DSP/DelayTracker.h"
+#include "../DSP/DelayEstimator.h"
 
 #include <functional>
 #include <memory>
@@ -94,8 +95,8 @@ private:
 // - 相互相関による遅延検出（GCC-PHAT切替・放物線補間）、遅延の適用（位相補正）
 // - インパルス応答の表示（時間軸とETC。ピーク位置を0 msに揃えられる）
 // - ループバック校正（システム補正。仕様 6.1）
-// - 系統の管理と個別測定（仕様 3.3.4）、系統比較（ディレイタワー3.3.1 / サブの位相合わせ3.3.3 /
-//   ステージ上マイク3.3.5）
+// - 系統比較（ディレイタワー3.3.1 / サブの位相合わせ3.3.3 / ステージ上マイク3.3.5）
+//   系統の追加・削除・測定対象の選択はステータス帯と「入れる値」画面に集約した（P3-4）
 class DelayIrTab : public juce::Component
 {
 public:
@@ -118,6 +119,9 @@ public:
 
     /** ループバック補正の状態表示を最新化する（起動時の復元後にMainComponentから呼ぶ） */
     void refreshLoopbackStatus() { updateLoopbackUi(); }
+
+    /** ループバック校正を開始する（直結の安全確認 AlertWindow を出してから開始。SetupPage 連携用） */
+    void measureLoopback();
 
     /** 進行中のループバック測定を破棄して停止する（緊急停止の連動用。結果は保存しない） */
     void cancelLoopback();
@@ -145,16 +149,10 @@ private:
     void checkIrRebuildResult();
 
     // ---- ループバック校正 ----
-    void measureLoopback();          // 直結の安全確認（AlertWindow）をしてから開始する
     void startLoopbackMeasurement(); // 確認 OK のあとの本体（コールバックから呼ぶ）
     void finishLoopbackMeasurement();
     void processLoopbackRanging();
     void updateLoopbackUi();
-
-    // ---- 系統 ----
-    void rebuildSystemList();
-    void setExciteTarget (int index); // -1 = 全体（合成）
-    void saveSystemsToVenue();
 
     // ---- 系統比較 ----
     void updateCompare();
@@ -162,7 +160,7 @@ private:
 
     UiContext& ctx;
 
-    // 右カラム（ループバック・系統・比較）の入れ物。1100×700 でも系統比較のラベルが
+    // 右カラム（ループバック・比較）の入れ物。1100×700 でも系統比較のラベルが
     // 高さ 0 に潰れないよう Viewport に入れて縦スクロールできる（2026-12 リデザイン）。
     // この宣言は、中に入れる子（メンバ）より先に行う（破棄順: 子 → コンテナ）
     class RightColumnContent : public juce::Component
@@ -195,12 +193,14 @@ private:
     // IR再構築ワーカー（バックグラウンド）
     IrRebuildWorker irWorker;
 
-    // 系統の選択（-1 = 全体）
-    int exciteTarget = -1;
+    // 系統の選択（-1 = 全体）はステータス帯の系統セレクタ（StatusStrip）から行う（P3-4）
     int compareVersionSeen = -1;
     std::unique_ptr<eeq::dsp::ImpulseResponse> compareIrA, compareIrB; // 比較用 IR のキャッシュ（issue #138）
     std::uint64_t compareIrIdA = 0, compareIrIdB = 0;
     int irGraphHeight = 180;
+
+    // #186-3: スイープ結果表示中の IR 更新を制御するバージョン番号
+    int lastSweepIrVersion = -1;
 
     // ループバック校正の自動進行（issue #17/#31/#163）
     enum class LoopbackPhase
@@ -256,15 +256,8 @@ private:
     juce::ToggleButton loopbackEnableToggle;
 
     // ---- 系統管理 ----
-    juce::Label systemsTitle, systemsHint;
-    juce::TextButton systemsAddButton, systemsRemoveButton, systemsAllButton, systemsTargetButton;
-    juce::ListBox systemList { {}, nullptr };
-    juce::TextEditor systemNameEditor;    // 選択中の系統名を編集（issue #15）
-    juce::ComboBox systemChannelCombo;    // 選択中の系統の出力chを編集（issue #15）
-    uint32_t seenDeviceGenerationForChannels = 0;
-
-    void refreshSystemEditors();
-    void refreshChannelComboChoices();
+    // 系統の追加/削除/名前・ch編集/測定対象の選択は「入れる値」画面とステータス帯へ移した（P3-4）。
+    // ここ（IR・遅延タブ）には重複 UI を置かない。
 
     // ---- 系統比較 ----
     juce::Label compareTitle, compareARowLabel, compareBRowLabel;
@@ -289,9 +282,6 @@ private:
     bool proposalDelay2Valid = false;
     bool proposalValid = false, proposalPolarityValid = false, proposalInvert = false;
     juce::Slider compareFineSlider;
-
-    class SystemListModel;
-    std::unique_ptr<SystemListModel> systemListModel;
 };
 
 } // namespace eeq::ui

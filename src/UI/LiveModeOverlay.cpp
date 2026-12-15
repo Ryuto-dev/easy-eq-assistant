@@ -393,6 +393,11 @@ void LiveModeOverlay::beginLiveMode()
     lastWaterfallPush = lastLogTime;
     historySpl.clear();
 
+    // SPL 履歴統計をリセット
+    liveMaxSplDb = -200.0f;
+    liveWarningCount = 0;
+    liveLimitExceedCount = 0;
+
     // RTA タブなどで変えた重み付け・時定数をコンボへ反映しておく
     syncAnalyzerControls();
 
@@ -490,6 +495,13 @@ void LiveModeOverlay::timerTick()
 
             while ((int) historySpl.size() > historySeconds)
                 historySpl.pop_front();
+
+            // SPL 履歴統計を更新
+            liveMaxSplDb = std::max (liveMaxSplDb, (float) spl.currentDb);
+            if (spl.currentDb >= greenThresholdDb)
+                ++liveWarningCount;
+            if (spl.currentDb >= yellowThresholdDb)
+                ++liveLimitExceedCount;
 
             // 書き込みが続けられない（移動/ディスク満杯など）場合は通知して止める
             if (spectrumLogActive && spectrumSamples > 0)
@@ -1063,6 +1075,16 @@ void LiveModeOverlay::resized()
     rtaArea = right;
 
     waterfallImage = juce::Image(); // 大きさが変わったら作り直す
+}
+
+LiveModeOverlay::LiveSplHistorySnapshot LiveModeOverlay::getSplHistorySnapshot() const
+{
+    LiveSplHistorySnapshot snapshot;
+    snapshot.historySpl.assign (historySpl.begin(), historySpl.end());
+    snapshot.maxSplDb = liveMaxSplDb;
+    snapshot.warningCount = liveWarningCount;
+    snapshot.limitExceedCount = liveLimitExceedCount;
+    return snapshot;
 }
 
 } // namespace eeq::ui

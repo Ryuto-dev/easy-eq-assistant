@@ -316,6 +316,8 @@ void SetupPage::evaluate()
                 {
                     if (destination == Destination::micCalibration)
                         chooseMicCalibration();
+                    else if (destination == Destination::loopback && onStartLoopbackCalibration)
+                        onStartLoopbackCalibration(); // ループバック校正を直接開始する（P3-1）
                     else if (onNavigate)
                         onNavigate (destination);
                 };

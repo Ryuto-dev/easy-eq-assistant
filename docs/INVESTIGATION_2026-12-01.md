@@ -186,9 +186,9 @@
    - **対策**: 調査時は 8193 bin の `transfer/coherence/refPowerDb/measPowerDb` を JSON/CSV で保存し、`fftSize/averages/window/smoothing/refDelay/MTW可否/SPLオフセット/マイク補正/commit` を同じファイルに記録する。1 MB 程度で済む。
 
 4. **「バグ」の範囲: +3 dB 上限と 0.7 係数は仕様どおり**
-   - 仕様書は「ブーストよりカットを優先するよう係数を掛ける」（[仕様書:220](<../Easy EQ assistant 仕様書.md#L220>)）、「ゲイン範囲 カット −12 dB / ブースト +3 dB」（[同:230](<../Easy EQ assistant 仕様書.md#L230>)）と明記している。§4.2 の項目 2 は**バグではなく仕様由来の制約**。
+   - 仕様書は「ブーストよりカットを優先するよう係数を掛ける」（[仕様書:220](<../Easy EQ Assistant 仕様書.md#L220>)）、「ゲイン範囲 カット −12 dB / ブースト +3 dB」（[同:230](<../Easy EQ Assistant 仕様書.md#L230>)）と明記している。§4.2 の項目 2 は**バグではなく仕様由来の制約**。
    - ただし「1パスで ±1.5 dB に収まらない」という帰結は正しい。深いディップが +4.5 dB 超を要求すると、係数 0.7 と +3 dB 上限で1パスでは届かない。修正するなら仕様変更（上限の引き上げ・Shelf 追加）か、UI で「上限に達した。適用後に再測定」と明示するのが筋。黙って係数を変えるべきではない。
-   - また `allowValleyBoost=false` も仕様（[同:236](<../Easy EQ assistant 仕様書.md#L236>)）。狭い谷を除外した結果、残差が残っても不思議ではない。
+   - また `allowValleyBoost=false` も仕様（[同:236](<../Easy EQ Assistant 仕様書.md#L236>)）。狭い谷を除外した結果、残差が残っても不思議ではない。
 
 5. **`maxPlaceable` の説明を正確に**
    - `best < 0` のときは先に `break` する（[EQProposer.cpp:247-248](../src/DSP/EQProposer.cpp#L247-L248)）。バグが起きるのは「置ける点はすべて ±1.5 dB 以内（`bestAbs <= 1.5`）だが、`maxPlaceable` が `tooClose` の点を含むため 1.5 dB 超と判定され、収束せずに**許容内の点 `best` にバンドを置く**」経路。本文の「置ける点に 1.5 dB 超の残差があると誤認」は結果としては同じだが、機序はこの通り。

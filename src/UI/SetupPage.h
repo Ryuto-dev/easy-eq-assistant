@@ -47,6 +47,8 @@ public:
     std::function<void (Destination)> onNavigate;
     std::function<void (const juce::String&)> onError;
     std::function<void()> onResetDataRequested;
+    /** 「ループバック校正」アクション専用（P3-1）。未設定なら onNavigate (Destination::loopback) にフォールバックする */
+    std::function<void()> onStartLoopbackCalibration;
 
     void paint (juce::Graphics&) override;
     void resized() override;

@@ -4,7 +4,7 @@
 - 作業ディレクトリ: 現ワークスペース（ソースコードの変更は一切禁止）
 
 ## 1. 目的と完了条件
-「Easy EQ assistant」の原点である `Easy EQ assistant 仕様書.md`（ライブ PA/SR システム調整補助ソフト）を基準に、すべての既存コード・ドキュメントをゼロトラストで独立監査し、以下の 4 点についてレポートを `.orchestra/reports/T003-zero-trust-audit.md` に出力すること（ファイル書き込み権限がない場合は標準出力に同じ内容を出してよい）。
+「Easy EQ Assistant」の原点である `Easy EQ Assistant 仕様書.md`（ライブ PA/SR システム調整補助ソフト）を基準に、すべての既存コード・ドキュメントをゼロトラストで独立監査し、以下の 4 点についてレポートを `.orchestra/reports/T003-zero-trust-audit.md` に出力すること（ファイル書き込み権限がない場合は標準出力に同じ内容を出してよい）。
 
 1. **目的・UX のブレ（肥大化・混乱の根本原因）**:
    - `src/MainComponent.cpp`, `src/UI/SideNav.*`, `src/UI/Strings.h`, `src/UI/SetupPage.cpp`, `src/UI/TransferFunctionTab.cpp`, `src/UI/DelayIrTab.cpp`, `src/UI/EQTab.cpp`, `src/UI/ApplyValues.cpp`, `src/UI/VenueTab.cpp` を確認し、ライブ PA エンジニアが「何の画面で何をすべきか分からなくなる」構造的要因・重複 UI・仕様との食い違いを指摘する。

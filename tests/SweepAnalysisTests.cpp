@@ -436,3 +436,208 @@ TEST (SweepAnalysis, LongReverbTailAndClarityMatchesEdc)
     std::printf ("RT3s: T20 %.2f s, T30 %.2f s, C50 %.2f dB, D50 %.3f\n",
                  band.t20, band.t30, band.c50, band.d50);
 }
+
+// #186-1: 直接音ピークが整数サンプルからずれている（480.4 サンプル）IR でも、frameFromSweep が
+// サブサンプルの位相傾きを取り除き、refDelaySamples に小数部を残すこと
+TEST (SweepAnalysis, SubSamplePeakIsRemovedFromPhase)
+{
+    const double fs = 48000.0;
+    const int n = 32768; // frameFromSweep の上限 fftSize <= n / 2 で 16384 が維持される長さ
+    const double trueDelay = 480.4;
+
+    eeq::dsp::SweepImpulse impulse;
+    impulse.sampleRate = fs;
+    impulse.ir.assign ((size_t) n, 0.0f);
+
+    // 480.4 サンプル目を中心にした帯域制限インパルス（Hann 窓付き sinc）
+    for (int i = 0; i < n; ++i)
+    {
+        const auto x = (double) i - trueDelay;
+
+        if (std::abs (x) <= 33.0)
+        {
+            const auto sinc = std::abs (x) < 1.0e-12
+                                ? 1.0
+                                : std::sin (juce::MathConstants<double>::pi * x) / (juce::MathConstants<double>::pi * x);
+            const auto window = 0.5 * (1.0 + std::cos (juce::MathConstants<double>::pi * x / 33.0));
+            impulse.ir[(size_t) i] = (float) (0.5 * sinc * window);
+        }
+    }
+
+    impulse.peakIndex = 480; // 切り出しは整数サンプル。真のピークは 480.4
+    impulse.recordedLength = n;
+    impulse.sweepStart = 0;
+    impulse.sweepLength = 12000;
+    impulse.refPowerDb.assign ((size_t) n / 2 + 1, -120.0f);
+    impulse.measPowerDb.assign ((size_t) n / 2 + 1, -120.0f);
+
+    eeq::dsp::SpectrumFrame frame;
+    eeq::dsp::frameFromSweep (impulse, 16384, impulse.peakIndex, frame, false);
+    ASSERT_EQ (frame.fftSize, 16384);
+
+    // 整数部 480 と小数部 0.4 の両方が位相補正に使われる
+    EXPECT_NEAR (frame.refDelaySamples, trueDelay, 0.05);
+
+    // 補正前は位相が周波数に比例して傾く（k = 6000 で約 −53°）。補正後は 0° 近くに戻る
+    for (const size_t k : { (size_t) 500, (size_t) 1000, (size_t) 4000, (size_t) 6000 })
+        EXPECT_LT (std::abs (frame.phaseDeg[k]), 2.0) << "k=" << k;
+
+    // 振幅は変えない（0.5 の直接音 → パワー 0.25 → −6.02 dB）
+    EXPECT_NEAR (frame.magnitudeDb[1000], 10.0 * std::log10 (0.25), 0.1);
+
+    // FDW 合成後にも同じ補正が掛かる（k = 1000 は補正前で約 −115°）
+    eeq::dsp::SpectrumFrame fdw;
+    eeq::dsp::frameFromSweep (impulse, 16384, impulse.peakIndex, fdw, true);
+    EXPECT_NEAR (fdw.refDelaySamples, trueDelay, 0.05);
+    EXPECT_LT (std::abs (fdw.phaseDeg[1000]), 6.0);
+}
+
+// #186-2: 外挿テール（Lundeby）が大きくなる条件（取り込み 1.5 s に対して T60 = 6 s）＋中程度の
+// S/N でも、MTI / STI が解析的な MTF(F) = 1 / sqrt(1 + (2πFτ)²) から過大評価されないこと。
+// 旧実装はテールを |Σ| に同相加算していたため、高い変調周波数ほど m(F) が持ち上がっていた
+TEST (SweepAnalysis, LundebyTailMtiMatchesAnalyticMtf)
+{
+    const double fs = 48000.0;
+    const double rt = 6.0;
+    const double captured = 1.5;
+    const int signalEnd = (int) (fs * captured);
+    const int n = signalEnd + (int) (fs * 0.4);
+    const int noiseStart = signalEnd;
+
+    std::mt19937 rng (11);
+    std::normal_distribution<float> gauss (0.0f, 1.0f);
+
+    std::vector<float> ir ((size_t) n, 0.0f);
+    const auto decay = std::log (1000.0) / rt;
+    for (int i = 0; i < signalEnd; ++i)
+        ir[(size_t) i] = 0.5f * (float) std::exp (-decay * (double) i / fs);
+
+    // 中程度の S/N（約 40 dB）の雑音床は、信号の切れた後ろ 0.4 s から推定させる
+    for (int i = noiseStart; i < n; ++i)
+        ir[(size_t) i] += 0.005f * gauss (rng);
+
+    const auto band = eeq::dsp::sweepdetail::analyseBand (ir, (int) (fs * 0.01), noiseStart, n, fs, 1000.0);
+    ASSERT_TRUE (band.hasClarity);
+
+    // 解析値: エネルギーは exp(-t/τ)、τ = T60 / (6 ln 10)
+    const auto tau = rt / (6.0 * std::log (10.0));
+    const double modulation[] = { 0.63, 0.8, 1.0, 1.25, 1.6, 2.0, 2.5, 3.15, 4.0, 5.0, 6.3, 8.0, 10.0, 12.5 };
+    double expected = 0.0;
+    for (const auto F : modulation)
+    {
+        const auto m = 1.0 / std::sqrt (1.0 + std::pow (2.0 * juce::MathConstants<double>::pi * F * tau, 2.0));
+        const auto snr = juce::jlimit (-15.0, 15.0, 10.0 * std::log10 (m / (1.0 - m)));
+        expected += (snr + 15.0) / 30.0;
+    }
+    expected /= 14.0;
+
+    std::printf ("Lundeby tail MTI %.3f (analytic %.3f)\n", band.mti, expected);
+    EXPECT_NEAR (band.mti, expected, 0.02);
+    EXPECT_LT (band.mti, expected + 0.02); // 過大評価しない
+
+    // 7 帯域が同じ MTI なら STI も一致する（α の合計 − β の合計 = 1）
+    eeq::dsp::ReverbResult result;
+    for (const double fc : { 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0 })
+    {
+        eeq::dsp::ReverbBand replica = band;
+        replica.centreHz = fc;
+        result.bands.push_back (replica);
+    }
+    const auto sti = eeq::dsp::speechTransmissionIndex (result);
+    ASSERT_GE (sti, 0.0);
+    EXPECT_NEAR (sti, expected, 0.02);
+}
+
+// issue #177-4: 約 9.5 s の長残響テール（RT ≈ 4 s）の解析で、積分が 8.0 s で打ち切られないこと。
+// 旧実装は直接音ピークから 8.0 s で blocks を切っていたため、雑音区間が 8 s より先にあると
+// EDC が 8.0 s で打ち切られていた（analyseBand の上限は 10.5 s に引き上げ済み）
+TEST (SweepAnalysis, NineAndHalfSecondTailIsNotTruncatedAtEightSeconds)
+{
+    const double fs = 48000.0;
+    const double rt = 4.0;
+    const int n = (int) (fs * 11.0); // 9.5 s の減衰 + 1.5 s の雑音区間
+
+    std::mt19937 rng (23);
+    std::normal_distribution<float> gauss (0.0f, 1.0f);
+
+    std::vector<float> ir ((size_t) n, 0.0f);
+    ir[0] = 0.5f;
+    const auto decay = std::log (1000.0) / rt; // 振幅で 60 dB / rt
+    for (int i = (int) (fs * 0.005); i < (int) (fs * 9.5); ++i)
+        ir[(size_t) i] += 0.02f * gauss (rng) * (float) std::exp (-decay * (double) i / fs);
+    for (int i = (int) (fs * 9.5); i < n; ++i)
+        ir[(size_t) i] += 6.5e-10f * gauss (rng); // 極小の雑音床（解析範囲がここまで伸びても減衰が見える）
+
+    // 雑音区間を減衰の終わり（9.5 s）より後に取ることで、blocks が 9.5 s まで続く
+    const int noiseStart = (int) (fs * 9.5);
+    const auto band = eeq::dsp::sweepdetail::analyseBand (ir, (int) (fs * 0.01), noiseStart, n, fs, 1000.0);
+
+    EXPECT_GT (band.dynamicRangeDb, 45.0);
+    EXPECT_NEAR (band.t20, rt, rt * 0.10);
+    EXPECT_NEAR (band.t30, rt, rt * 0.10);
+    ASSERT_TRUE (band.hasClarity);
+
+    // EDC は Lundeby の交差（雑音床 +10 dB、約 9.3 s）まで続く。8.0 s で打ち切られていたらこの判定は落ちる
+    const auto stepSeconds = (double) juce::jmax (1, (int) std::lround (fs * 0.001)) / fs;
+    ASSERT_FALSE (band.edcDb.empty());
+    const auto edcSeconds = (double) band.edcDb.size() * stepSeconds;
+    EXPECT_GT (edcSeconds, 8.2);
+    std::printf ("RT4s analyseBand: T20 %.2f s, T30 %.2f s, EDC %.2f s\n", band.t20, band.t30, edcSeconds);
+}
+
+// issue #177-4: analyseReverb でも 9.5 s のテール（RT ≈ 4 s）が 8.0 s で打ち切られないこと。
+// sweepNoiseWindow は ir サイズの半分までしか伸びないので、雑音区間（= blocks の終わり）を
+// 8 s より後ろに置くために IR を 2^21 サンプル（48 kHz で 43.7 s）取る
+TEST (SweepAnalysis, LongTailReverbAnalysisUsesFullTail)
+{
+    const double fs = 48000.0;
+    const double rt = 4.0;
+    const int irSize = 1 << 21; // analyseReverb は 2 の冪の IR を FFT する
+    const int peak = 480;
+
+    std::mt19937 rng (31);
+    std::normal_distribution<float> gauss (0.0f, 1.0f);
+
+    eeq::dsp::SweepImpulse impulse;
+    impulse.sampleRate = fs;
+    impulse.ir.assign ((size_t) irSize, 0.0f);
+    impulse.ir[(size_t) peak] = 0.5f;
+    const auto decay = std::log (1000.0) / rt;
+    for (int i = peak + (int) (fs * 0.005); i < (int) (fs * 9.5); ++i)
+        impulse.ir[(size_t) i] += 0.02f * gauss (rng) * (float) std::exp (-decay * (double) (i - peak) / fs);
+    for (int i = (int) (fs * 9.5); i < irSize; ++i)
+        impulse.ir[(size_t) i] += 4.5e-10f * gauss (rng);
+
+    impulse.peakIndex = peak;
+    impulse.recordedLength = irSize;
+    impulse.sweepStart = 0;
+    impulse.sweepLength = 96000; // 2 s のスイープ → 雑音区間の終端は ir/2（21.8 s）で止まる
+
+    const auto reverb = eeq::dsp::analyseReverb (impulse);
+    ASSERT_GE (reverb.bands.size(), 8u);
+
+    const auto& broadband = reverb.bands.back();
+    EXPECT_GT (broadband.dynamicRangeDb, 45.0);
+    EXPECT_NEAR (broadband.t20, rt, rt * 0.10);
+    EXPECT_NEAR (broadband.t30, rt, rt * 0.10);
+
+    // 雑音区間の開始（ピーク + 13.1 s）は 8 s を超えるので、積分は 10.5 s の上限（この IR では
+    // ピーク + 10.5 s）か雑音区間の開始まで続く。8.0 s で打ち切られていたらどちらの判定も落ちる
+    const auto stepSeconds = (double) juce::jmax (1, (int) std::lround (fs * 0.001)) / fs;
+    ASSERT_FALSE (broadband.edcDb.empty());
+    ASSERT_FALSE (broadband.envelopeDb.empty());
+    EXPECT_GT ((double) broadband.envelopeDb.size() * stepSeconds, 10.4); // 上限 10.5 s まで積分できている
+    EXPECT_GT ((double) broadband.edcDb.size() * stepSeconds, 8.2);       // EDC も 8 s を超えて続いている
+
+    // 中高域の帯域も同じ雑音区間になるので、帯域フィルタ後も同じ RT に出る
+    for (const auto& band : reverb.bands)
+    {
+        if (band.centreHz < 250.0)
+            continue;
+        SCOPED_TRACE (band.centreHz);
+        EXPECT_NEAR (band.t20, rt, rt * 0.12);
+    }
+
+    std::printf ("RT4s analyseReverb: broadband T20 %.2f s, T30 %.2f s, EDC %.2f s\n",
+                 broadband.t20, broadband.t30, (double) broadband.edcDb.size() * stepSeconds);
+}

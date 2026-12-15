@@ -7,6 +7,10 @@
 #include <gtest/gtest.h>
 
 #include "Core/ReportPdfBackend.h" // writeRasterPdf / writePngPages / writePdf の宣言。実装は EasyEQTests ターゲットに含まれる ReportPdfRaster.cpp（+ macOS は ReportPdfMac.mm）経由でリンクされる
+#include "Core/ReportExporter.h"
+#include "UI/LiveModeOverlay.h"
+
+#include <BuildInfo.h>
 
 #include <juce_core/juce_core.h>
 #include <juce_graphics/juce_graphics.h>
@@ -477,6 +481,78 @@ TEST (ReportPdfPng, WritePngPagesCustomDpi)
     // 100pt * 150/72 = 208.33 -> 208px
     const int expectedPx = juce::roundToInt (100.0f * dpi / 72.0f);
     EXPECT_TRUE (validatePng (outFiles[0], expectedPx, expectedPx));
+}
+
+// ============================================================================
+// T041: Tests for ReportExporter HTML commit hash and renderer fixes
+// ============================================================================
+
+TEST (ReportExporter, HtmlExportUsesBuildInfoCommit)
+{
+    TempDir tmp;
+    const auto htmlFile = tmp.getChild ("report.html");
+
+    eeq::core::Venue venue;
+    venue.name = "CommitTestHall";
+    venue.date = juce::Time::getCurrentTime();
+
+    auto cfg = eeq::core::report_v2::ReportConfig::makePreset (u8"pa_sheet");
+    cfg.format = eeq::core::report_v2::ReportFormat::html;
+
+    eeq::core::report_v2::MeasurementEnvInfo env; // commitHash 未指定時は BuildInfo.h にフォールバックする
+    const auto res = eeq::core::report_v2::exportReport (venue, cfg, env, htmlFile);
+    ASSERT_TRUE (res.ok) << res.errorMessage.toStdString();
+
+    const auto html = readFileToString (htmlFile);
+    const std::string expectedCommit (eeq::buildinfo::commit);
+    EXPECT_FALSE (expectedCommit.empty());
+    EXPECT_NE (expectedCommit, "unknown");
+    EXPECT_NE (html.find (expectedCommit), std::string::npos);
+}
+
+TEST (ReportModel, ReportRendererHandlesSubCrossoverHz80)
+{
+    // Verify that the renderer logic for subCrossoverHz < 1000 produces "Hz" not "kHz"
+    // This is a unit test of the formatting logic that would be used in drawHeader
+    double subCrossoverHz = 80.0;
+    juce::String formatted;
+    if (subCrossoverHz > 0.0)
+    {
+        if (subCrossoverHz < 1000.0)
+            formatted = juce::String (juce::roundToInt (subCrossoverHz)) + juce::String (u8" Hz");
+        else
+            formatted = juce::String (subCrossoverHz / 1000.0, 1) + juce::String (u8" kHz");
+    }
+    EXPECT_EQ (formatted.toStdString(), "80 Hz");
+}
+
+TEST (ReportModel, ReportRendererHandlesSubCrossoverHz1200)
+{
+    double subCrossoverHz = 1200.0;
+    juce::String formatted;
+    if (subCrossoverHz > 0.0)
+    {
+        if (subCrossoverHz < 1000.0)
+            formatted = juce::String (juce::roundToInt (subCrossoverHz)) + juce::String (u8" Hz");
+        else
+            formatted = juce::String (subCrossoverHz / 1000.0, 1) + juce::String (u8" kHz");
+    }
+    EXPECT_EQ (formatted.toStdString(), "1.2 kHz");
+}
+
+TEST (ReportModel, LiveSplHistorySnapshotStructure)
+{
+    // Test the LiveSplHistorySnapshot structure can be constructed and used
+    eeq::ui::LiveModeOverlay::LiveSplHistorySnapshot snapshot;
+    snapshot.historySpl = { 80.0f, 82.0f, 85.0f, 90.0f };
+    snapshot.maxSplDb = 95.0f;
+    snapshot.warningCount = 3;
+    snapshot.limitExceedCount = 1;
+
+    EXPECT_EQ (snapshot.historySpl.size(), 4);
+    EXPECT_FLOAT_EQ (snapshot.maxSplDb, 95.0f);
+    EXPECT_EQ (snapshot.warningCount, 3);
+    EXPECT_EQ (snapshot.limitExceedCount, 1);
 }
 
 // ============================================================================

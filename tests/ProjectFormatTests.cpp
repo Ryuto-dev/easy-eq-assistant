@@ -199,3 +199,103 @@ TEST (ProjectFormat, GenerationBackupsAreRateLimitedAndPruned)
     EXPECT_EQ (backups.size(), eeq::core::ProjectStore::maxBackups);
     file.getParentDirectory().deleteRecursively();
 }
+
+// ターゲット曲線設定（issue #177-2 / P2-4）: Flat / Tilt（傾斜・周波数範囲）/ CSV 点列の
+// 保存 → 読み込み往復で値が変わらない
+TEST (ProjectFormat, TargetCurveRoundTrip)
+{
+    const auto file = tempProject();
+    eeq::core::ProjectStore store;
+
+    // Flat（既定値のまま）
+    store.venues()[0].targetCurve = {};
+    ASSERT_TRUE (store.saveToFile (file).isEmpty());
+    {
+        eeq::core::ProjectStore loaded;
+        ASSERT_TRUE (loaded.loadFromFile (file).isEmpty());
+        const auto& curve = loaded.currentVenue().targetCurve;
+        EXPECT_EQ (curve.type, 0);
+        EXPECT_DOUBLE_EQ (curve.tiltDbPerOct, -1.0);
+        EXPECT_DOUBLE_EQ (curve.minFreqHz, 40.0);
+        EXPECT_DOUBLE_EQ (curve.maxFreqHz, 16000.0);
+        EXPECT_TRUE (curve.csvPoints.empty());
+    }
+
+    // Tilt（傾斜と周波数範囲）
+    store.venues()[0].targetCurve.type = 1;
+    store.venues()[0].targetCurve.tiltDbPerOct = -2.5;
+    store.venues()[0].targetCurve.minFreqHz = 50.0;
+    store.venues()[0].targetCurve.maxFreqHz = 18000.0;
+    ASSERT_TRUE (store.saveToFile (file).isEmpty());
+    {
+        eeq::core::ProjectStore loaded;
+        ASSERT_TRUE (loaded.loadFromFile (file).isEmpty());
+        const auto& curve = loaded.currentVenue().targetCurve;
+        EXPECT_EQ (curve.type, 1);
+        EXPECT_DOUBLE_EQ (curve.tiltDbPerOct, -2.5);
+        EXPECT_DOUBLE_EQ (curve.minFreqHz, 50.0);
+        EXPECT_DOUBLE_EQ (curve.maxFreqHz, 18000.0);
+        EXPECT_TRUE (curve.csvPoints.empty());
+    }
+
+    // CSV 点列
+    store.venues()[0].targetCurve.type = 2;
+    store.venues()[0].targetCurve.csvPoints = { { 40.0, 1.5 }, { 1000.0, 0.0 }, { 16000.0, -3.25 } };
+    ASSERT_TRUE (store.saveToFile (file).isEmpty());
+    {
+        eeq::core::ProjectStore loaded;
+        ASSERT_TRUE (loaded.loadFromFile (file).isEmpty());
+        const auto& curve = loaded.currentVenue().targetCurve;
+        EXPECT_EQ (curve.type, 2);
+        ASSERT_EQ (curve.csvPoints.size(), 3u);
+        EXPECT_DOUBLE_EQ (curve.csvPoints[0].first, 40.0);
+        EXPECT_DOUBLE_EQ (curve.csvPoints[0].second, 1.5);
+        EXPECT_DOUBLE_EQ (curve.csvPoints[1].first, 1000.0);
+        EXPECT_DOUBLE_EQ (curve.csvPoints[1].second, 0.0);
+        EXPECT_DOUBLE_EQ (curve.csvPoints[2].first, 16000.0);
+        EXPECT_DOUBLE_EQ (curve.csvPoints[2].second, -3.25);
+    }
+    file.getParentDirectory().deleteRecursively();
+}
+
+// 旧形式（"targetCurve" を含まない .eea）でも既定値のまま安全に読める。
+// 知らない項目（unknownProperties）には漏れず、再保存でも復活しない
+TEST (ProjectFormat, ReadsOldFileWithoutTargetCurve)
+{
+    const auto file = tempProject();
+
+    // 現在の版で保存してから targetCurve を取り除き、旧版のファイルを再現する
+    {
+        eeq::core::ProjectStore store;
+        store.venues()[0].targetCurve.type = 1;
+        store.venues()[0].targetCurve.tiltDbPerOct = -1.5;
+        ASSERT_TRUE (store.saveToFile (file).isEmpty());
+    }
+
+    auto json = juce::JSON::parse (file.loadFileAsString());
+    auto* venue = json["venues"][0].getDynamicObject();
+    ASSERT_NE (venue, nullptr);
+    ASSERT_TRUE (venue->hasProperty ("targetCurve"));
+    venue->removeProperty ("targetCurve");
+    ASSERT_TRUE (file.replaceWithText (juce::JSON::toString (json)));
+
+    eeq::core::ProjectStore loaded;
+    ASSERT_TRUE (loaded.loadFromFile (file).isEmpty());
+    const auto& curve = loaded.currentVenue().targetCurve;
+    EXPECT_EQ (curve.type, 0); // 既定値
+    EXPECT_DOUBLE_EQ (curve.tiltDbPerOct, -1.0);
+    EXPECT_DOUBLE_EQ (curve.minFreqHz, 40.0);
+    EXPECT_DOUBLE_EQ (curve.maxFreqHz, 16000.0);
+    EXPECT_TRUE (curve.csvPoints.empty());
+    // 知らない項目として覚え直さない（保存時に復活させない）
+    EXPECT_TRUE (loaded.currentVenue().unknownProperties.isEmpty());
+
+    // 再保存しても targetCurve は既定値で、旧データのゴミが入らない
+    ASSERT_TRUE (loaded.saveToFile (file).isEmpty());
+    const auto saved = juce::JSON::parse (file.loadFileAsString());
+    const auto* savedVenue = saved["venues"][0].getDynamicObject();
+    ASSERT_NE (savedVenue, nullptr);
+    ASSERT_TRUE (savedVenue->hasProperty ("targetCurve"));
+    EXPECT_EQ ((int) savedVenue->getProperty ("type"), 0);
+    file.getParentDirectory().deleteRecursively();
+}

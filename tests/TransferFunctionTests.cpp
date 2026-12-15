@@ -247,6 +247,108 @@ TEST (TransferFunctionTab, NoticeFlagsDetectCrossClockAggregateAndDualOutput)
     EXPECT_FALSE (eeq::ui::transferFunctionNoticeFlags (false, false, 1).dualOutput);
 }
 
+// #176-1: maxAverages == 1（FIFO / Exponential / Cumulative の全モード）では毎フレームが
+// 単一フレーム上書き＝実効平均 1 のため γ² は定義上 1 になる。
+// 2 フレーム目以降も未確定（coherence 全 bin 0・hasReliableCoherence() false）を保つ
+TEST (TransferFunctionAccumulator, SingleAverageConfigKeepsCoherenceUndefinedInAllModes)
+{
+    constexpr int fftSize = 2048;
+    constexpr int hop = fftSize / 2;
+    constexpr int chunks = 11; // 1 フレーム目 + チェック用 10 フレーム
+    const auto modes = { eeq::dsp::AveragingConfig::Mode::fifo,
+                         eeq::dsp::AveragingConfig::Mode::exponential,
+                         eeq::dsp::AveragingConfig::Mode::cumulative };
+
+    for (const auto mode : modes)
+    {
+        eeq::dsp::TransferFunctionAccumulator accumulator;
+        accumulator.configure (fftSize, 48000.0, { mode, 1 },
+                               juce::dsp::WindowingFunction<float>::hann);
+
+        std::mt19937 rng (7);
+        std::normal_distribution<float> noise (0.0f, 0.2f);
+
+        int framesProcessed = 0;
+
+        for (int chunk = 0; chunk < chunks; ++chunk)
+        {
+            std::vector<float> ref ((size_t) hop), meas ((size_t) hop);
+
+            for (int i = 0; i < hop; ++i)
+            {
+                ref[(size_t) i] = noise (rng);
+                meas[(size_t) i] = noise (rng);
+            }
+
+            framesProcessed += accumulator.feedSamples (ref.data(), meas.data(), hop);
+
+            if (framesProcessed == 0)
+                continue; // 最初の fftSize サンプルがそろうまでは 1 フレームも処理されない
+
+            eeq::dsp::SpectrumFrame frameResult;
+            accumulator.copyResult (frameResult);
+
+            EXPECT_EQ (frameResult.averages, 1) << "mode=" << (int) mode << " frame=" << framesProcessed;
+            EXPECT_DOUBLE_EQ (frameResult.effectiveAverages, 1.0) << "mode=" << (int) mode;
+            EXPECT_FALSE (frameResult.hasReliableCoherence()) << "mode=" << (int) mode;
+
+            for (const auto c : frameResult.coherence)
+                ASSERT_EQ (c, 0.0f) << "mode=" << (int) mode << " frame=" << framesProcessed;
+        }
+
+        ASSERT_EQ (framesProcessed, chunks - 1) << "mode=" << (int) mode;
+    }
+}
+
+// #184-1: measRmsDb は時間領域の真の RMS (dBFS)。JUCE の未正規化 FFT スケール
+// （約 +38 dB、トーンでは +75 dB）や窓種別・FFTサイズに依存しない
+TEST (TransferFunctionAccumulator, MeasRmsDbMatchesTrueRmsAcrossWindowsAndSizes)
+{
+    constexpr double sr = 48000.0;
+    constexpr float amplitude = 0.25f;
+    constexpr float measGain = 0.8f;
+
+    const auto windows = { juce::dsp::WindowingFunction<float>::hann,
+                           juce::dsp::WindowingFunction<float>::blackmanHarris,
+                           juce::dsp::WindowingFunction<float>::flatTop };
+    const auto sizes = { 1024, 4096 };
+
+    for (const auto window : windows)
+    {
+        for (const auto fftSize : sizes)
+        {
+            eeq::dsp::TransferFunctionAccumulator accumulator;
+            accumulator.configure (fftSize, sr, { eeq::dsp::AveragingConfig::Mode::cumulative, 256 }, window);
+
+            // ビンに正確に乗る正弦波（RMS = amplitude·gain/√2）。窓・FFTサイズに依らず一定
+            const int bin = fftSize / 8;
+            const auto total = fftSize * 4;
+            std::vector<float> ref ((size_t) total), meas ((size_t) total);
+
+            for (int i = 0; i < total; ++i)
+            {
+                const auto s = amplitude * (float) std::sin (2.0 * juce::MathConstants<double>::pi
+                                                              * (double) bin * (double) i / (double) fftSize);
+                ref[(size_t) i] = s;
+                meas[(size_t) i] = measGain * s;
+            }
+
+            accumulator.feedSamples (ref.data(), meas.data(), total);
+
+            eeq::dsp::SpectrumFrame frame;
+            accumulator.copyResult (frame);
+
+            const auto trueRmsDb = (float) (20.0 * std::log10 ((double) measGain * (double) amplitude / std::sqrt (2.0)));
+            ASSERT_TRUE (frame.hasMeasRmsDb) << "window=" << (int) window << " size=" << fftSize;
+            EXPECT_NEAR (frame.measRmsDb, trueRmsDb, 0.5)
+                << "window=" << (int) window << " size=" << fftSize;
+
+            // FFT スケールの measPowerDb は真の RMS より大きく離れたまま（変更していないことの確認）
+            EXPECT_GT (frame.measPowerDb[(size_t) bin], frame.measRmsDb + 20.0f);
+        }
+    }
+}
+
 // H-2: 振幅（補正済み）の点列に完全な生位相を合成しても、振幅・コヒーレンス・有効点数は
 // 元のまま残り、位相だけが生位相側に差し替わること
 TEST (TransferFunction, MergeMagnitudeWithRawPhaseReplacesOnlyPhase)

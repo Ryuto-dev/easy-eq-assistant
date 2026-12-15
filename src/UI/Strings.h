@@ -11,7 +11,7 @@ namespace eeq::strings
 // 1バイト=1文字として扱う（文字化けの原因）。非 ASCII を含むリテラルには
 // 必ず u8 プレフィックスを付け、C++20 の char8_t 版コンストラクタを使う。
 
-inline const juce::String appName { u8"Easy EQ assistant" };
+inline const juce::String appName { u8"Easy EQ Assistant" };
 inline const juce::String splashTagline { u8"PA システムの測定と補正" };
 inline const juce::String splashBuilt { u8"ビルド " };
 inline const juce::String splashStarting { u8"オーディオデバイスを準備しています" };
@@ -45,7 +45,7 @@ inline const juce::String deviceErrorMessage
     { u8"デバイスでエラーが発生したため、出力を停止しました。デバイスを選び直してください。" };
 inline const juce::String micDeniedTitle { u8"マイクへのアクセスが許可されていません" };
 inline const juce::String micDeniedMessage
-    { u8"システム設定 ＞ プライバシーとセキュリティ ＞ マイク で Easy EQ assistant をオンにすると、入力（Meas）が動作します。" };
+    { u8"システム設定 ＞ プライバシーとセキュリティ ＞ マイク で Easy EQ Assistant をオンにすると、入力（Meas）が動作します。" };
 inline const juce::String noDeviceInfo { u8"デバイス未接続" };
 inline const juce::String okButton { u8"OK" };
 inline const juce::String degreeSymbol { u8"°" };

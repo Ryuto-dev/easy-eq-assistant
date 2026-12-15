@@ -1,6 +1,6 @@
 # Orchestra Status
 
-最終更新: 2026-12-03
+最終更新: 2026-12-09
 司令塔: Antigravity (Orchestrator)
 ワーカー実行基盤: OpenCode 複数並列（`--standalone`・非重複ファイル分割・多層無料フォールバック）
 
@@ -54,3 +54,28 @@
 
 - T032 の結線・ビルド・テスト全件パス完了。`T032b` でテスト失敗 2 件を解消（`eshareaudio` タイポ修正、`coherenceIsSnrProxy` 設定位置修正、FDW テスト条件・期待値調整）。`EasyEQTests` 255 PASS / 3 SKIP、`EasyEQAssistant` ビルド成功。
 - T033 の独立レビューで High 2 件（`temporaryOutputCeilingDb` のメモリオーダリング、`appliedSourceAtomic` の release/acquire 不一致）を指摘。T034 で release/acquire へ統一し、`DelayIrTab::finishLoopbackMeasurement()` の往復遅延合算から負小数切り捨て（`std::max (0.0, …)`）を除去。`EasyEQTests` 255 PASS / 3 SKIP、`EasyEQAssistant` ビルド成功。
+
+## Phase 1: バグ修正（#176 / #184 / #185 / #186 / #187）
+
+| ID | タイトル | 担当ワーカー | 状態 | 指示書 | 報告書 |
+|---|---|---|---|---|---|
+| T035 | Phase 1-A: コヒーレンス・Loopback DSP 修正 | `implementer` | `done` | [T035](tasks/T035-p1-coherence-and-loopback-dsp.md) | [T035](reports/T035-p1-coherence-and-loopback-dsp.md) |
+| T036 | Phase 1-B: SweepAnalysis・SweepSession 修正 | `implementer` | `done` | [T036](tasks/T036-p1-sweep-analysis-and-session.md) | [T036](reports/T036-p1-sweep-analysis-and-session.md) |
+| T037 | Phase 1-C: OctaveSmoother・TransferFunctionTab 修正 | `implementer` | `done` | [T037](tasks/T037-p1-octave-smoother-and-tf-tab.md) | [T037](reports/T037-p1-octave-smoother-and-tf-tab.md) |
+| T038 | Phase 1-D: DelayIrTab・LimitTestTab 修正 | `implementer` | `done` | [T038](tasks/T038-p1-delay-ir-and-limit-test-ui.md) | [T038](reports/T038-p1-delay-ir-and-limit-test-ui.md) |
+| T040 | Phase 1 独立コードレビュー | `reviewer` | `done` | [T040](tasks/T040-p1-review.md) | [T040](reports/T040-p1-review.md) |
+
+- Phase 1 完了後の検証: `cmake --build build --target EasyEQTests EasyEQAssistant -j && ./build/EasyEQTests --gtest_brief=1` → **267 PASS / 0 FAIL / 3 SKIP**（ハードウェアテスト 3 件のみ SKIP）。`T040` 独立レビューで Critical 0 / High 0 を確認済み。
+
+## Phase 3: #177 機能・設計統合（P2/P3・レポート・Reverb 8s/10s）
+
+| ID | タイトル | 担当ワーカー | 状態 | 指示書 | 報告書 |
+|---|---|---|---|---|---|
+| T041 | Phase 3-A: ReportRenderer・VenueTab・LiveModeOverlay 修正 | `implementer` | `done` | [T041](tasks/T041-p3-report-renderer-and-venue-ui.md) | [T041](reports/T041-p3-report-renderer-and-venue-ui.md) |
+| T042 | Phase 3-B: 目標カーブ永続化・Reverb 8s/10s 対応 | `implementer` | `done` | [T042](tasks/T042-p3-project-target-curve-and-reverb-cap.md) | [T042](reports/T042-p3-project-target-curve-and-reverb-cap.md) |
+| T043 | Phase 3-C: SnapshotService・系統メニュー・UX 配線下地 | `implementer` | `done` | [T043](tasks/T043-p3-services-and-system-ui.md) | [T043](reports/T043-p3-services-and-system-ui.md) |
+| T044 | Phase 3-D: MainComponent・VenueTab 統合配線と Automation 移行 | `implementer` | `done` | [T044](tasks/T044-p3-main-wiring-and-verify.md) | [T044](reports/T044-p3-main-wiring-and-verify.md) |
+| T045 | Phase 3 独立コードレビュー | `reviewer` | `done` | [T045](tasks/T045-p3-review.md) | [T045](reports/T045-p3-review.md) |
+
+- Phase 3 実装完了後の検証: `cmake --build build --target EasyEQTests EasyEQAssistant -j && ./build/EasyEQTests --gtest_brief=1` → **279 PASS / 0 FAIL / 3 SKIP**（全 40 スイート 282 テスト中、ハードウェアテスト 3 件のみ SKIP）、`EasyEQAssistant.app` ビルド・署名成功。`T045` 独立レビュー `Approved`（Critical 0 / High 0）。
+- **ビルド環境補足**: `T045` 実行中にワーカーが `build/` 内で `cmake` / `make` を実行し Ninja から Makefile へ上書きされた上、ディスク空き容量不足（約 265 MiB）により `lipo` が失敗して `build/EasyEQTests` と `build/EasyEQAssistant.app` が削除された状態（ソースコードは 279 PASS 確認時点から無変更）。空き容量確保後に `rm -rf build && cmake -B build -G Ninja && cmake --build build --target EasyEQTests EasyEQAssistant -j` で再構築可能。

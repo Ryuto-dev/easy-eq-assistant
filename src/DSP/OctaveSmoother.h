@@ -26,10 +26,18 @@ struct GridPoint
     - 振幅は帯域内の「パワー平均」|H|² を平均する。遅延を含む測定では帯域内で位相が
       回転するため、複素平均すると振幅が打ち消されて崩れる（従来の実装の欠陥）。
       パワー平均なら遅延の有無に依存しない。
-    - 位相は帯域内の bin を先頭から局所的にアンラップし、その算術平均を取って
-      −180..180 に折り返す。円平均だけでは帯域内で 360°〜720° 回ったときに位相が
-      180° 反転するため（D-5）。返る位相は −180..180 の範囲になる
-      （連続的なアンラップ位相ではないので、利用側で必要なら改めてアンラップすること）。
+    - 位相は「局所位相傾きデローテーション＋コヒーレンス重み付き円平均」で求める。
+      1) 帯域内の有効 bin から遅延補償済み複素数 h, phaseRad, coh, 重み pw を収集
+      2) 有効 bin が 2 個以上なら隣接ペアから局所傾き slopeRadPerBin を推定
+         （useCohWeight 時は coh>=0.4 のペア優先、なければ全有効ペア）
+      3) 重み付き平均 bin 位置 kMean を計算
+      4) 各 bin をデローテーション psi = phaseRad - slopeRadPerBin * (k - kMean) し、
+         コヒーレンス重み付き円平均 meanRad = atan2(sum(pw*sin), sum(pw*cos)) を求め、
+         remainder(meanRad*180/pi, 360) を phaseDeg とする。
+      単純な円平均では帯域内に 360°〜720° の線形回転がある場合に 180° 反転するため（D-5）。
+
+    - コヒーレンスは measPowerDb（出力パワー G_yy）重み付き平均に変更。
+      measPowerDb が未設定・サイズ不一致のテスト用フレームでは単純平均へフォールバック。
 
     Ref パワーがピークより floorDbBelowPeak 以上低い bin は H1 が不定のため除外する
     （計算値は呼び出し元が保持し、表示/提案にのみ使う。仕様 3.1）。
@@ -70,6 +78,7 @@ struct GridPoint
         refPeakDb = std::max (refPeakDb, level);
 
     const auto w = (int) points.size();
+    const bool useCohWeight = frame.hasReliableCoherence();
 
     for (int px = 0; px < w; ++px)
     {
@@ -87,14 +96,19 @@ struct GridPoint
         if (kHi < kLo)
             kLo = kHi = juce::jlimit (1, nBins - 1, (int) std::lround (fc / binWidth));
 
-        double sumPower = 0.0;       // Σ|H|²
-        double sumPhaseWeighted = 0.0; // コヒーレンス重み付き局所アンラップ位相
-        double sumPhaseWeight = 0.0;
-        double previousPhase = 0.0;
-        bool havePreviousPhase = false;
-        double sumCoherence = 0.0;
-        int count = 0;
-        const bool useCohWeight = frame.hasReliableCoherence();
+        // 有効 bin のデータを収集
+        struct ValidBin
+        {
+            int k;
+            std::complex<double> h;
+            double phaseRad;
+            double coh;
+            double pw;
+        };
+        std::vector<ValidBin> validBins;
+        validBins.reserve ((size_t) (kHi - kLo + 1));
+
+        double sumPower = 0.0;
 
         for (int k = kLo; k <= kHi; ++k)
         {
@@ -108,50 +122,125 @@ struct GridPoint
                 h *= std::polar (1.0, 2.0 * juce::MathConstants<double>::pi * (double) k
                                           * delayCompensationSamples / (double) frame.fftSize);
 
-            const auto phaseDeg = std::arg (h) * 180.0 / juce::MathConstants<double>::pi;
+            const auto phaseRad = std::arg (h);
             const auto coh = (double) frame.coherence[(size_t) k];
-
-            // 帯域内の前の信頼できる bin から局所的にアンラップする。
-            // 低コヒーレンス bin（ディップ等）のランダムな位相跳びでアンラップ基準が
-            // 引きずられないよう、基準位相は coh >= 0.4 の bin でのみ更新し、重みも coh² とする
-            auto unwrapped = phaseDeg;
-
-            if (havePreviousPhase)
-            {
-                while (unwrapped - previousPhase > 180.0)
-                    unwrapped -= 360.0;
-
-                while (unwrapped - previousPhase < -180.0)
-                    unwrapped += 360.0;
-            }
-
-            if (! useCohWeight || coh >= 0.4 || ! havePreviousPhase)
-            {
-                previousPhase = unwrapped;
-                havePreviousPhase = true;
-            }
-
             const auto pw = useCohWeight ? std::max (1.0e-3, coh * coh) : 1.0;
+
+            validBins.push_back ({ k, h, phaseRad, coh, pw });
             sumPower += std::norm (h);
-            sumPhaseWeighted += unwrapped * pw;
-            sumPhaseWeight += pw;
-            sumCoherence += coh;
-            ++count;
         }
 
+        const int count = (int) validBins.size();
         auto& point = points[(size_t) px];
         point.freq = fc;
         point.count = count;
-        point.coherence = count > 0 ? (float) (sumCoherence / (double) count) : 0.0f;
+
+        // コヒーレンス計算: measPowerDb 重み付き平均（フォールバック付き）
+        if (count > 0 && frame.measPowerDb.size() == frame.magnitudeDb.size())
+        {
+            double maxMeasDb = -300.0;
+            for (const auto& vb : validBins)
+                maxMeasDb = std::max (maxMeasDb, (double) frame.measPowerDb[(size_t) vb.k]);
+
+            double sumWMeas = 0.0;
+            double sumWMeasCoh = 0.0;
+            for (const auto& vb : validBins)
+            {
+                const double measDb = (double) frame.measPowerDb[(size_t) vb.k];
+                const double diffDb = juce::jlimit (-120.0, 0.0, measDb - maxMeasDb);
+                const double wMeas = std::pow (10.0, diffDb / 10.0);
+                sumWMeas += wMeas;
+                sumWMeasCoh += wMeas * vb.coh;
+            }
+
+            if (std::isfinite (maxMeasDb) && sumWMeas > 1.0e-30)
+                point.coherence = (float) (sumWMeasCoh / sumWMeas);
+            else
+                point.coherence = (float) (std::accumulate (validBins.begin(), validBins.end(), 0.0,
+                                                            [](double s, const ValidBin& vb) { return s + vb.coh; }) / count);
+        }
+        else if (count > 0)
+        {
+            // フォールバック: 単純平均
+            double sumCoherence = 0.0;
+            for (const auto& vb : validBins)
+                sumCoherence += vb.coh;
+            point.coherence = (float) (sumCoherence / count);
+        }
+        else
+        {
+            point.coherence = 0.0f;
+        }
 
         if (count > 0)
         {
             // 振幅: パワー平均（遅延に依存しない）
             point.magnitudeDb = (float) (10.0 * std::log10 (std::max (sumPower / (double) count, 1.0e-30)));
 
-            // 位相: コヒーレンス重み付き局所アンラップ位相の算術平均を [-180, 180] に折り返す
-            const auto meanPhaseDeg = std::remainder (sumPhaseWeighted / std::max (1.0e-12, sumPhaseWeight), 360.0);
-            point.phaseDeg = (float) meanPhaseDeg;
+            // 位相: 局所位相傾きデローテーション＋コヒーレンス重み付き円平均
+            double slopeRadPerBin = 0.0;
+
+            if (count >= 2)
+            {
+                // 隣接有効 bin ペアから局所傾きを推定
+                std::complex<double> slopeSum (0.0, 0.0);
+                int pairCount = 0;
+
+                // まず coh >= 0.4 のペアを試す
+                for (size_t i = 1; i < validBins.size(); ++i)
+                {
+                    const auto& prev = validBins[i - 1];
+                    const auto& curr = validBins[i];
+                    if (useCohWeight && (prev.coh < 0.4 || curr.coh < 0.4))
+                        continue;
+
+                    const double dphi = std::arg (curr.h * std::conj (prev.h));
+                    const double slope = dphi / (double) (curr.k - prev.k);
+                    const double wPair = useCohWeight ? std::sqrt (prev.pw * curr.pw) : 1.0;
+                    slopeSum += std::polar (wPair, slope);
+                    ++pairCount;
+                }
+
+                // ペアが 1 組もなければ全有効ペアを使う
+                if (pairCount == 0)
+                {
+                    for (size_t i = 1; i < validBins.size(); ++i)
+                    {
+                        const auto& prev = validBins[i - 1];
+                        const auto& curr = validBins[i];
+                        const double dphi = std::arg (curr.h * std::conj (prev.h));
+                        const double slope = dphi / (double) (curr.k - prev.k);
+                        const double wPair = useCohWeight ? std::sqrt (prev.pw * curr.pw) : 1.0;
+                        slopeSum += std::polar (wPair, slope);
+                        ++pairCount;
+                    }
+                }
+
+                if (pairCount > 0)
+                    slopeRadPerBin = std::arg (slopeSum);
+            }
+
+            // 重み付き平均 bin 位置 kMean
+            double sumPw = 0.0;
+            double sumPwK = 0.0;
+            for (const auto& vb : validBins)
+            {
+                sumPw += vb.pw;
+                sumPwK += vb.pw * (double) vb.k;
+            }
+            const double kMean = sumPw > 0.0 ? sumPwK / sumPw : 0.0;
+
+            // デローテーション＋円平均
+            double sumSin = 0.0;
+            double sumCos = 0.0;
+            for (const auto& vb : validBins)
+            {
+                const double psi = vb.phaseRad - slopeRadPerBin * ((double) vb.k - kMean);
+                sumSin += vb.pw * std::sin (psi);
+                sumCos += vb.pw * std::cos (psi);
+            }
+            const double meanRad = std::atan2 (sumSin, sumCos);
+            point.phaseDeg = (float) std::remainder (meanRad * 180.0 / juce::MathConstants<double>::pi, 360.0);
 
             point.h = std::polar (std::pow (10.0, point.magnitudeDb / 20.0),
                                   point.phaseDeg * juce::MathConstants<double>::pi / 180.0);

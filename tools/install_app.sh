@@ -20,7 +20,7 @@ if [[ "${1:-}" != "--no-test" ]]; then
 fi
 
 if pgrep -x EasyEQAssistant >/dev/null; then
-    echo "起動中の Easy EQ assistant を終了します"
+    echo "起動中の Easy EQ Assistant を終了します"
     osascript -e 'tell application id "com.ryuto.easyeqassistant" to quit' 2>/dev/null || true
     for _ in {1..20}; do pgrep -x EasyEQAssistant >/dev/null || break; sleep 0.25; done
     pkill -x EasyEQAssistant 2>/dev/null || true

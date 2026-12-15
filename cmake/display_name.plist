@@ -6,8 +6,8 @@
 	     CFBundleExecutable に空白が入ると TCC の帰属処理が壊れ、
 	     マイク許可のダイアログが出ず自動拒否されるため -->
 	<key>CFBundleDisplayName</key>
-	<string>Easy EQ assistant</string>
+	<string>Easy EQ Assistant</string>
 	<key>CFBundleName</key>
-	<string>Easy EQ assistant</string>
+	<string>Easy EQ Assistant</string>
 </dict>
 </plist>

@@ -27,7 +27,7 @@ model: opencode/deepseek-v4.1-flash-free
 
 3. **テストと確認**:
    - 変更後は必ず指示書に記載されたビルド・テストコマンドを実行し、結果を確認する。
-   - このリポジトリ（Easy EQ assistant）のテストコマンド例:
+   - このリポジトリ（Easy EQ Assistant）のテストコマンド例:
      `cmake --build build --target EasyEQTests && ctest --test-dir build --output-on-failure`
 
 4. **詰まったときの扱い**:

@@ -1,4 +1,4 @@
-# Easy EQ assistant 実装計画書（2026-12-03 実測調査・Issue #161〜#164 対応）
+# Easy EQ Assistant 実装計画書（2026-12-03 実測調査・Issue #161〜#164 対応）
 
 - **作成日**: 2026-12-03
 - **基準ビルド**: `v0.3.0 commit 80fcd2f1+dirty`（built 2026-12-03 08:07）

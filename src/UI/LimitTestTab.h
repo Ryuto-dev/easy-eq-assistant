@@ -110,6 +110,13 @@ private:
     bool hasSuggestion = false;
     std::shared_ptr<const eeq::dsp::SpectrumFrame> lastCoherenceFrame;
 
+    // #187-2: テスト前の励起ソースを退避・復元する
+    eeq::audio::AudioEngine::ExcitationSource savedExcitationSource = eeq::audio::AudioEngine::ExcitationSource::pinkNoise;
+
+    // #187-2: ステップテスト中の低域コヒーレンス監視用ローカルアキュムレータ
+    eeq::dsp::TransferFunctionAccumulator limitCoherenceAcc;
+    std::vector<float> limitCoherenceRefBuf, limitCoherenceMeasBuf;
+
     // テスト前の出力上限（issue #29: テスト終了後に通常測定へ戻す）
     bool ceilingOverridden = false;
     // 停止後、フェードアウトが完全に終わってから天井を戻すまで待つ（S-1: 停止時の大音量サージ防止）

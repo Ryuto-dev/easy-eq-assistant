@@ -1,10 +1,10 @@
-# Easy EQ assistant 仕様書
+# Easy EQ Assistant 仕様書
 
 Nov 25, 2026 · @Ryuto
 
 ## 1. 概要・目的・スコープ
 
-Easy EQ assistant は、PA・音響機器の調整に使う伝達関数測定ソフトで、Windows / Mac の両方で動く自分用のデスクトップアプリとして作る。
+Easy EQ Assistant は、PA・音響機器の調整に使う伝達関数測定ソフトで、Windows / Mac の両方で動く自分用のデスクトップアプリとして作る。
 
 **目的**
 

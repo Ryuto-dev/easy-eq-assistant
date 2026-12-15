@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace eeq::core
@@ -73,7 +74,7 @@ struct ReverbRecord
     double sampleRate = 0.0;
     eeq::dsp::ReverbResult result; // 帯域ごとの値（0 = 測れなかった、hasClarity = 明瞭度が有効）＋最後に広帯域
 
-    /** 解析結果から記録を作る（曲線を間引き、最長 6 秒に切る） */
+    /** 解析結果から記録を作る（曲線を間引き、最長 10 秒に切る） */
     static ReverbRecord fromResult (const eeq::dsp::ReverbResult& result, const juce::String& micPoint,
                                     double sampleRate, juce::Time when);
 };
@@ -112,6 +113,17 @@ struct Session
     void notePhaseFrame (const eeq::dsp::SpectrumFrame& frame);
 };
 
+// EQ案タブのターゲット曲線設定（issue #177-2 / P2-4）。会場ごとに保存し、
+// プロジェクトを読み直しても EQTab と双方向に同期する
+struct TargetCurveConfig
+{
+    int type = 0; // 0: flat, 1: tilt, 2: csv
+    double tiltDbPerOct = -1.0;
+    double minFreqHz = 40.0;
+    double maxFreqHz = 16000.0;
+    std::vector<std::pair<double, double>> csvPoints;
+};
+
 // 会場（仕様 6.4）。会場 → 測定セッション → スナップショットの階層で1つの .eea に保存する
 struct Venue
 {
@@ -125,6 +137,8 @@ struct Venue
 
     // 部屋の大きさ（m。0 = 未入力）。幅 = x、奥行き = y、高さ = z（MicPoint の座標の決め方）
     double roomWidthM = 0.0, roomDepthM = 0.0, roomHeightM = 0.0;
+
+    TargetCurveConfig targetCurve; // EQ案タブのターゲット曲線設定（issue #177-2）
 
     std::vector<SpeakerSystemInfo> systems;
     std::vector<MicPoint> micPoints;

@@ -129,7 +129,7 @@ juce::String writeSnapshotRewText (const eeq::dsp::SpectrumFrame& frame, const j
     if (! writer.isOpen())
         return juce::String (u8"ファイルに書き込めませんでした: ") + file.getFullPathName();
 
-    writer.writeLine ("* Easy EQ assistant\n");
+    writer.writeLine ("* Easy EQ Assistant\n");
     writer.writeLine ("* " + curveName.toStdString() + "\n");
     writer.writeLine ("* Frequency (Hz)\tLevel (dB)\tPhase (deg)\n\n");
 
@@ -262,7 +262,7 @@ juce::String writeEQProposalText (const std::vector<eeq::dsp::peq::Band>& bands,
     if (! writer.isOpen())
         return juce::String (u8"ファイルに書き込めませんでした: ") + file.getFullPathName();
 
-    writer.writeLine (juce::String (u8"Easy EQ assistant - 補正EQ案\n").toStdString());
+    writer.writeLine (juce::String (u8"Easy EQ Assistant - 補正EQ案\n").toStdString());
     writer.writeLine (juce::String (u8"（参考値。ミキサーへの手入力用の控えです）\n\n").toStdString());
 
     int index = 1;

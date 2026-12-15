@@ -54,12 +54,15 @@ void recordPolarity (UiContext& ctx, const juce::String& systemName, bool invert
     system.tuningUpdated = juce::Time::getCurrentTime();
 }
 
-void recordEq (UiContext& ctx, const juce::String& systemName, const std::vector<eeq::dsp::peq::Band>& bands)
+void recordEq (UiContext& ctx, const juce::String& systemName, const std::vector<eeq::dsp::peq::Band>& bands,
+               const juce::String& sourceNote)
 {
     auto& system = systemNamed (ctx, systemName);
     system.eqSet = true;
     system.eqBands = bands;
     system.entered = false;
+    if (sourceNote.isNotEmpty())
+        system.tuningNote = sourceNote; // 由来メモ（どの測定・提案から入れた値か）を残す（P3-3）
     system.tuningUpdated = juce::Time::getCurrentTime();
     eeq::log::write ("apply sheet: " + juce::String ((int) bands.size()) + " EQ bands recorded for \"" + system.name + "\"");
 }
@@ -223,8 +226,10 @@ void ApplySummaryPanel::paint (juce::Graphics& g)
 class ApplySheetPage::SystemCard : public juce::Component
 {
 public:
-    SystemCard (UiContext& c, size_t idx, std::function<void()> changed, std::function<void(size_t)> deleteRequested)
-        : ctx (c), index (idx), onChanged (std::move (changed)), onDeleteRequested (std::move (deleteRequested))
+    SystemCard (UiContext& c, size_t idx, std::function<void()> changed, std::function<void(size_t)> deleteRequested,
+                std::function<void()> goToMeasure)
+        : ctx (c), index (idx), onChanged (std::move (changed)), onDeleteRequested (std::move (deleteRequested)),
+          onGoToMeasure (std::move (goToMeasure))
     {
         auto& system = sys();
 
@@ -315,6 +320,10 @@ public:
                         : (std::uint64_t) 1 << juce::jlimit (0, 63, juce::jmax (0, ctx.engine.getOutputChannel())));
 
             notify();
+
+            // 「この系統を測る」→ 測定画面へ（P3-4。結線は ApplySheetPage::onGoToMeasure）
+            if (onGoToMeasure)
+                onGoToMeasure();
         };
         addAndMakeVisible (selectButton);
 
@@ -545,6 +554,7 @@ private:
     size_t index;
     std::function<void()> onChanged;
     std::function<void(size_t)> onDeleteRequested;
+    std::function<void()> onGoToMeasure;
     juce::TextEditor nameEditor, delayEditor, noteEditor;
     juce::ComboBox polarityCombo, outputChannelCombo;
     juce::ToggleButton enteredToggle;
@@ -681,6 +691,11 @@ void ApplySheetPage::rebuildCards()
                     ctx.state.snapshotVersion.fetch_add (1);
                     rebuildCards();
                 }
+            },
+            [this]
+            {
+                if (onGoToMeasure)
+                    onGoToMeasure();
             });
         content.addAndMakeVisible (*card);
         cards.push_back (std::move (card));

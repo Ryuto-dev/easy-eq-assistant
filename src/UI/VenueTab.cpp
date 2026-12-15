@@ -2,12 +2,9 @@
 
 #include "../Core/Log.h"
 #include "../Core/Exporters.h"
-#include "../Core/RoomReport.h"
 #include "Buttons.h"
 #include "Strings.h"
 #include "Theme.h"
-
-#include <BuildInfo.h>
 
 namespace eeq::ui
 {
@@ -299,16 +296,6 @@ VenueTab::VenueTab (UiContext& context)
     };
     addAndMakeVisible (reportButton);
 
-    // 旧 HTML レポートボタンは同じダイアログを開く（ラベル統一・ブラウザ自動起動なし）
-    styleButton (reportHtmlButton);
-    reportHtmlButton.setButtonText (u8"レポート作成 (PDF/PNG)…");
-    reportHtmlButton.onClick = [this]
-    {
-        if (onReportDialogRequested)
-            onReportDialogRequested();
-    };
-    addAndMakeVisible (reportHtmlButton);
-
     // Issue #148: プロジェクトクリア確認
     styleButton (clearProjectButton);
     clearProjectButton.setButtonText (strings::clearProjectButton);
@@ -552,124 +539,9 @@ void VenueTab::loadProjectConfirmed()
             safeThis->ctx.state.snapshotVersion.fetch_add (1);
             safeThis->refreshVenueList();
             safeThis->loadSelectedVenueFields();
+            if (safeThis->onProjectLoaded)
+                safeThis->onProjectLoaded();
         });
-}
-
-void VenueTab::exportReportPng()
-{
-    // 会場情報・カーブ・遅延値・補正EQ案を1枚にまとめたPNGレポート（仕様 6.2 / 6.4、書き出しは任意）
-    saveFieldsToVenue();
-    const auto& venue = ctx.project.currentVenue();
-
-    const int width = 900, height = 640;
-    juce::Image image (juce::Image::ARGB, width, height, true);
-    juce::Graphics g (image);
-
-    g.fillAll (juce::Colours::white);
-    g.setColour (juce::Colours::black);
-
-    int y = 30;
-    g.setFont (juce::Font (juce::FontOptions (22.0f, juce::Font::bold)));
-    g.drawText (venue.name, 30, y, width - 60, 30, juce::Justification::centredLeft);
-    y += 34;
-
-    g.setFont (juce::Font (juce::FontOptions (13.0f)));
-    g.drawText (venue.date.toString (true, true, false, true), 30, y, width - 60, 18, juce::Justification::centredLeft);
-    y += 24;
-    g.drawText (juce::String (u8"気温: ") + juce::String (venue.temperatureC, 1)
-                    + juce::String (u8"℃  湿度: ") + juce::String (juce::roundToInt (venue.humidityPercent)) + "%",
-                30, y, width - 60, 18, juce::Justification::centredLeft);
-    y += 24;
-
-    juce::String systemsText;
-
-    for (const auto& system : venue.systems)
-        systemsText += (systemsText.isEmpty() ? "" : ", ") + system.name + " (ch" + juce::String (system.outputChannel + 1) + ")";
-
-    g.drawText (juce::String (u8"スピーカー構成: ") + (systemsText.isEmpty() ? u8"未登録" : systemsText),
-                30, y, width - 60, 18, juce::Justification::centredLeft);
-    y += 24;
-    g.drawText (juce::String (u8"サブのクロスオーバー: ")
-                    + (venue.subCrossoverHz > 0.0 ? juce::String (juce::roundToInt (venue.subCrossoverHz)) + " Hz" : juce::String (u8"未入力")),
-                30, y, width - 60, 18, juce::Justification::centredLeft);
-    y += 26;
-
-    if (venue.notes.isNotEmpty())
-    {
-        g.drawText (juce::String (u8"メモ: "), 30, y, width - 60, 16, juce::Justification::centredLeft);
-        y += 18;
-        g.drawMultiLineText (venue.notes, 40, y + 12, width - 80);
-        y += 60;
-    }
-
-    // 補正EQ案（仕様 6.4）
-    g.setFont (juce::Font (juce::FontOptions (15.0f, juce::Font::bold)));
-    g.drawText (juce::String (u8"補正EQ案"), 30, y, width - 60, 20, juce::Justification::centredLeft);
-    y += 24;
-    g.setFont (juce::Font (juce::FontOptions (12.0f)));
-
-    int index = 1;
-
-    for (const auto& band : ctx.state.proposedBands)
-    {
-        g.drawText (juce::String (index) + ": " + juce::String (band.frequency, 1) + " Hz  "
-                        + (band.gainDb > 0 ? "+" : "") + juce::String (band.gainDb, 2) + " dB  Q "
-                        + juce::String (band.q, 2),
-                    40, y, width - 80, 16, juce::Justification::centredLeft);
-        y += 18;
-        ++index;
-    }
-
-    if (ctx.state.proposedBands.empty())
-        g.drawText (juce::String (u8"（帯域なし）"), 40, y, width - 80, 16, juce::Justification::centredLeft);
-
-    auto chooser = std::make_shared<juce::FileChooser> ("report.png",
-                                                        juce::File::getSpecialLocation (juce::File::userDocumentsDirectory),
-                                                        "*.png");
-    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [chooser, image] (const juce::FileChooser& fc)
-        {
-            const auto file = fc.getResult();
-
-            if (file == juce::File())
-                return;
-
-            const auto error = eeq::core::exporters::writePng (image, file);
-
-            if (error.isNotEmpty())
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
-                                                        strings::snapshotExportTitle, error, strings::okButton,
-                                                        nullptr, nullptr);
-        });
-}
-
-void VenueTab::exportRoomReport()
-{
-    // 旧実装: HTML 書き出し＋ブラウザ自動起動。
-    // T016: この関数は onReportDialogRequested コールバック経由で新しい ReportDialog を開くように置換されたため、
-    // 互換性のために残すが、ブラウザ自動起動 (launchInDefaultBrowser) は行わない。
-    // 将来的にはこの関数自体を削除し、ReportExporter::exportReport (HTML) を直接呼ぶ形に統一する。
-    saveFieldsToVenue();
-    const auto& venue = ctx.project.currentVenue();
-    const auto data = eeq::core::report::collect (venue, eeq::buildinfo::version, eeq::buildinfo::commit);
-    const auto dir = eeq::core::report::reportDirectory (eeq::core::report::defaultReportBase(),
-                                                         venue.name, juce::Time::getCurrentTime());
-    const auto error = eeq::core::report::writeReport (data, dir);
-
-    if (error.isNotEmpty())
-    {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
-                                                juce::String (u8"レポートを書き出せませんでした"), error,
-                                                strings::okButton, nullptr, nullptr);
-        return;
-    }
-
-    const auto html = dir.getChildFile ("summary.html");
-    statusLabel.setText (juce::String (u8"レポート: ") + dir.getFullPathName(), juce::dontSendNotification);
-    eeq::log::write ("room report written: " + dir.getFullPathName());
-
-    // ブラウザ自動起動は行わない（T016: 仕様 §6.2 ブラウザ非依存）
-    // html.revealToUser(); // 必要ならフォルダ表示のみ行う
 }
 
 int VenueTab::getNumRows()
@@ -819,7 +691,6 @@ void VenueTab::resized()
     // レポートボタンは独立行にする（同じ行だと右カラム幅に収まらず潰れる）
     reportButton.setBounds (right.removeFromTop (26).removeFromLeft (juce::jmin (180, right.getWidth())));
     right.removeFromTop (4);
-    reportHtmlButton.setBounds (right.removeFromTop (26).removeFromLeft (juce::jmin (180, right.getWidth())));
     statusLabel.setBounds (right.removeFromTop (18));
 }
 

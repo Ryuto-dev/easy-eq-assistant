@@ -46,6 +46,8 @@ ReverbTab::ReverbTab (UiContext& context, SweepSession& session) : ctx (context)
     lengthCombo.addItem (u8"20 秒", 20);
     lengthCombo.setSelectedId (10, juce::dontSendNotification);
     styleCombo (lengthCombo);
+    // スイープ長を変えたら、取り込み容量に収まる残響テールを選び直す（issue #177-4）
+    lengthCombo.onChange = [this] { updateTailOptionsForCapacity(); };
     addAndMakeVisible (lengthCombo);
 
     // 残響テールの待ち時間（W7-3）。大ホール（RT60 > 2 s）でも雑音区間に残響が残らないようにする
@@ -56,9 +58,13 @@ ReverbTab::ReverbTab (UiContext& context, SweepSession& session) : ctx (context)
     tailCombo.addItem (u8"2 s（標準）", 2);
     tailCombo.addItem (u8"4 s（中ホール）", 4);
     tailCombo.addItem (u8"6 s（大ホール）", 6);
+    tailCombo.addItem (u8"8 s（超大ホール）", 8);
+    tailCombo.addItem (u8"10 s（残響室・大聖堂）", 10);
     {
         const auto current = juce::roundToInt (sweep.tailSeconds);
-        tailCombo.setSelectedId (current >= 5 ? 6 : (current >= 3 ? 4 : 2), juce::dontSendNotification);
+        tailCombo.setSelectedId (current >= 9 ? 10 : current >= 7 ? 8 : current >= 5 ? 6
+                                                                                    : (current >= 3 ? 4 : 2),
+                                 juce::dontSendNotification);
     }
     styleCombo (tailCombo);
     tailCombo.onChange = [this]
@@ -92,6 +98,9 @@ ReverbTab::ReverbTab (UiContext& context, SweepSession& session) : ctx (context)
     styleCombo (pointCombo);
     addAndMakeVisible (pointCombo);
     refreshMicPoints();
+
+    // 起動時に既にサンプルレートが分かっているなら、選べるテール長をそろえる（issue #177-4）
+    updateTailOptionsForCapacity();
 }
 
 void ReverbTab::refreshMicPoints()
@@ -112,6 +121,64 @@ void ReverbTab::refreshMicPoints()
 
     if (selected.isNotEmpty())
         pointCombo.setText (selected, juce::dontSendNotification);
+}
+
+// 取り込み容量（MeasurementEngine::captureCapacity）には、スイープ本体 + 0.3 s のプリロール +
+// 残響テールが一緒に入らなければならない（SweepSession::beginAnalysis）。現在のサンプルレートと
+// スイープ長で収まらないテール長の項目は無効にし、選択中が上限を超えているときは有効な最大項目へ
+// 自動でクランプして理由をツールチップとステータスに出す（issue #177-4）
+void ReverbTab::updateTailOptionsForCapacity()
+{
+    const auto rate = ctx.engine.getCurrentSampleRate();
+
+    if (! (rate > 0.0))
+        return; // デバイスの起動前。制約が不明なうちは全項目を選べるままにする
+
+    const auto capacitySeconds = (double) eeq::dsp::MeasurementEngine::captureCapacity / rate;
+    const auto sweepSeconds = (double) lengthCombo.getSelectedId();
+    const auto availableTailSec = capacitySeconds - sweepSeconds - 0.3;
+
+    int largestAvailableId = 0;
+    for (const int id : { 2, 4, 6, 8, 10 })
+    {
+        const auto available = (double) id <= availableTailSec;
+        tailCombo.setItemEnabled (id, available);
+
+        if (available)
+            largestAvailableId = id;
+    }
+
+    if (largestAvailableId == 0)
+    {
+        // スイープ自体が容量を超えている。選択は動かさず理由だけ出す
+        tailCapacityNote = juce::String (u8"スイープが長く、残響テールを確保できる容量がありません");
+        tailCombo.setTooltip (tailCapacityNote);
+        return;
+    }
+
+    if (! tailCombo.isItemEnabled (tailCombo.getSelectedId()))
+    {
+        // 選択中のテール長が容量に収まらないので、有効な最大項目へクランプする。
+        // 通知付きで変えるので tailCombo.onChange が SweepSession へも反映する
+        tailCombo.setSelectedId (largestAvailableId, juce::sendNotification);
+        tailCapacityNote = juce::String (u8"残響テールは ") + juce::String (largestAvailableId)
+                         + juce::String (u8" s まで（サンプルレート ") + juce::String (rate / 1000.0, 1)
+                         + juce::String (u8" kHz ではスイープ＋テールが取り込み容量に収まりません）");
+    }
+    else if (largestAvailableId < 10)
+    {
+        tailCapacityNote = juce::String (u8"残響テールは ") + juce::String (largestAvailableId)
+                         + juce::String (u8" s まで（取り込み容量 ") + juce::String (capacitySeconds, 1)
+                         + juce::String (u8" 秒）");
+    }
+    else
+    {
+        tailCapacityNote = {};
+    }
+
+    tailCombo.setTooltip (juce::String (u8"スイープが鳴り終わってから待つ残響の長さ。取り込み容量（約 ")
+                              + juce::String (capacitySeconds, 1)
+                              + juce::String (u8" 秒）からスイープと 0.3 秒のプリロールを引いた長さまで選択できます"));
 }
 
 void ReverbTab::saveRecordIfNew()
@@ -147,6 +214,13 @@ void ReverbTab::timerTick()
 
     refreshMicPoints();
 
+    // サンプルレートが変わったら、取り込み容量に収まるテール長を見直す（issue #177-4）
+    if (const auto rate = ctx.engine.getCurrentSampleRate(); std::abs (rate - seenTailSampleRate) > 0.5)
+    {
+        seenTailSampleRate = rate;
+        updateTailOptionsForCapacity();
+    }
+
     const auto recordsBefore = (int) ctx.project.currentVenue().reverbRecords.size();
     saveRecordIfNew();
     const auto justSaved = (int) ctx.project.currentVenue().reverbRecords.size() > recordsBefore;
@@ -167,6 +241,9 @@ void ReverbTab::timerTick()
     if (justSaved)
         status = strings::reverbDone + sweep.getResultTime().formatted ("%H:%M:%S")
                  + juce::String (u8"　→ 部屋レポートに記録: ") + pointCombo.getText();
+
+    if (tailCapacityNote.isNotEmpty())
+        status += juce::String (u8"　※ ") + tailCapacityNote;
 
     if (statusLabel.getText() != status)
         statusLabel.setText (status, juce::dontSendNotification);

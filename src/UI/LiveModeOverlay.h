@@ -68,6 +68,16 @@ public:
     void beginLiveMode();
     void endLiveMode();
 
+    /** SPL 履歴スナップショット（レポート用サマリーへ受け渡し） */
+    struct LiveSplHistorySnapshot
+    {
+        std::vector<float> historySpl;
+        float maxSplDb = -200.0f;
+        int warningCount = 0;
+        int limitExceedCount = 0;
+    };
+    [[nodiscard]] LiveSplHistorySnapshot getSplHistorySnapshot() const;
+
     /** 長押しで戻る操作が確定したときに呼ばれる（MainComponentがオーバーレイを閉じる） */
     std::function<void()> onHideRequested;
 
@@ -163,6 +173,10 @@ private:
 
     // 直近60分のSPL推移（1秒間隔）
     std::deque<float> historySpl;
+    // SPL 履歴統計（レポート用）
+    float liveMaxSplDb = -200.0f;
+    int liveWarningCount = 0;
+    int liveLimitExceedCount = 0;
     juce::Time lastLogTime;
     juce::Time lastWaterfallPush;
     std::unique_ptr<eeq::core::KeepAwake> keepAwake;

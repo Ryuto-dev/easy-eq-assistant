@@ -441,6 +441,46 @@ TEST (DelayService, ValidateLoopbackDetailedRejectsDiffuseRoomAndReportsMetrics)
     EXPECT_LT (okDetail.bandRangeDb, 6.0f);
 }
 
+// #184-1: 無音判定は時間領域の実効レベル（measRmsDb）を優先する。
+// FFT スケールの measPowerDb が -40 dB でも、真の入力レベルが -80 dBFS なら無音として不合格
+TEST (DelayService, SilenceCheckPrefersTimeDomainRmsOverFftScalePower)
+{
+    auto silentInput = makeLoopbackFrame (0.95f, 2.0f, -40.0f); // FFT スケールのパワーは -40 dB
+    silentInput.hasMeasRmsDb = true;
+    silentInput.measRmsDb = -80.0f; // 時間領域の真の実効入力レベルは無音
+
+    const auto detail = eeq::core::DelayService::validateLoopbackFrameDetailed (silentInput, 8);
+
+    EXPECT_FALSE (detail.error.isEmpty());
+    EXPECT_TRUE (detail.error.contains (juce::String (u8"信号がありません")))
+        << detail.error.toRawUTF8();
+    EXPECT_FLOAT_EQ (detail.bestMeasPowerDb, -80.0f);
+
+    // hasMeasRmsDb が立っていない旧形式のフレームは従来どおり measPowerDb へフォールバックする
+    auto legacyFrame = makeLoopbackFrame (0.95f, 2.0f, -40.0f);
+    EXPECT_FALSE (legacyFrame.hasMeasRmsDb);
+
+    const auto legacyDetail = eeq::core::DelayService::validateLoopbackFrameDetailed (legacyFrame, 8);
+    EXPECT_TRUE (legacyDetail.error.isEmpty());
+    EXPECT_FLOAT_EQ (legacyDetail.bestMeasPowerDb, -40.0f);
+}
+
+// #184-2: 低コヒーレンス時のエラー文言は「通常測定を止めてから」のような誤断定ではなく、
+// 実際の原因切り分け候補（ケーブル接続・入力ch・周囲音・クロック差・S/N）を案内する
+TEST (DelayService, LowCoherenceLoopbackErrorGuidesCauseIsolation)
+{
+    const auto room = makeLoopbackFrame (0.60f, 5.0f, -20.0f);
+    const auto detail = eeq::core::DelayService::validateLoopbackFrameDetailed (room, 8);
+
+    EXPECT_FALSE (detail.error.isEmpty());
+    EXPECT_FALSE (detail.error.contains (juce::String (u8"通常測定を止めて")))
+        << detail.error.toRawUTF8();
+    EXPECT_TRUE (detail.error.contains (juce::String (u8"ケーブル"))) << detail.error.toRawUTF8();
+    EXPECT_TRUE (detail.error.contains (juce::String (u8"入力ch"))) << detail.error.toRawUTF8();
+    EXPECT_TRUE (detail.error.contains (juce::String (u8"周囲音"))) << detail.error.toRawUTF8();
+    EXPECT_TRUE (detail.error.contains (juce::String (u8"クロック"))) << detail.error.toRawUTF8();
+}
+
 // H-1: 内部参照でループバック補正が無いとき、OS 申告値（バッファ込みの安全側値）を
 // 差し引いて距離を過小／負にしない。距離は確定せず、注意フラグを立てる。
 TEST (DelayService, DecomposeInternalRefWithoutLoopbackFlagsUncertainInsteadOfNegativeDistance)

@@ -1,8 +1,8 @@
-# Easy EQ assistant - Issue Analysis & Validity Assessment
+# Easy EQ Assistant - Issue Analysis & Validity Assessment
 
 **作成日**: 2026-12-03  
 **最終ファクトチェック**: 2026-12-03（Wave 0〜4 実装および直近コミット `80fcd2f` 反映後の現行コードベースと直接照合済み）  
-**基準**: ゼロトラスト監査レポート (`.orchestra/reports/T003-zero-trust-audit.md`), 設計仕様書 (`docs/DESIGN_PA_REDESIGN_2026-12.md`), 仕様書 (`Easy EQ assistant 仕様書.md`), Wave 0〜4 報告書 (`.orchestra/reports/T005`〜`T019`, `T020`〜`T025`), 直近コミット (`80fcd2f`)
+**基準**: ゼロトラスト監査レポート (`.orchestra/reports/T003-zero-trust-audit.md`), 設計仕様書 (`docs/DESIGN_PA_REDESIGN_2026-12.md`), 仕様書 (`Easy EQ Assistant 仕様書.md`), Wave 0〜4 報告書 (`.orchestra/reports/T005`〜`T019`, `T020`〜`T025`), 直近コミット (`80fcd2f`)
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 概要・ファクトチェック修正サマリー
 
-本ドキュメントは、Easy EQ assistant プロジェクトにおける**すべての既知の課題**を「不具合修正」と「機能要望・改善」に分類し、現行コードベース（Wave 0〜4 および直近コミット `80fcd2f` 後）と照合したうえで**妥当性・優先度・実装状況**を評価したものである。
+本ドキュメントは、Easy EQ Assistant プロジェクトにおける**すべての既知の課題**を「不具合修正」と「機能要望・改善」に分類し、現行コードベース（Wave 0〜4 および直近コミット `80fcd2f` 後）と照合したうえで**妥当性・優先度・実装状況**を評価したものである。
 
 ### 2026-12-03 ファクトチェックでの主な訂正点
 
@@ -208,7 +208,7 @@
 |---|---|---|
 | ゼロトラスト監査レポート | `.orchestra/reports/T003-zero-trust-audit.md` | 全体（2026-12-01 時点） |
 | 設計仕様書 | `docs/DESIGN_PA_REDESIGN_2026-12.md` | §1-6 |
-| 仕様書 | `Easy EQ assistant 仕様書.md` | §1-7 |
+| 仕様書 | `Easy EQ Assistant 仕様書.md` | §1-7 |
 | Wave 0 PA 安全報告書 | `.orchestra/reports/T006-wave0-pa-safety.md` | S-1〜S-5, S-8 |
 | Wave 1 報告書 | `.orchestra/reports/T009-wave1-theme-shell-setup.md`, `T010a`, `T010b`, `T011`, `T012b` | UI 刷新・結線 |
 | Wave 2 レポート報告書 | `.orchestra/reports/T013-wave2-report-model.md`, `T014`, `T015`, `T016c` | Report v2 PDF/PNG |

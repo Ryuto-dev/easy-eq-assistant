@@ -25,6 +25,10 @@ private:
     void drawDecay (juce::Graphics&, juce::Rectangle<int> area);
     void refreshMicPoints();
     void saveRecordIfNew();
+    /** サンプルレートとスイープ長から、取り込み容量に収まる残響テールだけを選べるようにする
+        （issue #177-4: 8 s / 10 s の追加に合わせて収まらない項目は無効化し、理由をツールチップと
+        ステータスに出す） */
+    void updateTailOptionsForCapacity();
 
     UiContext& ctx;
     SweepSession& sweep;
@@ -41,6 +45,8 @@ private:
     int savedVersion = -1;                       // レポート用に記録済みの結果
     std::uint32_t seenVenueVersion = 0;
     SweepSession::Phase lastPhase = SweepSession::Phase::idle;
+    double seenTailSampleRate = 0.0;   // テール選択の再計算のために見た最後のサンプルレート
+    juce::String tailCapacityNote;     // 取り込み容量の制約の理由（空 = 制約なし。statusLabel に出す）
 };
 
 } // namespace eeq::ui

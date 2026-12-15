@@ -92,10 +92,10 @@ ReverbRecord ReverbRecord::fromResult (const eeq::dsp::ReverbResult& source, con
     record.sampleRate = rate;
     record.result = source;
 
-    // 曲線は 10 ms ごとに間引く（減衰曲線は滑らかなので間引き、包絡は区間の最大を取る）。最長 6 秒
+    // 曲線は 10 ms ごとに間引く（減衰曲線は滑らかなので間引き、包絡は区間の最大を取る）。最長 10 秒
     const auto step = source.stepSeconds > 0.0 ? source.stepSeconds : 0.001;
     const auto factor = juce::jmax (1, juce::roundToInt (0.01 / step));
-    const auto maxPoints = (size_t) std::ceil (6.0 / (step * factor));
+    const auto maxPoints = (size_t) std::ceil (10.0 / (step * factor));
     record.result.stepSeconds = step * factor;
 
     for (auto& band : record.result.bands)
@@ -516,6 +516,27 @@ juce::var ProjectStore::venueToVar (const Venue& venue)
     o->setProperty ("roomDepthM", venue.roomDepthM);
     o->setProperty ("roomHeightM", venue.roomHeightM);
 
+    // ターゲット曲線設定（issue #177-2 / P2-4）
+    {
+        juce::DynamicObject* to = new juce::DynamicObject();
+        to->setProperty ("type", venue.targetCurve.type);
+        to->setProperty ("tiltDbPerOct", venue.targetCurve.tiltDbPerOct);
+        to->setProperty ("minFreqHz", venue.targetCurve.minFreqHz);
+        to->setProperty ("maxFreqHz", venue.targetCurve.maxFreqHz);
+
+        juce::Array<juce::var> csvPoints;
+        for (const auto& point : venue.targetCurve.csvPoints)
+        {
+            juce::DynamicObject* po = new juce::DynamicObject();
+            po->setProperty ("freqHz", point.first);
+            po->setProperty ("db", point.second);
+            csvPoints.add (juce::var (po));
+        }
+        to->setProperty ("csvPoints", csvPoints);
+
+        o->setProperty ("targetCurve", juce::var (to));
+    }
+
     {
         juce::Array<juce::var> systems;
 
@@ -622,6 +643,25 @@ Venue ProjectStore::venueFromVar (const juce::var& v)
         venue.roomWidthM = getPropertyWithDefault (o, "roomWidthM", 0.0);
         venue.roomDepthM = getPropertyWithDefault (o, "roomDepthM", 0.0);
         venue.roomHeightM = getPropertyWithDefault (o, "roomHeightM", 0.0);
+
+        // ターゲット曲線設定（issue #177-2）。無い旧 .eea では既定値のまま安全に読む
+        if (auto* to = o->getProperty ("targetCurve").getDynamicObject())
+        {
+            venue.targetCurve.type = juce::jlimit (0, 2, getPropertyWithDefault (to, "type", 0));
+            venue.targetCurve.tiltDbPerOct = getPropertyWithDefault (to, "tiltDbPerOct", -1.0);
+            venue.targetCurve.minFreqHz = getPropertyWithDefault (to, "minFreqHz", 40.0);
+            venue.targetCurve.maxFreqHz = getPropertyWithDefault (to, "maxFreqHz", 16000.0);
+
+            if (const auto* csvPoints = to->getProperty ("csvPoints").getArray())
+                for (const auto& pointVar : *csvPoints)
+                    if (auto* po = pointVar.getDynamicObject())
+                    {
+                        const auto freqHz = getPropertyWithDefault (po, "freqHz", 0.0);
+                        const auto db = getPropertyWithDefault (po, "db", 0.0);
+                        if (freqHz > 0.0)
+                            venue.targetCurve.csvPoints.push_back ({ freqHz, db });
+                    }
+        }
 
         if (const auto* systems = o->getProperty ("systems").getArray())
             for (const auto& systemVar : *systems)
@@ -850,7 +890,7 @@ juce::String ProjectStore::loadFromFile (const juce::File& file)
     if (auto* root = parsed.getDynamicObject())
     {
         if (root->getProperty ("format").toString() != "eea-project")
-            return juce::String (u8"Easy EQ assistant のプロジェクトファイルではありません");
+            return juce::String (u8"Easy EQ Assistant のプロジェクトファイルではありません");
 
         // 版の移行（A-7）。新しい版のファイルはそのまま読み、知らない項目は保存時に書き戻す
         const auto version = juce::jmax (1, (int) getPropertyWithDefault (root, "version", 1));

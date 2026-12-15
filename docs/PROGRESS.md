@@ -1,4 +1,4 @@
-# 進捗メモ（Easy EQ assistant）
+# 進捗メモ（Easy EQ Assistant）
 
 最終更新: 2026-11-27 / 対象: main @ PR #45 マージ後
 
@@ -16,7 +16,7 @@
 
 > 2026-11-26 追記: 全ソースのコードレビューを実施し、確定バグ30件を修正した（ブランチ `fix/review-2026-11-26`）。未配線だったUI（Delay/IRトグル、リミットテストの停止ボタン、SPLリセット等）、幅0で操作不能だった入力欄（会場のクロスオーバー、EQのCSV読込等）、SPL Fast/Slow の時定数混同、ウォーターフォール保持時間などを修正。残タスク4（実機レビュー）のコード面はこれで一巡したが、**ビルドと実機での挙動確認は未実施**。判断が必要な指摘（ピンクノイズの出力レベル、WAV励起のリサンプル、谷ブーストの既定値ほか）はPR本文に記載。
 
-このファイルは「どこまでできていて、何が残っているか」の引き継ぎ用。仕様は `Easy EQ assistant 仕様書.md` を参照。
+このファイルは「どこまでできていて、何が残っているか」の引き継ぎ用。仕様は `Easy EQ Assistant 仕様書.md` を参照。
 
 ---
 
@@ -51,7 +51,7 @@
 | 1 | `Info.plist` に `NSMicrophoneUsageDescription` が無い | マイク要求で即クラッシュ | JUCE の `MICROPHONE_PERMISSION_ENABLED/TEXT` で追加（`e65f09f`） |
 | 2 | ロック画面中は TCC ダイアログを出せない | 要求が約1秒で「自動拒否」。ログの `DENIED by user` は**ユーザー操作ではない** | 実機確認は必ずロック解除中に行う |
 | 3 | `AVCaptureDevice` 経由の許可要求 | 新しめの macOS ではダイアログが出ない | `AVAudioApplication`（macOS 14+）へ切替（`b75966a`） |
-| 4 | **実行ファイル名に空白**（`CFBundleExecutable "Easy EQ assistant"`） | TCC の帰属処理が壊れ、ダイアログを出さず自動拒否（本体） | `PRODUCT_NAME "EasyEQAssistant"` ＋ 表示名は `cmake/display_name.plist` で維持 ＋ POST_BUILD でバンドル単位 ad-hoc 署名（`437cb18`） |
+| 4 | **実行ファイル名に空白**（`CFBundleExecutable "Easy EQ Assistant"`） | TCC の帰属処理が壊れ、ダイアログを出さず自動拒否（本体） | `PRODUCT_NAME "EasyEQAssistant"` ＋ 表示名は `cmake/display_name.plist` で維持 ＋ POST_BUILD でバンドル単位 ad-hoc 署名（`437cb18`） |
 
 ### 再現手順（デバッグ用）
 

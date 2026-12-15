@@ -437,3 +437,178 @@ TEST (MeasurementRegression, SmoothingPhaseDoesNotFlipWithinRotatingBand)
 
     EXPECT_GT (checked, 10);
 }
+
+// ---- #185-1: 低コヒーレンスノッチ・非最小位相ディップ越えでも位相反転しない ----
+TEST (MeasurementRegression, SmoothingPhaseDoesNotInvertAcrossLowCoherenceNotch)
+{
+    // 帯域先頭 bin が低コヒーレンス（coh=0.05）かつ帯域中央に非最小位相ディップ（coh=0.45、位相跳び）
+    // がある場合でも、高コヒーレンス bin 群の真位相（0° 付近）から ±180° 反転しないこと。
+    constexpr int fftSize = 8192;
+    constexpr double fs = 48000.0;
+    SpectrumFrame frame;
+    frame.fftSize = fftSize;
+    frame.sampleRate = fs;
+    frame.averages = 16;
+    const auto bins = (size_t) fftSize / 2 + 1;
+    frame.transfer.resize (bins);
+    frame.magnitudeDb.assign (bins, 0.0f);
+    frame.phaseDeg.resize (bins);
+    frame.coherence.resize (bins);
+    frame.refPowerDb.assign (bins, 0.0f);
+    frame.measPowerDb.assign (bins, 0.0f);
+
+    // 100 Hz 〜 400 Hz の帯域でテスト（1/3 oct 相当）
+    // bin 17 (≈105 Hz) から bin 68 (≈398 Hz) 程度
+    // 全 bin は基本的に 0 位相、振幅 1
+    for (size_t k = 0; k < bins; ++k)
+    {
+        frame.transfer[k] = { 1.0f, 0.0f };
+        frame.phaseDeg[k] = 0.0f;
+        frame.coherence[k] = 0.95f;
+    }
+
+    // 先頭付近の bin を低コヒーレンスに（ランダム位相）
+    frame.coherence[17] = 0.05f;
+    frame.transfer[17] = { 0.01f, 0.0f }; // 振幅小さめ
+
+    // 中央付近に非最小位相ディップ（位相跳び ±180° 相当、コヒーレンス中程度）
+    frame.coherence[40] = 0.45f;
+    frame.transfer[40] = { -0.5f, 0.0f }; // 位相 180°
+
+    const auto points = smoothToLogGrid (frame, 3, 100.0, 400.0, 30);
+
+    // 中心周波数付近の点で位相が真値（0°）から ±180° 離れていないことを確認
+    for (const auto& p : points)
+    {
+        if (p.count <= 0 || p.freq < 150.0 || p.freq > 350.0)
+            continue;
+
+        // 真位相は 0°。±180° 反転していなければ ±30° 以内に収まるはず
+        EXPECT_NEAR (p.phaseDeg, 0.0, 30.0) << "f=" << p.freq << " phase=" << p.phaseDeg;
+    }
+}
+
+// ---- #185-2: コヒーレンス平滑化が measPowerDb 重み付き平均になっている ----
+TEST (MeasurementRegression, SmoothingCoherenceUsesMeasPowerWeighting)
+{
+    // 帯域内に狭いディップ（-30 dB, coh=0.05）が少数あっても、
+    // 主エネルギー帯（0 dB, coh=0.95）により平滑化コヒーレンスが > 0.90 に保たれること。
+    // また measPowerDb が空のときは単純平均へフォールバックすること。
+    constexpr int fftSize = 32768;
+    constexpr double fs = 48000.0;
+
+    // ケース 1: measPowerDb あり
+    {
+        SpectrumFrame frame;
+        frame.fftSize = fftSize;
+        frame.sampleRate = fs;
+        frame.averages = 16;
+        const auto bins = (size_t) fftSize / 2 + 1;
+        frame.transfer.resize (bins);
+        frame.magnitudeDb.assign (bins, 0.0f);
+        frame.phaseDeg.resize (bins);
+        frame.refPowerDb.assign (bins, 0.0f);
+        frame.measPowerDb.assign (bins, 0.0f);
+        frame.coherence.assign (bins, 0.95f);
+
+        // 100 Hz 〜 200 Hz 帯域
+        for (size_t k = 0; k < bins; ++k)
+        {
+            frame.transfer[k] = { 1.0f, 0.0f };
+            frame.phaseDeg[k] = 0.0f;
+        }
+
+        // 狭いディップ bin（150 Hz 付近の 2 bin: -30 dB, 低コヒーレンス）
+        for (int k = 102; k <= 103; ++k)
+        {
+            frame.magnitudeDb[k] = -30.0f;
+            frame.measPowerDb[k] = -30.0f;
+            frame.coherence[k] = 0.05f;
+            frame.transfer[k] = { 0.0316f, 0.0f }; // -30 dB
+        }
+
+        const auto points = smoothToLogGrid (frame, 3, 100.0, 200.0, 20);
+
+        for (const auto& p : points)
+        {
+            if (p.count <= 0)
+                continue;
+
+            // 主エネルギー帯が支配的なのでコヒーレンスは 0.90 以上を維持
+            EXPECT_GT (p.coherence, 0.90f) << "f=" << p.freq << " coh=" << p.coherence;
+        }
+    }
+
+    // ケース 2: measPowerDb が空（サイズ不一致）-> 単純平均へフォールバック
+    {
+        SpectrumFrame frame;
+        frame.fftSize = fftSize;
+        frame.sampleRate = fs;
+        frame.averages = 16;
+        const auto bins = (size_t) fftSize / 2 + 1;
+        frame.transfer.resize (bins);
+        frame.magnitudeDb.assign (bins, 0.0f);
+        frame.phaseDeg.resize (bins);
+        frame.refPowerDb.assign (bins, 0.0f);
+        // measPowerDb を空にする（サイズ 0）
+        frame.coherence.assign (bins, 0.95f);
+
+        for (size_t k = 0; k < bins; ++k)
+        {
+            frame.transfer[k] = { 1.0f, 0.0f };
+            frame.phaseDeg[k] = 0.0f;
+        }
+
+        // 半分を低コヒーレンスに
+        for (int k = 20; k <= 40; ++k)
+            frame.coherence[k] = 0.1f;
+
+        const auto points = smoothToLogGrid (frame, 6, 100.0, 200.0, 20);
+
+        for (const auto& p : points)
+        {
+            if (p.count <= 0)
+                continue;
+
+            // 単純平均なので、低コヒーレンス bin の影響を受けて値が下がる
+            // （重み付きなら 0.90 以上だが、単純平均ならもっと低い）
+            // このテストではフォールバックが動作すること（クラッシュしない、値が有限）を確認
+            EXPECT_TRUE (std::isfinite (p.coherence)) << "f=" << p.freq;
+            EXPECT_GE (p.coherence, 0.0f);
+            EXPECT_LE (p.coherence, 1.0f);
+        }
+    }
+}
+
+// ---- #185-3: 生位相パスで refDelaySamples が復元される ----
+TEST (MeasurementRegression, RawPhaseRestoresRefDelaySamples)
+{
+    // 解析時に Ref 遅延線（refDelaySamples = 100.0）を差し引き済みで transfer = 1 のフレームに対し、
+    // smoothToLogGrid(..., frame.residualDelayFor(0.0)) が -100.0 サンプル分の遅延位相傾きを復元すること。
+    constexpr int fftSize = 32768;
+    constexpr double fs = 48000.0;
+    constexpr double refDelay = 100.0;
+
+    auto frame = makeDelayFrame (fftSize, fs, 0.0);
+    frame.refDelaySamples = refDelay;
+
+    const auto points = smoothToLogGrid (frame, 6, 100.0, 4000.0, 50, 80.0f, frame.residualDelayFor (0.0));
+    const auto bandRatio = std::pow (2.0, 1.0 / 12.0);
+    const auto linearCenter = 0.5 * (bandRatio + 1.0 / bandRatio);
+    int checked = 0;
+
+    for (const auto& p : points)
+    {
+        if (p.count <= 0)
+            continue;
+
+        const auto meanFreq = p.freq * linearCenter;
+        const auto expected = std::remainder (-2.0 * pi * meanFreq * refDelay / fs, 2.0 * pi) * 180.0 / pi;
+        const auto diff = std::abs (std::remainder ((double) p.phaseDeg - expected, 360.0));
+        EXPECT_LT (diff, 5.0) << "f=" << p.freq << " got=" << p.phaseDeg << " expected=" << expected;
+        EXPECT_NEAR (p.magnitudeDb, 0.0f, 0.01f) << "f=" << p.freq;
+        ++checked;
+    }
+
+    EXPECT_GT (checked, 40);
+}

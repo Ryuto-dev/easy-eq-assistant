@@ -23,7 +23,8 @@ namespace applyvalues
     eeq::core::SpeakerSystemInfo& systemNamed (UiContext& ctx, const juce::String& name);
     void recordDelay (UiContext& ctx, const juce::String& systemName, double delayMs, const juce::String& note);
     void recordPolarity (UiContext& ctx, const juce::String& systemName, bool invert);
-    void recordEq (UiContext& ctx, const juce::String& systemName, const std::vector<eeq::dsp::peq::Band>& bands);
+    void recordEq (UiContext& ctx, const juce::String& systemName, const std::vector<eeq::dsp::peq::Band>& bands,
+                   const juce::String& sourceNote = {});
     /** 全系統の入れる値をテキストにする（書き出し・コピー用） */
     juce::String sheetAsText (UiContext& ctx);
     juce::String bandTypeName (eeq::dsp::peq::Band::Type type);
@@ -59,6 +60,7 @@ public:
 
     std::function<void()> onGoToDelay;
     std::function<void()> onGoToEq;
+    std::function<void()> onGoToMeasure;    // 系統カードの「この系統を測る」押下時（P3-4）
     std::function<void()> onReportRequested; // レポート作成 (PDF/PNG) ボタン押下時
 
     void paint (juce::Graphics&) override;

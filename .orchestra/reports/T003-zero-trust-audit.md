@@ -1,8 +1,8 @@
 # ゼロトラスト監査レポート: T003-zero-trust-audit
 
 **作成日**: 2026-12-01  
-**監査対象**: Easy EQ assistant v0.1.x (JUCE/C++)  
-**基準仕様**: `Easy EQ assistant 仕様書.md` (2026-11-25)  
+**監査対象**: Easy EQ Assistant v0.1.x (JUCE/C++)  
+**基準仕様**: `Easy EQ Assistant 仕様書.md` (2026-11-25)  
 **担当**: reviewer (読み取り専用・独立クロスチェック)  
 **状態**: done
 

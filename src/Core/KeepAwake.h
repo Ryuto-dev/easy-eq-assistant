@@ -35,7 +35,7 @@ public:
        #elif JUCE_MAC
         if (IOPMAssertionCreateWithName (kIOPMAssertionTypeNoDisplaySleep,
                                          kIOPMAssertionLevelOn,
-                                         CFSTR ("Easy EQ assistant live mode"),
+                                         CFSTR ("Easy EQ Assistant live mode"),
                                          &assertion) == kIOReturnSuccess)
             enabled = true;
        #endif

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DelayEstimator.h"
 #include "TransferFunctionAccumulator.h"
 
 #include <juce_dsp/juce_dsp.h>
@@ -292,6 +293,14 @@ inline void frameFromSweep (const SweepImpulse& impulse, int fftSize, int refDel
     const auto n = (int) impulse.ir.size();
     fftSize = juce::jlimit (256, juce::jmax (256, n / 2), nextPow2 (fftSize));
 
+    // 切り出し位置に直接音ピーク（impulse.peakIndex）を使ったときだけ、サブサンプルのピーク位置を
+    // 位相から取り除く（#186-1）。整数サンプルで切り出すと、真のピークが 0.5 サンプル未満ずれて
+    // いるぶん位相が周波数に比例して傾き、FDW の短窓と長窓でも同じ傾きが残る。
+    // 呼び出し側が独自の遅延（ノイズ測定との時間合わせ等）を渡したときは従来通り frac = 0。
+    double frac = 0.0;
+    if (n >= 3 && refDelaySamples == impulse.peakIndex)
+        frac = subsamplePeakOffset (impulse.ir.data(), n, impulse.peakIndex);
+
     const auto signal = segmentSpectrum (impulse.ir, refDelaySamples, fftSize);
     const auto noiseWindow = sweepNoiseWindow (impulse);
     const auto noise = segmentSpectrum (impulse.ir, juce::jmax (noiseWindow.getStart(), noiseWindow.getEnd() - fftSize), fftSize);
@@ -349,97 +358,110 @@ inline void frameFromSweep (const SweepImpulse& impulse, int fftSize, int refDel
 
     out.coherenceIsSnrProxy = true; // スイープ由来は useFdw の有無にかかわらず S/N 擬似コヒーレンス
 
-    if (! useFdw)
-        return;
-
     // fftSize <= 512 では短窓が取れない（メイン窓のみ）
-    if (fftSize <= 512)
-        return;
-
-    // 短窓は 48 kHz 基準の窓長をレートに比例させ、fftSize/2 以下に制限する
-    const auto scale = juce::jmax (1, (int) std::lround (impulse.sampleRate / 48000.0));
-    const int baseSizes[] = { 8192, 2048, 512 };
-    std::vector<int> shortSizes;
-    std::vector<std::vector<std::complex<float>>> shortSpectra;
-    std::vector<double> crossovers;
-
-    for (const auto base : baseSizes)
+    if (useFdw && fftSize > 512)
     {
-        const auto size = juce::jmin (fftSize / 2, base * scale);
+        // 短窓は 48 kHz 基準の窓長をレートに比例させ、fftSize/2 以下に制限する
+        const auto scale = juce::jmax (1, (int) std::lround (impulse.sampleRate / 48000.0));
+        const int baseSizes[] = { 8192, 2048, 512 };
+        std::vector<int> shortSizes;
+        std::vector<std::vector<std::complex<float>>> shortSpectra;
+        std::vector<double> crossovers;
 
-        if (size < 256 || std::find (shortSizes.begin(), shortSizes.end(), size) != shortSizes.end())
-            continue;
-
-        shortSizes.push_back (size);
-        shortSpectra.push_back (segmentSpectrum (impulse.ir, refDelaySamples, size));
-        crossovers.push_back (30.0 * impulse.sampleRate / (double) size);
-    }
-
-    const auto count = (int) shortSizes.size();
-
-    if (count <= 0)
-        return;
-
-    std::vector<double> weight ((size_t) count + 1, 0.0), share ((size_t) count + 1, 0.0);
-
-    for (size_t k = 1; k < bins; ++k)
-    {
-        const auto f = (double) k * impulse.sampleRate / (double) fftSize;
-
-        // weight[w+1] = 境目 w（短い窓 w の受け持ち開始）より上にある割合。1/6 oct で 0→1（MTW と同じ）
-        for (int w = 0; w < count; ++w)
-            weight[(size_t) w + 1] = juce::jlimit (0.0, 1.0, std::log2 (f / crossovers[(size_t) w]) * 6.0 + 0.5);
-
-        share[0] = 1.0 - weight[1];
-
-        for (int w = 1; w <= count; ++w)
-            share[(size_t) w] = weight[(size_t) w] - (w < count ? weight[(size_t) w + 1] : 0.0);
-
-        // 振幅はパワー平均、位相は最初に使う窓を基準にローカルアンラップして補間する
-        double magSqSum = 0.0, phaseSum = 0.0, refPhase = 0.0, used = 0.0;
-        bool havePhase = false;
-
-        for (int i = 0; i <= count; ++i)
+        for (const auto base : baseSizes)
         {
-            const auto s = share[(size_t) i];
+            const auto size = juce::jmin (fftSize / 2, base * scale);
 
-            if (s <= 1.0e-6)
+            if (size < 256 || std::find (shortSizes.begin(), shortSizes.end(), size) != shortSizes.end())
                 continue;
 
-            const auto h = i == 0 ? std::complex<double> (signal[k].real(), signal[k].imag())
-                                  : interpolateSegment (shortSpectra[(size_t) i - 1], shortSizes[(size_t) i - 1],
-                                                        impulse.sampleRate, f);
-
-            magSqSum += std::norm (h) * s;
-            const auto p = std::arg (h);
-
-            if (! havePhase)
-            {
-                refPhase = p;
-                havePhase = true;
-                phaseSum += p * s;
-            }
-            else
-            {
-                phaseSum += (refPhase + std::remainder (p - refPhase, 2.0 * juce::MathConstants<double>::pi)) * s;
-            }
-
-            used += s;
+            shortSizes.push_back (size);
+            shortSpectra.push_back (segmentSpectrum (impulse.ir, refDelaySamples, size));
+            crossovers.push_back (30.0 * impulse.sampleRate / (double) size);
         }
 
-        if (used <= 1.0e-9)
-            continue;
+        const auto count = (int) shortSizes.size();
 
-        const auto h = std::polar (std::sqrt (magSqSum / used), phaseSum / used);
-        out.transfer[k] = { (float) h.real(), (float) h.imag() };
-        out.magnitudeDb[k] = (float) (10.0 * std::log10 (std::max (magSqSum / used, 1.0e-24)));
-        out.phaseDeg[k] = (float) (std::arg (h) * 180.0 / juce::MathConstants<double>::pi);
+        if (count > 0)
+        {
+            std::vector<double> weight ((size_t) count + 1, 0.0), share ((size_t) count + 1, 0.0);
+
+            for (size_t k = 1; k < bins; ++k)
+            {
+                const auto f = (double) k * impulse.sampleRate / (double) fftSize;
+
+                // weight[w+1] = 境目 w（短い窓 w の受け持ち開始）より上にある割合。1/6 oct で 0→1（MTW と同じ）
+                for (int w = 0; w < count; ++w)
+                    weight[(size_t) w + 1] = juce::jlimit (0.0, 1.0, std::log2 (f / crossovers[(size_t) w]) * 6.0 + 0.5);
+
+                share[0] = 1.0 - weight[1];
+
+                for (int w = 1; w <= count; ++w)
+                    share[(size_t) w] = weight[(size_t) w] - (w < count ? weight[(size_t) w + 1] : 0.0);
+
+                // 振幅はパワー平均、位相は最初に使う窓を基準にローカルアンラップして補間する
+                double magSqSum = 0.0, phaseSum = 0.0, refPhase = 0.0, used = 0.0;
+                bool havePhase = false;
+
+                for (int i = 0; i <= count; ++i)
+                {
+                    const auto s = share[(size_t) i];
+
+                    if (s <= 1.0e-6)
+                        continue;
+
+                    const auto h = i == 0 ? std::complex<double> (signal[k].real(), signal[k].imag())
+                                          : interpolateSegment (shortSpectra[(size_t) i - 1], shortSizes[(size_t) i - 1],
+                                                                impulse.sampleRate, f);
+
+                    magSqSum += std::norm (h) * s;
+                    const auto p = std::arg (h);
+
+                    if (! havePhase)
+                    {
+                        refPhase = p;
+                        havePhase = true;
+                        phaseSum += p * s;
+                    }
+                    else
+                    {
+                        phaseSum += (refPhase + std::remainder (p - refPhase, 2.0 * juce::MathConstants<double>::pi)) * s;
+                    }
+
+                    used += s;
+                }
+
+                if (used <= 1.0e-9)
+                    continue;
+
+                const auto h = std::polar (std::sqrt (magSqSum / used), phaseSum / used);
+                out.transfer[k] = { (float) h.real(), (float) h.imag() };
+                out.magnitudeDb[k] = (float) (10.0 * std::log10 (std::max (magSqSum / used, 1.0e-24)));
+                out.phaseDeg[k] = (float) (std::arg (h) * 180.0 / juce::MathConstants<double>::pi);
+            }
+        }
     }
+
+    // サブサンプル分の位相傾きを取り除く（#186-1）。FDW 合成後の全ビンに掛けるので、
+    // useFdw の有無にかかわらず同じ位相基準になる。振幅は変えない
+    if (frac != 0.0)
+    {
+        for (size_t k = 1; k < bins; ++k)
+        {
+            const auto rotation = std::polar (1.0, 2.0 * juce::MathConstants<double>::pi * (double) k * frac / (double) fftSize);
+            const auto rotated = std::complex<double> (out.transfer[k].real(), out.transfer[k].imag()) * rotation;
+            out.transfer[k] = { (float) rotated.real(), (float) rotated.imag() };
+            out.phaseDeg[k] = (float) (std::arg (rotated) * 180.0 / juce::MathConstants<double>::pi);
+        }
+    }
+
+    out.refDelaySamples = (double) refDelaySamples + frac;
 }
 
 // ---- 残響時間（ISO 3382-1 / -2 のやり方を簡略化）----
 // オクターブ帯域ごとに IR を周波数領域で帯域通過させ、Schroeder の逆積分で減衰曲線（EDC）を作る。
-// 雑音床は IR の雑音区間から取り、減衰曲線が雑音床 +5 dB に交わる点で打ち切る（Lundeby の簡略版）。
+// 雑音床は IR の雑音区間から取り、減衰曲線が雑音床 +10 dB に交わり、120 ms 先まで雑音床付近に
+// とどまるときに打ち切る（Lundeby の簡略版）。
 // EDT: 0〜−10 dB、T20: −5〜−25 dB、T30: −5〜−35 dB の直線当てはめを 60 dB に伸ばした値。
 struct ReverbBand
 {
@@ -548,7 +570,7 @@ namespace sweepdetail
             }
         }
         const auto start = juce::jmax (0, firstRise - step / 4);
-        const auto end = juce::jmin (noiseStart, peak + (int) (sampleRate * 8.0));
+        const auto end = juce::jmin (noiseStart, peak + (int) (sampleRate * 10.5));
         std::vector<double> blocks;
         for (int i = start; i + step <= end; i += step)
         {
@@ -564,7 +586,7 @@ namespace sweepdetail
         const auto blockPeak = *std::max_element (blocks.begin(), blocks.end());
         band.dynamicRangeDb = 10.0 * std::log10 (blockPeak / std::max (noise, 1.0e-30));
 
-        // 雑音床 +5 dB に落ちたところで打ち切る（10 ms の移動平均で判定し、50 ms 先まで雑音のままかも確かめる）
+        // 平滑化: 打ち切り判定（下の +10 dB / 120 ms 条件）用に 10 ブロックの移動平均を取る
         std::vector<double> smooth (blocks.size(), 0.0);
         {
             double acc = 0.0;
@@ -576,14 +598,6 @@ namespace sweepdetail
             }
         }
         auto cross = (int) blocks.size();
-        for (int i = 10; i < (int) blocks.size(); ++i)
-            if (smooth[(size_t) i] < noise * 3.16)
-            {
-                bool stays = true;
-                for (int j = i; j < std::min ((int) blocks.size(), i + 120); j += 10)
-                    stays = stays && smooth[(size_t) j] < noise * 6.0;
-                if (stays) { cross = i; break; }
-            }
 
         // Lundeby 相当の安全打ち切り（D-8）: 平滑化した包絡が雑音床 +10 dB を下げ、
         // かつ 120 ms 先まで雑音床付近（+12 dB 未満）にとどまるときだけ打ち切る。
@@ -596,7 +610,7 @@ namespace sweepdetail
                     stays = stays && smooth[(size_t) j] < noise * 15.85;
                 if (stays)
                 {
-                    cross = std::min (cross, i);
+                    cross = i;
                     break;
                 }
             }
@@ -604,6 +618,7 @@ namespace sweepdetail
         // Lundeby 解析的テール補正（ISO 3382-1）: 打ち切り点 cross 以降の残余減衰エネルギーを
         // 交差手前の対数傾きから外挿して Schroeder 積分の初期値に足す（打ち切り崖による偽 T30 と短め偏りを防ぐ）
         double tailEnergy = 0.0;
+        double tailRatio = 0.0;         // ブロックあたりのエネルギー減衰比（MTI のテール複素和に使う）
         double tailCentreSeconds = 0.0; // 外挿テールのエネルギー重心時刻（明瞭度の Ts 計算用）
         if (cross >= 12)
         {
@@ -632,8 +647,9 @@ namespace sweepdetail
                         if (ratio < 0.9999)
                         {
                             tailEnergy = std::min (blockPeak * 100.0, excessAtCross * ratio / (1.0 - ratio));
-                            // 幾何分布の平均（ブロック単位）を打ち切り位置に足したものを重心とする
-                            tailCentreSeconds = ((double) cross + ratio / (1.0 - ratio)) * (double) step / sampleRate;
+                            tailRatio = ratio;
+                            // 幾何分布の平均（ブロック単位）を打ち切り位置のブロック中心に足したものを重心とする
+                            tailCentreSeconds = ((double) cross + 0.5 + ratio / (1.0 - ratio)) * (double) step / sampleRate;
                         }
                     }
                 }
@@ -692,7 +708,8 @@ namespace sweepdetail
                 band.centreTimeMs = (moment + tailEnergy * tailCentreSeconds) / totalWithTail * 1000.0;
 
                 // 変調伝達関数 m(F) = |Σ e(t)·exp(−j2πFt)| / Σ e(t)（Schroeder）。14 の変調周波数で TI を平均する。
-                // 外挿テールは緩やかな減衰（低い変調周波数ほどよく通す）なので、分子にはそのエネルギーを加算する
+                // 外挿テール（離散指数減衰）は、そのまま複素フーリエ和として分子に加える（#186-2）。
+                // 同相スカラーで |sum| に足すと、高い変調周波数の m を過大評価して MTI / STI が高く出る
                 const double modulation[] = { 0.63, 0.8, 1.0, 1.25, 1.6, 2.0, 2.5, 3.15, 4.0, 5.0, 6.3, 8.0, 10.0, 12.5 };
                 double tiSum = 0.0;
                 for (const auto F : modulation)
@@ -703,7 +720,17 @@ namespace sweepdetail
                         const auto e = std::max (0.0, blocks[(size_t) i] - noise);
                         sum += e * std::polar (1.0, -2.0 * juce::MathConstants<double>::pi * F * ((double) i + 0.5) * stepSeconds);
                     }
-                    const auto m = juce::jlimit (1.0e-6, 1.0 - 1.0e-6, (std::abs (sum) + tailEnergy) / totalWithTail);
+
+                    if (tailEnergy > 0.0 && tailRatio > 0.0 && tailRatio < 0.9999)
+                    {
+                        // Σ_{j≥0} E_c·ratio^j · exp(jω(cross+0.5+j)) の閉じた形
+                        const auto omega = -2.0 * juce::MathConstants<double>::pi * F * stepSeconds;
+                        const auto tailStartPhase = std::polar (1.0, omega * ((double) cross + 0.5));
+                        const auto tailDenom = std::complex<double> (1.0, 0.0) - tailRatio * std::polar (1.0, omega);
+                        sum += tailEnergy * (1.0 - tailRatio) * tailStartPhase / tailDenom;
+                    }
+
+                    const auto m = juce::jlimit (1.0e-6, 1.0 - 1.0e-6, std::abs (sum) / totalWithTail);
                     const auto snr = juce::jlimit (-15.0, 15.0, 10.0 * std::log10 (m / (1.0 - m)));
                     tiSum += (snr + 15.0) / 30.0;
                 }

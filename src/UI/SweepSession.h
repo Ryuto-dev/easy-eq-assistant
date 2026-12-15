@@ -71,8 +71,9 @@ public:
         engine.getMeasurement().setDriftObservationPaused (
             isSweep && (audible || phase == Phase::playing || phase == Phase::tail || phase == Phase::analysing));
 
-        // スイープ以外に切り替えたら、保持していたスイープの結果は外す（ノイズの平均を表示に戻す）
-        if (! isSweep && heldPublished)
+        // スイープ以外に切り替えたら、保持していたスイープの結果は外す（ノイズの平均を表示に戻す）。
+        // 外部テスト（上限測定のステップ / THD / 熱圧縮）中は、その間だけ表示を保持したままにする（#187-2）
+        if (! isSweep && heldPublished && ! externalTestActive)
         {
             engine.getMeasurement().setHeldResult (nullptr);
             heldPublished = false;
@@ -86,9 +87,14 @@ public:
                 if (appliedIsSweep && audible && sweepGeneration != lastSweepGeneration)
                 {
                     lastSweepGeneration = sweepGeneration;
-                    phase = Phase::playing;
-                    sweepSamples = engine.getExcitationLengthSamples();
-                    eeq::log::write ("sweep measurement: started (" + juce::String (sweepSamples) + " samples)");
+
+                    // 外部テスト中に流れたスイープは解析対象にしない（世代だけ進めて無視する）
+                    if (! externalTestActive)
+                    {
+                        phase = Phase::playing;
+                        sweepSamples = engine.getExcitationLengthSamples();
+                        eeq::log::write ("sweep measurement: started (" + juce::String (sweepSamples) + " samples)");
+                    }
                 }
                 break;
 
@@ -138,6 +144,11 @@ public:
     int getResultVersion() const noexcept { return resultVersion; }
     juce::String getFailureText() const { return failureText; }
     bool isShowingResult() const noexcept { return heldPublished; }
+
+    /** 外部テスト（上限測定のステップ / THD / 熱圧縮）が動いている間 true にする（#187-2）。
+        この間は、スイープ以外の信号に切り替わっても保持したスイープ結果を消さず、
+        外部テストが流したスイープを測定として横取りしない（メッセージスレッドから呼ぶ） */
+    void setExternalTestActive (bool active) noexcept { externalTestActive = active; }
 
     /** スイープ解析で直接音ピーク（サブサンプル補間済み・サンプル単位）が確定したときに呼ばれる。
         遅延の自動適用などに使う（メッセージスレッドで呼ばれる） */
@@ -205,13 +216,12 @@ private:
         }
 
         const auto fftSize = measurement.getFftSize();
-        const auto refDelay = measurement.getReferenceDelaySamples();
 
         if (worker.joinable())
             worker.join();
 
         phase = Phase::analysing;
-        worker = std::thread ([this, ref = std::move (ref), meas = std::move (meas), rate, fftSize, refDelay]
+        worker = std::thread ([this, ref = std::move (ref), meas = std::move (meas), rate, fftSize]
         {
             Output out;
             out.impulse = std::make_shared<eeq::dsp::SweepImpulse>();
@@ -226,10 +236,10 @@ private:
                 out.error = juce::String (u8"インパルス応答を求められませんでした");
             else
             {
-                // 参照遅延が未設定（0）でも、デコンボリューションで求めた直接音ピークを切り出し位置に使う（W5-3）
-                const auto frameDelay = refDelay > 0 ? refDelay : out.impulse->peakIndex;
+                // 参照遅延が未設定（0）でも、デコンボリューションで求めた直接音ピークを切り出し位置に使う（W5-3）。
+                // 古い参照遅延で切ると FDW 窓が直接音からずれるため、常に実測ピークを中心にする（#186-1）
                 out.frame = std::make_shared<eeq::dsp::SpectrumFrame>();
-                eeq::dsp::frameFromSweep (*out.impulse, fftSize, frameDelay, *out.frame);
+                eeq::dsp::frameFromSweep (*out.impulse, fftSize, out.impulse->peakIndex, *out.frame);
                 out.reverb = std::make_shared<eeq::dsp::ReverbResult> (eeq::dsp::analyseReverb (*out.impulse));
             }
 
@@ -300,6 +310,7 @@ private:
     int sweepSamples = 0, stoppedTicks = 0, resultVersion = 0;
     juce::uint32 tailUntilMs = 0;
     bool heldPublished = false;
+    bool externalTestActive = false;
     std::uint64_t lastSweepGeneration = 0;
     juce::Time resultTime;
     juce::String failureText;

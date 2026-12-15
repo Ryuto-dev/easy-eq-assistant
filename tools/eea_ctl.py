@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Easy EQ assistant の自動操作サーバ（127.0.0.1:47823）にコマンドを送る。
+"""Easy EQ Assistant の自動操作サーバ（127.0.0.1:47823）にコマンドを送る。
 
 使い方:
     python3 tools/eea_ctl.py state
@@ -60,7 +60,7 @@ def call(request: dict, token: str) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Easy EQ assistant 自動操作クライアント")
+    parser = argparse.ArgumentParser(description="Easy EQ Assistant 自動操作クライアント")
     parser.add_argument("command", help="ping/state/devices/measurement/noise/frame/spl/delay/channel/temperature/log/report/ui/raw")
     parser.add_argument("action", nargs="?", default="", help="start / stop など")
     parser.add_argument("--level", type=float, help="noise のレベル (dBFS)")

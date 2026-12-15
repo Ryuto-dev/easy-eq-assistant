@@ -87,7 +87,7 @@ EQTab::EQTab (UiContext& context)
     targetCombo.addItem (strings::eqTargetCsv, 3);
     targetCombo.setSelectedId (1, juce::dontSendNotification);
     styleCombo (targetCombo);
-    targetCombo.onChange = [this] { buildTargetPoints(); };
+    targetCombo.onChange = [this] { buildTargetPoints(); saveTargetToVenue(); };
     targetCombo.setTooltip (strings::eqTooltipTarget);
     addAndMakeVisible (targetCombo);
 
@@ -99,7 +99,7 @@ EQTab::EQTab (UiContext& context)
     styleTextEditor (tiltEditor);
     tiltEditor.setText ("-1.0", juce::dontSendNotification);
     tiltEditor.setInputRestrictions (8, "0123456789.-");
-    tiltEditor.onTextChange = [this] { buildTargetPoints(); };
+    tiltEditor.onTextChange = [this] { buildTargetPoints(); saveTargetToVenue(); };
     tiltEditor.setTooltip (strings::eqTooltipTarget);
     addAndMakeVisible (tiltEditor);
 
@@ -124,8 +124,8 @@ EQTab::EQTab (UiContext& context)
     maxFreqEditor.setTooltip (strings::eqTooltipRange);
 
     // 補正範囲を変えたらターゲットカーブも作り直す（グラフの重ね描きと提案の両方が変わる）
-    minFreqEditor.onTextChange = [this] { buildTargetPoints(); updateEqGraph(); };
-    maxFreqEditor.onTextChange = [this] { buildTargetPoints(); updateEqGraph(); };
+    minFreqEditor.onTextChange = [this] { buildTargetPoints(); updateEqGraph(); saveTargetToVenue(); };
+    maxFreqEditor.onTextChange = [this] { buildTargetPoints(); updateEqGraph(); saveTargetToVenue(); };
     addAndMakeVisible (minFreqEditor);
     addAndMakeVisible (maxFreqEditor);
 
@@ -987,8 +987,44 @@ void EQTab::loadTargetCsv()
             {
                 safeThis->targetCombo.setSelectedId (3, juce::dontSendNotification);
                 safeThis->buildTargetPoints();
+                safeThis->saveTargetToVenue(); // CSV ターゲットも会場に保存する（issue #177-2）
             }
         });
+}
+
+// ターゲット設定を現在の会場へ書き戻す（issue #177-2 / P2-4）。
+// ProjectStore が targetCurve を .eea に保存し、次回も同じターゲットで再開できる
+void EQTab::saveTargetToVenue()
+{
+    if (syncTargetInProgress)
+        return; // syncFromVenue() の復元中は書き戻さない（値の上書きループを防ぐ）
+
+    auto& curve = ctx.project.currentVenue().targetCurve;
+    curve.type = juce::jlimit (0, 2, targetCombo.getSelectedId() - 1);
+    curve.tiltDbPerOct = tiltEditor.getText().getDoubleValue();
+    curve.minFreqHz = minFreqEditor.getText().getDoubleValue();
+    curve.maxFreqHz = maxFreqEditor.getText().getDoubleValue();
+    curve.csvPoints = csvTargetPoints;
+}
+
+// 会場に保存されたターゲット曲線設定を UI へ復元する（issue #177-2 / P2-4）。
+// コンボやエディタの変更通知を出さず、ガードフラグで再入時の書き戻しも防いでから
+// ターゲット点列・グラフ・予測を安全に作り直す
+void EQTab::syncFromVenue()
+{
+    const auto& curve = ctx.project.currentVenue().targetCurve;
+
+    syncTargetInProgress = true;
+    targetCombo.setSelectedId (juce::jlimit (1, 3, curve.type + 1), juce::dontSendNotification);
+    tiltEditor.setText (juce::String (curve.tiltDbPerOct, 2), juce::dontSendNotification);
+    minFreqEditor.setText (juce::String (curve.minFreqHz, 1), juce::dontSendNotification);
+    maxFreqEditor.setText (juce::String (curve.maxFreqHz, 1), juce::dontSendNotification);
+    csvTargetPoints = curve.csvPoints;
+    syncTargetInProgress = false;
+
+    buildTargetPoints();
+    updatePrediction();
+    updateEqGraph();
 }
 
 void EQTab::exportCsv()

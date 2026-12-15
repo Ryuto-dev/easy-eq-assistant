@@ -55,7 +55,7 @@ endforeach()
 add_subdirectory(libs/JUCE)
 
 juce_add_gui_app(EasyEQAssistant
-    # 実行ファイル名に空白を含めない（CFBundleExecutable "Easy EQ assistant" のままだと
+    # 実行ファイル名に空白を含めない（CFBundleExecutable "Easy EQ Assistant" のままだと
     # TCC の帰属処理が壊れ、マイク許可ダイアログが出ず自動拒否される）
     PRODUCT_NAME "EasyEQAssistant"
     COMPANY_NAME "Ryuto"
@@ -321,7 +321,8 @@ if(EASYEQ_BUILD_TESTS)
         src/DSP/RtaSplAnalyzer.cpp
         src/UI/FrequencyGraphView.cpp
     )
-    target_include_directories(EasyEQTests PRIVATE src)
+    add_dependencies(EasyEQTests EasyEQBuildInfo)
+    target_include_directories(EasyEQTests PRIVATE src "${EEQ_GENERATED_DIR}")
     target_compile_definitions(EasyEQTests PRIVATE
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0

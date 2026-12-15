@@ -171,7 +171,7 @@ void ReportRenderer::drawHeader (juce::Graphics& g, int pageIndex, juce::Rectang
     // Title
     g.setColour (palette_.text);
     g.setFont (juce::Font (juce::FontOptions (14.0f, juce::Font::bold)));
-    g.drawText (juce::String (u8"Easy EQ assistant \u2014 PA 調整レポート"),
+    g.drawText (juce::String (u8"Easy EQ Assistant \u2014 PA 調整レポート"),
                 headerRect.reduced (12.0f, 4.0f).withTrimmedRight (200.0f),
                 juce::Justification::centredLeft);
 
@@ -184,10 +184,15 @@ void ReportRenderer::drawHeader (juce::Graphics& g, int pageIndex, juce::Rectang
                            + doc_.venueDate.toString (true, true)
                            + (doc_.temperatureC != 0.0 ? (juce::String (u8"  \u00B7  ") + juce::String (doc_.temperatureC, 1) + juce::String (u8"\u00B0C")) : juce::String())
                            + (doc_.humidityPercent > 0.0 ? (juce::String (u8"  \u00B7  ") + juce::String (doc_.humidityPercent, 0) + juce::String (u8"%")) : juce::String())
-                           + (doc_.subCrossoverHz > 0.0 ? (juce::String (u8"  \u00B7  XO: ") + juce::String (doc_.subCrossoverHz / 1000.0, 1) + juce::String (u8" kHz")) : juce::String());
+                           + (doc_.subCrossoverHz > 0.0
+                                  ? (juce::String (u8"  \u00B7  XO: ")
+                                     + (doc_.subCrossoverHz < 1000.0
+                                            ? juce::String (juce::roundToInt (doc_.subCrossoverHz)) + juce::String (u8" Hz")
+                                            : juce::String (doc_.subCrossoverHz / 1000.0, 1) + juce::String (u8" kHz")))
+                                  : juce::String());
 
     g.drawText (venueInfo,
-                headerRect.reduced (12.0f, 4.0f).withTrimmedLeft (headerRect.getWidth() - 280.0f),
+                headerRect.reduced (12.0f, 4.0f).withTrimmedLeft (headerRect.getWidth() - 280.0f).withTrimmedRight (68.0f),
                 juce::Justification::centredRight);
 
     // Page number
@@ -315,7 +320,7 @@ void ReportRenderer::drawSystemsAndEq (juce::Graphics& g, const eeq::core::repor
         juce::StringArray cells;
         cells.add (sys.name);
         cells.add (juce::String (u8"")); // colour chip
-        cells.add (juce::String (sys.outputChannel));
+        cells.add (juce::String (sys.outputChannel + 1)); // 1-based
         cells.add (sys.delaySet ? (juce::String (sys.delayMs, 1) + juce::String (u8" ms")) : juce::String (u8"-"));
         cells.add (sys.polaritySet ? (sys.invertPolarity ? juce::String (u8"反転") : juce::String (u8"正常")) : juce::String (u8"-"));
         cells.add (sys.eqSet ? (juce::String (sys.eqBands.size()) + juce::String (u8" バンド")) : juce::String (u8"-"));
@@ -323,15 +328,14 @@ void ReportRenderer::drawSystemsAndEq (juce::Graphics& g, const eeq::core::repor
 
         drawTableRow (g, rowRect, cells, sysColWidths, i % 2 == 0);
 
-        // Colour chip
-        if (!cells[1].isEmpty())
-        {
-            auto chipRect = rowRect;
-            chipRect = chipRect.removeFromLeft (sysColWidths[0]).withTrimmedLeft (5.0f);
-            chipRect = chipRect.removeFromLeft (sysColWidths[1]).reduced (4.0f, 4.0f);
-            g.setColour (sys.colour);
-            g.fillRoundedRectangle (chipRect, 3.0f);
-        }
+        // Colour chip (2nd column)
+        auto chipRect = rowRect;
+        chipRect.removeFromLeft (sysColWidths[0]); // skip column 0
+        chipRect.removeFromLeft (5.0f);            // left padding
+        chipRect.removeFromLeft (sysColWidths[1]); // column 1 width
+        chipRect = chipRect.reduced (4.0f, 4.0f);
+        g.setColour (sys.colour);
+        g.fillRoundedRectangle (chipRect, 3.0f);
     }
 
     // EQ tables for each system

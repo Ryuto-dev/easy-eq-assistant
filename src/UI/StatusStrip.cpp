@@ -526,11 +526,54 @@ void StatusStrip::mouseUp (const juce::MouseEvent& event)
     if (event.mouseWasDraggedSinceMouseDown())
         return;
 
-    // 会場・系統エリアクリック
+    // 会場・系統エリアクリック: 系統セレクタ（全系統 + 現在の会場の系統 + 会場・系統管理）を出す（P3-4）
     if (contextArea.contains (event.getPosition()))
     {
-        if (onSystemSwitchRequested)
-            onSystemSwitchRequested();
+        juce::PopupMenu menu;
+        const auto& systems = ctx.project.currentVenue().systems;
+        const auto current = ctx.state.currentSystemName;
+
+        // 1 = 「全系統」。MainComponent 側は systemName が空かどうかで判定するため、明示的な名前を渡す
+        menu.addItem (1, strings::systemsAll, true, current.isEmpty() || current == juce::String (strings::systemsAll));
+
+        int itemId = 2;
+
+        for (const auto& system : systems)
+            menu.addItem (itemId++, system.name, true, current == system.name);
+
+        menu.addSeparator();
+        menu.addItem (1000, juce::String (u8"会場・系統管理を開く…"));
+
+        juce::Component::SafePointer<StatusStrip> safeThis (this);
+
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (contextArea)),
+                            [safeThis] (int result)
+                            {
+                                if (safeThis == nullptr || result == 0)
+                                    return;
+
+                                if (result == 1)
+                                {
+                                    if (safeThis->onSystemSelected)
+                                        safeThis->onSystemSelected (strings::systemsAll);
+
+                                    return;
+                                }
+
+                                if (result == 1000)
+                                {
+                                    if (safeThis->onSystemSwitchRequested)
+                                        safeThis->onSystemSwitchRequested();
+
+                                    return;
+                                }
+
+                                const auto index = result - 2;
+                                const auto& list = safeThis->ctx.project.currentVenue().systems;
+
+                                if (index >= 0 && index < (int) list.size() && safeThis->onSystemSelected)
+                                    safeThis->onSystemSelected (list[(size_t) index].name);
+                            });
         return;
     }
 

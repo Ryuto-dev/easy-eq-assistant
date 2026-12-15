@@ -23,6 +23,9 @@ public:
 
     void timerTick();
     void clearDisplayedData();
+    /** 会場に保存されたターゲット曲線設定（Venue::targetCurve）を UI へ復元する（issue #177-2 / P2-4）。
+        プロジェクトを読み込んだ後などに呼ぶ。UI の復元中は会場へ書き戻さない */
+    void syncFromVenue();
     void paint (juce::Graphics&) override;
     void resized() override;
 
@@ -40,6 +43,8 @@ private:
     void exportCsv();
     void exportText();
     void loadTargetCsv();
+    /** ターゲット設定を現在の会場（Venue::targetCurve）へ書き戻す（issue #177-2 / P2-4） */
+    void saveTargetToVenue();
     void updateEqGraph(); // Issue #149: グラフ更新
     void refreshTargetTraceCombo(); // 対象トレース選択コンボの更新
     // 既存 EQ（卓・プロセッサーに既に入っている EQ。W7-4 / Issue #164）
@@ -94,6 +99,8 @@ private:
     std::vector<double> weight;
     // CSV読み込みしたターゲット（freq, dB）
     std::vector<std::pair<double, double>> csvTargetPoints;
+    // syncFromVenue() 復元中の再入で会場へ書き戻さないためのガード（issue #177-2）
+    bool syncTargetInProgress = false;
 };
 
 } // namespace eeq::ui

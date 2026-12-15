@@ -11,10 +11,10 @@
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs welcome"></a>
 </p>
 
-> **English Summary:** Easy EQ assistant is an open-source dual-channel acoustic measurement and PA tuning desktop application built with C++20 and JUCE 8 (macOS 12+ Universal Binary & Windows). It provides real-time transfer function (H1 / coherence / phase / Multi-Time-Window), delay & impulse response analysis, RTA/SPL monitoring, PEQ proposal & existing-EQ compensation, reverb/STI analysis, live show mode, and PDF/PNG/HTML report export. Licensed under **GNU AGPLv3** (aligned with JUCE 8 open-source licensing).
+> **English Summary:** Easy EQ Assistant is an open-source dual-channel acoustic measurement and PA tuning desktop application built with C++20 and JUCE 8 (macOS 12+ Universal Binary & Windows). It provides real-time transfer function (H1 / coherence / phase / Multi-Time-Window), delay & impulse response analysis, RTA/SPL monitoring, PEQ proposal & existing-EQ compensation, reverb/STI analysis, live show mode, and PDF/PNG/HTML report export. Licensed under **GNU AGPLv3** (aligned with JUCE 8 open-source licensing).
 
 PA・音響調整用のデュアルチャンネル伝達関数測定・チューニングソフト（C++20 + JUCE 8）です。
-詳細な仕様は [Easy EQ assistant 仕様書.md](Easy%20EQ%20assistant%20%E4%BB%95%E6%A7%98%E6%9B%B8.md)、開発経緯は [docs/PROGRESS.md](docs/PROGRESS.md) を参照してください。
+詳細な仕様は [Easy EQ Assistant 仕様書.md](Easy%20EQ%20Assistant%20%E4%BB%95%E6%A7%98%E6%9B%B8.md)、開発経緯は [docs/PROGRESS.md](docs/PROGRESS.md) を参照してください。
 
 ---
 
@@ -101,7 +101,7 @@ ctest --test-dir build --output-on-failure
 - **UI 文字列**: `src/UI/Strings.h` に集約します。非 ASCII を含むリテラルには必ず `u8` プレフィックスを付けてください（JUCE の `String(const char*)` は ASCII 前提のため文字化けします）。MSVC 向けに `CMakeLists.txt` で `/utf-8` を有効にしています。
 - **アプリアイコン**: `tools/make_icon.swift`（CoreGraphics 描画）で生成します：`swift tools/make_icon.swift assets/icons/icon_1024.png`
 - **macOS マイク権限・TCC**:
-  - 実行ファイル名（`CFBundleExecutable` / `PRODUCT_NAME`）に空白を含めないでください（空白入りだと TCC の帰属処理が壊れ、マイク許可ダイアログが出ずに自動拒否されます。表示名は `cmake/display_name.plist` で `Easy EQ assistant` を維持しています）。
+  - 実行ファイル名（`CFBundleExecutable` / `PRODUCT_NAME`）に空白を含めないでください（空白入りだと TCC の帰属処理が壊れ、マイク許可ダイアログが出ずに自動拒否されます。表示名は `cmake/display_name.plist` で `Easy EQ Assistant` を維持しています）。
   - マイク許可はデバイスオープン前に `AVAudioApplication`（macOS 14+）で要求します（`src/Core/MicPermission.mm`）。ロック画面中は TCC ダイアログを出せず約 1 秒で自動拒否される点に注意してください。
   - Apple フレームワーク（IOKit / AVFoundation 等）を include する際は **JUCE モジュールより必ず先に**読み込んでください（`MacTypes` の `Point` と `juce::Point` の衝突回避のため、`JuceHeader.h` は使わず `src/Core/JuceModules.h` を使用します）。
 - **ASIO 対応（Windows・任意）**: Steinberg の ASIO SDK を `libs/asio_sdk/` に展開すると自動で有効になります（Steinberg のライセンス規約によりリポジトリへはコミットしないでください）。未配置の場合は WASAPI で動作します。

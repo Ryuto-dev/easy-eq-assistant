@@ -1,6 +1,7 @@
 #include "Core/ReportExporter.h"
 #include "Core/ReportPdfBackend.h"
 #include "UI/ReportRenderer.h"
+#include <BuildInfo.h>
 
 #include <ctime>
 
@@ -99,7 +100,7 @@ ExportResult exportReport (const Venue& venue,
             spec.heightPt = layout.pageHeightPt;
             spec.pageCount = static_cast<int> (layout.pages.size());
             spec.title = juce::String (u8"PA 調整レポート - ") + venue.name;
-            spec.author = juce::String (u8"Easy EQ assistant");
+            spec.author = juce::String (u8"Easy EQ Assistant");
 
             // Page painter lambda
             const auto paintPage = [&renderer] (juce::Graphics& g, int pageIndex, juce::Rectangle<float> boundsPt)
@@ -135,7 +136,7 @@ ExportResult exportReport (const Venue& venue,
             spec.heightPt = layout.pageHeightPt;
             spec.pageCount = static_cast<int> (layout.pages.size());
             spec.title = juce::String (u8"PA 調整レポート - ") + venue.name;
-            spec.author = juce::String (u8"Easy EQ assistant");
+            spec.author = juce::String (u8"Easy EQ Assistant");
 
             // Page painter lambda
             const auto paintPage = [&renderer] (juce::Graphics& g, int pageIndex, juce::Rectangle<float> boundsPt)
@@ -161,10 +162,14 @@ ExportResult exportReport (const Venue& venue,
         case ReportFormat::html:
         {
             // Use existing RoomReport HTML generator
-            const auto appVersion = juce::JUCEApplicationBase::isStandaloneApp()
-                                    ? juce::JUCEApplicationBase::getInstance()->getApplicationVersion()
-                                    : juce::String (u8"dev");
-            const auto commitHash = juce::String (u8""); // Could be injected from build system
+            const auto appVersion = env.appVersion.isNotEmpty()
+                                    ? env.appVersion
+                                    : (juce::JUCEApplicationBase::isStandaloneApp()
+                                           ? juce::JUCEApplicationBase::getInstance()->getApplicationVersion()
+                                           : juce::String (u8"dev"));
+            const auto commitHash = env.commitHash.isNotEmpty()
+                                    ? env.commitHash
+                                    : juce::String (eeq::buildinfo::commit);
 
             auto reportData = eeq::core::report::collect (venue, appVersion, commitHash);
 

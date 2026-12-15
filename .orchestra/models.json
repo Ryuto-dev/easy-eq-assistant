@@ -9,13 +9,18 @@
         "opencode/deepseek-v4.1-flash-free",
         "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
         "sakura/preview/GLM-5.3-Flash",
+        "google/gemini-4-hydrogen",
+        "google/gemini-3.8-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash-lite",
         "sakura/preview/DeepSeek-V4.1-Flash-1017",
         "nvidia/z-ai/glm-5.3-flash"
       ],
       "constraints": [
         "OpenCode Zen (-free) は必ず OpenCode 本体経由で呼び出す（直接API叩きは403）",
         "NIM の deepseek-ai/deepseek-v4.1-flash と z-ai/glm-5.3 (無印) は Deprecated のため使用禁止",
-        "さくら AI Engine はプロンプトキャッシュ非対応・月3000回上限のため単発・退避用"
+        "さくら AI Engine はプロンプトキャッシュ非対応・月3000回上限のため単発・退避用",
+        "Google Gemini (google/*) は RPM/TPM/RPD 上限が厳しいため（Hydrogen/3.8/3.6 は RPD 20）、OpenCode/OpenRouter 枠切れ時の退避先として使う"
       ]
     },
     "reviewer": {
@@ -24,6 +29,8 @@
       "models": [
         "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
         "opencode/beam-free",
+        "google/gemini-4-hydrogen",
+        "google/gemini-3.8-flash",
         "sakura/preview/Kimi-K2.7-Code",
         "sakura/gpt-oss-120b"
       ],
@@ -37,6 +44,7 @@
       "description": "超高速テキスト雑務（要約・コミット文・型エラー整形・探索補助）",
       "models": [
         "opencode/nemotron-3.5-lightning-free",
+        "google/gemini-3.5-flash-lite",
         "openrouter/nvidia/nemotron-3.5-lightning:free"
       ]
     },
@@ -45,10 +53,19 @@
       "description": "スクリーンショット・UI確認（読み取り専用）",
       "models": [
         "opencode/nemotron-3.5-super-vl-free",
+        "google/gemini-3.8-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash-lite",
         "nvidia/z-ai/glm-5.3-flash",
         "openrouter/nvidia/nemotron-3.5-super-vl:free"
       ]
     }
+  },
+  "rate_limits": {
+    "google/gemini-4-hydrogen": { "rpm": 5, "tpm": 250000, "rpd": 20 },
+    "google/gemini-3.8-flash": { "rpm": 5, "tpm": 250000, "rpd": 20 },
+    "google/gemini-3.6-flash": { "rpm": 5, "tpm": 250000, "rpd": 20 },
+    "google/gemini-3.5-flash-lite": { "rpm": 15, "tpm": 250000, "rpd": 500 }
   },
   "extension_slots": {
     "mistral_education": {

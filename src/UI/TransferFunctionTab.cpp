@@ -2,6 +2,7 @@
 #include "SweepSession.h"
 
 #include "../Core/Exporters.h"
+#include "../Core/SnapshotService.h"
 #include "Buttons.h"
 #include "Strings.h"
 #include "Theme.h"
@@ -129,7 +130,7 @@ private:
                 const auto rawPhasePoints = eeq::dsp::smoothToLogGrid (
                     *request.frame, request.smoothing, request.viewMin,
                     std::min (request.viewMax, request.frame->sampleRate * 0.5),
-                    request.plotWidth, 80.0f, 0.0);
+                    request.plotWidth, 80.0f, request.frame->residualDelayFor (0.0));
 
                 calculated = std::make_shared<std::vector<eeq::dsp::GridPoint>> (
                     eeq::ui::mergeMagnitudeWithRawPhase (*calculated, rawPhasePoints));
@@ -1367,29 +1368,32 @@ void TransferFunctionTab::showSaveSnapshotDialog()
             if (result != 1)
                 return;
 
-            eeq::core::Snapshot snapshot;
-            snapshot.name = safeWindow->getTextEditorContents ("name");
+            // 保存手順（色割り当て・補正適用・履歴・一覧追加）は SnapshotService に集約（P3-2）
+            eeq::core::SnapshotService::Request request;
+            request.name = safeWindow->getTextEditorContents ("name");
+            request.note = safeWindow->getTextEditorContents ("note");
 
-            if (snapshot.name.isEmpty())
-                snapshot.name = juce::Time::getCurrentTime().formatted ("%H:%M:%S");
-
-            snapshot.note = safeWindow->getTextEditorContents ("note");
             const auto micPointText = safeWindow->getComboBoxComponent ("micPoint")->getText();
-            snapshot.micPoint = (micPointText == strings::notSelected) ? juce::String() : micPointText; // 未選択時は空文字を保存
-            snapshot.systemName = safeThis->ctx.state.currentSystemName; // 系統名は自動で付く（仕様 3.3.4）
-            snapshot.temperatureC = safeThis->ctx.state.airTemperatureC.load();
-            snapshot.timestamp = juce::Time::getCurrentTime();
-
-            // 既定パレットから色を順に割り当てる
-            const int paletteCount = 6;
-            snapshot.colour = theme::get ((theme::ColourId) ((int) theme::ColourId::snapshotPalette1
-                                                           + safeThis->ctx.project.snapshots().size() % paletteCount));
+            request.micPoint = (micPointText == strings::notSelected) ? juce::String() : micPointText; // 未選択時は空文字を保存
+            request.systemName = safeThis->ctx.state.currentSystemName; // 系統名は自動で付く（仕様 3.3.4）
+            request.temperatureC = safeThis->ctx.state.airTemperatureC.load();
+            request.delaySamples = safeThis->ctx.state.appliedDelaySamples.load();
+            request.loopbackEnabled = safeThis->ctx.state.loopbackEnabled.load();
+            request.referenceMode = safeThis->ctx.currentReferenceMode();
 
             if (const auto latest = safeThis->ctx.latestDisplayFrame()) // 画面に出ているのと同じもの（MTW なら MTW）
-                snapshot.frame = *latest;
-            snapshot.delaySamples = safeThis->ctx.state.appliedDelaySamples.load();
+                request.frame = *latest;
 
-            if (snapshot.frame.averages == 0)
+            if (const auto& micCalibration = safeThis->ctx.state.micCalibration)
+                request.micCalibration = micCalibration.get();
+
+            // 既定パレットから色を順に割り当てる（テーマの明暗を保つため UI 側で色を渡す）
+            for (int i = 0; i < (int) request.palette.size(); ++i)
+                request.palette[(size_t) i] = theme::get ((theme::ColourId) ((int) theme::ColourId::snapshotPalette1 + i));
+
+            request.snapshotVersion = &safeThis->ctx.state.snapshotVersion;
+
+            if (request.frame.averages == 0)
             {
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
                     strings::snapshotDialogTitle,
@@ -1398,26 +1402,16 @@ void TransferFunctionTab::showSaveSnapshotDialog()
                 return;
             }
 
-            // 画面と同じ補正を適用してから保存する（issue #32）:
-            // 表示・EQ案・保存データの3つが同じものを指すようにする。
-            // 補正済みであることも .eea に記録する
-            if (safeThis->ctx.correction.isActive() && safeThis->ctx.state.loopbackEnabled.load()
-                && safeThis->ctx.correction.matches (snapshot.frame, safeThis->ctx.currentReferenceMode()))
+            const auto saved = eeq::core::SnapshotService::saveSnapshot (safeThis->ctx.project, safeThis->ctx.correction, request);
+
+            if (! saved.ok)
             {
-                eeq::dsp::SpectrumFrame corrected;
-                safeThis->ctx.correction.apply (snapshot.frame, corrected, true);
-                snapshot.frame = corrected;
-                snapshot.correctionApplied = true;
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
+                    strings::snapshotDialogTitle, saved.error, strings::okButton, safeThis.getComponent(), nullptr);
+                return;
             }
 
-            // マイク補正も表示と同じようにかけて保存する
-            safeThis->ctx.state.applyMicCalibration (snapshot.frame);
-
-            auto& snapshots = safeThis->ctx.project.snapshots();
-            safeThis->ctx.project.currentSession().notePhaseFrame (snapshot.frame);
-            snapshots.push_back (std::move (snapshot));
-            safeThis->ctx.state.snapshotVersion.fetch_add (1);
-            safeThis->snapshotList.selectRow ((int) snapshots.size() - 1);
+            safeThis->snapshotList.selectRow (saved.index);
             safeThis->refreshSnapshotList();
         }), true);
 }

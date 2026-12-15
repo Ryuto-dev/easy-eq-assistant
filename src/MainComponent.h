@@ -75,6 +75,8 @@ private:
     void saveProjectIfPossible();
     /** Esc / Shift+Esc 共通処理。本番モード・モーダル状態・緊急停止の判定を一元化する。 */
     bool handleEscapeKey (const juce::KeyPress& key);
+    /** LiveModeOverlay の SPL 履歴から LiveSplSummary を構築（T044: オートメーション report 用） */
+    eeq::core::report_v2::LiveSplSummary buildLiveSplSummary();
 
     enum Page { pageSetup = 0, pageMeasure, pageDelay, pageEq, pageApply,
                 pageRta = 10, pageLimit, pageTools, pageVenue, pageReverb, pageLog };
@@ -163,6 +165,7 @@ private:
     juce::Time lastAutoSave; // 定期オートセーブ用（issue #38）
     std::shared_ptr<std::atomic_bool> saveInFlight
         { std::make_shared<std::atomic_bool> (false) }; // 保存の二重実行防止（issue #58）
+    int lastSyncedVenueIndex = 0; // 会場切替検知用（T044: EQTab 同期）
 
     static constexpr int bottomBarHeight = 60;
     static constexpr int inspectorWidth = 244;

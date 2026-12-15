@@ -22,7 +22,9 @@ struct CoherenceSummary
 {
     CoherenceSummary summary;
 
-    if (frame.averages <= 0 || frame.fftSize <= 0 || frame.sampleRate <= 0.0
+    // 平均1回の未確定フレーム（コヒーレンス全 bin 0）では偽の低コヒーレンス警告を
+    // 出さないよう hasReliableCoherence() で判定する（#176-2）
+    if (! frame.hasReliableCoherence() || frame.fftSize <= 0 || frame.sampleRate <= 0.0
         || frame.coherence.empty() || minFrequencyHz > maxFrequencyHz)
         return summary;
 

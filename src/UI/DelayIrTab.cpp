@@ -10,63 +10,11 @@
 #include "../DSP/SystemAlignment.h"
 #include "Buttons.h"
 #include "Strings.h"
+#include "SweepSession.h"
 #include "Theme.h"
 
 namespace eeq::ui
 {
-
-// 系統リストのモデル
-class DelayIrTab::SystemListModel : public juce::ListBoxModel
-{
-public:
-    explicit SystemListModel (DelayIrTab& ownerIn) : owner (ownerIn) {}
-
-    int getNumRows() override
-    {
-        return (int) owner.ctx.project.currentVenue().systems.size();
-    }
-
-    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected) override
-    {
-        const auto& systems = owner.ctx.project.currentVenue().systems;
-
-        if (rowNumber < 0 || rowNumber >= (int) systems.size())
-            return;
-
-        const auto& system = systems[(size_t) rowNumber];
-
-        g.fillAll (rowIsSelected ? theme::get (theme::ColourId::control)
-                                 : theme::get (theme::ColourId::panelBackground));
-
-        g.setColour (system.colour);
-        g.fillRoundedRectangle (6.0f, (float) height / 2 - 6.0f, 12.0f, 12.0f, 2.0f);
-
-        g.setColour (theme::get (theme::ColourId::text));
-        g.setFont (juce::Font (juce::FontOptions (12.5f)));
-        g.drawText (system.name + "  (ch" + juce::String (system.outputChannel + 1) + ")",
-                    24, 0, width - 28, height, juce::Justification::centredLeft);
-
-        if (rowNumber == owner.exciteTarget)
-        {
-            g.setColour (theme::get (theme::ColourId::accent));
-            g.drawText (u8"◀", width - 24, 0, 20, height, juce::Justification::centred);
-        }
-    }
-
-    void listBoxItemDoubleClicked (int rowNumber, const juce::MouseEvent&) override
-    {
-        owner.setExciteTarget (rowNumber);
-    }
-
-    void selectedRowsChanged (int) override
-    {
-        // 選択が変わったら名前/出力chの編集欄へ反映する（issue #15）
-        owner.refreshSystemEditors();
-    }
-
-private:
-    DelayIrTab& owner;
-};
 
 DelayIrTab::DelayIrTab (UiContext& context)
     : ctx (context)
@@ -159,8 +107,16 @@ DelayIrTab::DelayIrTab (UiContext& context)
     irHoldToggle.onClick = [this]
     {
         irClipHold = irHoldToggle.getToggleState();
-        if (! irClipHold)
+        if (irClipHold)
+        {
+            if (cachedIr)
+                heldIr = std::make_unique<eeq::dsp::ImpulseResponse> (*cachedIr);
+        }
+        else
+        {
             heldIr.reset();
+        }
+        repaint();
     };
     styleToggle (irHoldToggle);
     addAndMakeVisible (irHoldToggle);
@@ -236,32 +192,48 @@ DelayIrTab::DelayIrTab (UiContext& context)
     irExportButton.setButtonText (strings::exportIrWav);
     irExportButton.onClick = [this]
     {
-        // 最新の測定から IR を作って書き出す（仕様 6.2: 32bit float WAV）
-        eeq::dsp::SpectrumFrame frame;
-        ctx.engine.getMeasurement().copyLatestResult (frame);
+        // 書き出し対象の IR を決定する（優先順位: heldIr > cachedIr > 最新測定フレーム）
+        std::shared_ptr<eeq::dsp::ImpulseResponse> irToExport;
 
-        if (frame.averages == 0)
+        if (irClipHold && heldIr && ! heldIr->samples.empty())
         {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
-                strings::snapshotExportTitle,
-                juce::String (u8"測定結果がまだありません。測定を開始してから IR を書き出してください。"),
-                strings::okButton, this, nullptr);
-            return;
+            // IR保持中は保持中の IR をそのまま書き出す
+            irToExport = std::make_shared<eeq::dsp::ImpulseResponse> (*heldIr);
+        }
+        else if (cachedIr && ! cachedIr->samples.empty())
+        {
+            irToExport = std::make_shared<eeq::dsp::ImpulseResponse> (*cachedIr);
+        }
+        else
+        {
+            // 最新の測定フレームから構築
+            eeq::dsp::SpectrumFrame frame;
+            ctx.engine.getMeasurement().copyLatestResult (frame);
+
+            if (frame.averages == 0)
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
+                    strings::snapshotExportTitle,
+                    juce::String (u8"測定結果がまだありません。測定を開始してから IR を書き出してください。"),
+                    strings::okButton, this, nullptr);
+                return;
+            }
+
+            irToExport = std::make_shared<eeq::dsp::ImpulseResponse> (eeq::dsp::buildImpulseResponse (frame));
         }
 
         auto chooser = std::make_shared<juce::FileChooser> ("impulse_response.wav",
                                                             juce::File::getSpecialLocation (juce::File::userDocumentsDirectory),
                                                             "*.wav");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-            [chooser, frame] (const juce::FileChooser& fc)
+            [chooser, irToExport] (const juce::FileChooser& fc)
             {
                 const auto file = fc.getResult();
 
                 if (file == juce::File())
                     return;
 
-                const auto error = eeq::core::exporters::writeImpulseResponseWav (
-                    eeq::dsp::buildImpulseResponse (frame), file);
+                const auto error = eeq::core::exporters::writeImpulseResponseWav (*irToExport, file);
 
                 if (error.isNotEmpty())
                     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
@@ -371,155 +343,8 @@ DelayIrTab::DelayIrTab (UiContext& context)
     rightContent.addAndMakeVisible (loopbackStatusLabel);
 
     // ---- 系統管理（仕様 3.3.4）----
-    systemsTitle.setText (strings::systemsSection, juce::dontSendNotification);
-    styleLabel (systemsTitle, 13.0f, false);
-    rightContent.addAndMakeVisible (systemsTitle);
-
-    systemsHint.setText (strings::systemsMuteOthersHint, juce::dontSendNotification);
-    styleLabel (systemsHint, 12.0f);
-    rightContent.addAndMakeVisible (systemsHint);
-
-    styleButton (systemsAddButton);
-    systemsAddButton.setButtonText (strings::systemsAddButton);
-    systemsAddButton.onClick = [this]
-    {
-        auto& systems = ctx.project.currentVenue().systems;
-        const int paletteCount = 6;
-        eeq::core::SpeakerSystemInfo system;
-        system.name = juce::String (u8"系統") + juce::String (systems.size() + 1);
-
-        // 未使用の最小出力chを割り当てる（issue #15: すべて ch0 固定だと個別測定が成立しない）
-        uint64_t used = 0;
-
-        for (const auto& existing : systems)
-            used |= (uint64_t) 1 << juce::jlimit (0, 63, existing.outputChannel);
-
-        int freeChannel = 0;
-
-        while (freeChannel < 64 && (used & ((uint64_t) 1 << freeChannel)) != 0)
-            ++freeChannel;
-
-        system.outputChannel = freeChannel;
-        system.colour = theme::get ((theme::ColourId) ((int) theme::ColourId::snapshotPalette1
-                                                     + systems.size() % paletteCount));
-        systems.push_back (system);
-        saveSystemsToVenue();
-        rebuildSystemList();
-        systemList.selectRow ((int) systems.size() - 1);
-        refreshSystemEditors();
-    };
-    rightContent.addAndMakeVisible (systemsAddButton);
-
-    styleButton (systemsRemoveButton);
-    systemsRemoveButton.setButtonText (strings::systemsRemoveButton);
-    systemsRemoveButton.onClick = [this]
-    {
-        auto& systems = ctx.project.currentVenue().systems;
-        const auto selected = systemList.getSelectedRow();
-
-        if (selected >= 0 && selected < (int) systems.size())
-        {
-            // Issue #148: 削除確認ダイアログ
-            juce::Component::SafePointer<DelayIrTab> safeThis { this };
-            juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon,
-                strings::systemsSection, strings::confirmDeleteSystem,
-                strings::okButton, strings::cancelButton, this,
-                juce::ModalCallbackFunction::create ([safeThis, selected] (int result) mutable
-                {
-                    if (safeThis == nullptr || result == 0)
-                        return;
-
-                    auto& sys = safeThis->ctx.project.currentVenue().systems;
-                    if (selected >= 0 && selected < (int) sys.size())
-                    {
-                        sys.erase (sys.begin() + selected);
-                        safeThis->saveSystemsToVenue();
-
-                        // 測定対象の印とルーティングを、消した系統に残さない（issue #140）
-                        auto& target = safeThis->exciteTarget;
-
-                        if (target == selected)
-                            safeThis->setExciteTarget (-1);
-                        else if (target > selected)
-                            --target;
-                        else if (target < 0)
-                            safeThis->setExciteTarget (-1); // 「全体」のマスクから消した系統の ch を外す
-
-                        safeThis->rebuildSystemList();
-                    }
-                }));
-        }
-    };
-    rightContent.addAndMakeVisible (systemsRemoveButton);
-
-    styleButton (systemsAllButton);
-    systemsAllButton.setButtonText (strings::systemsAll);
-    systemsAllButton.onClick = [this] { setExciteTarget (-1); };
-    rightContent.addAndMakeVisible (systemsAllButton);
-
-    // 選択中の系統を測定対象にする（ダブルクリックと同じ。見つけやすいようボタンも置く: issue #149）
-    styleAccentButton (systemsTargetButton);
-    systemsTargetButton.setButtonText (strings::systemsSetTarget);
-    systemsTargetButton.setTooltip (strings::systemsSetTargetTooltip);
-    systemsTargetButton.onClick = [this]
-    {
-        const auto selected = systemList.getSelectedRow();
-
-        if (selected >= 0 && selected < (int) ctx.project.currentVenue().systems.size())
-            setExciteTarget (selected);
-    };
-    rightContent.addAndMakeVisible (systemsTargetButton);
-
-    systemListModel = std::make_unique<SystemListModel> (*this);
-    systemList.setModel (systemListModel.get());
-    systemList.setColour (juce::ListBox::backgroundColourId, theme::get (theme::ColourId::panelBackground));
-    systemList.setRowHeight (22);
-    rightContent.addAndMakeVisible (systemList);
-
-    // ---- 系統の編集（名前・出力ch。issue #15）----
-    styleTextEditor (systemNameEditor);
-    systemNameEditor.setTextToShowWhenEmpty (juce::String (u8"系統名"),
-                                             theme::get (theme::ColourId::textDim));
-    systemNameEditor.onTextChange = [this]
-    {
-        const auto row = systemList.getSelectedRow();
-        auto& systems = ctx.project.currentVenue().systems;
-
-        if (row >= 0 && row < (int) systems.size())
-        {
-            const auto newName = systemNameEditor.getText().trim();
-
-            if (newName.isNotEmpty() && newName != systems[(size_t) row].name)
-            {
-                systems[(size_t) row].name = newName;
-                saveSystemsToVenue();
-                systemList.updateContent();
-            }
-        }
-    };
-    rightContent.addAndMakeVisible (systemNameEditor);
-
-    styleCombo (systemChannelCombo);
-    systemChannelCombo.onChange = [this]
-    {
-        const auto row = systemList.getSelectedRow();
-        auto& systems = ctx.project.currentVenue().systems;
-        const auto channel = systemChannelCombo.getSelectedId() - 1;
-
-        if (row >= 0 && row < (int) systems.size() && channel >= 0
-            && channel != systems[(size_t) row].outputChannel)
-        {
-            systems[(size_t) row].outputChannel = channel;
-            saveSystemsToVenue();
-            systemList.updateContent();
-
-            // 測定対象がこの系統だった場合はルーティングも張り直す
-            if (exciteTarget == row && channel >= 0 && channel < 64)
-                ctx.engine.setOutputRoutingMask ((uint64_t) 1 << channel);
-        }
-    };
-    rightContent.addAndMakeVisible (systemChannelCombo);
-    refreshChannelComboChoices();
+    // 追加/削除/名前・ch編集/測定対象の選択 UI は「入れる値」画面とステータス帯へ集約した（P3-4）。
+    // この画面には重複した CRUD を置かない（系統比較のクロスオーバー入力は下の比較カードで扱う）。
 
     // ---- 系統比較（3.3.1 / 3.3.3 / 3.3.5）----
     compareTitle.setText (strings::compareSection, juce::dontSendNotification);
@@ -581,7 +406,7 @@ DelayIrTab::DelayIrTab (UiContext& context)
     {
         // 0 = 未入力（測定カーブの交差から自動推定）
         ctx.project.currentVenue().subCrossoverHz = compareCrossoverEditor.getText().trim().getDoubleValue();
-        saveSystemsToVenue(); // 会場データの変更フラグ（実保存はプロジェクト保存時）
+        ctx.state.snapshotVersion.fetch_add (1); // 会場データの変更フラグ（実保存はプロジェクト保存時）
         updateCompare();
     };
     rightContent.addAndMakeVisible (compareCrossoverEditor);
@@ -621,14 +446,13 @@ DelayIrTab::DelayIrTab (UiContext& context)
     // 気温（仕様 3.3.2: 既定 20 ℃。UIからの変更はすべての換算に反映する）
     updateDelayReadout();
     updateLoopbackUi();
-    rebuildSystemList();
     syncCrossoverEditorFromVenue(); // 会場メモのクロスオーバーを入力欄へ反映（プロジェクト復元後）
 
     // IR再構築ワーカーを開始（issue #65）
     irWorker.start();
 }
 
-DelayIrTab::~DelayIrTab() = default; // SystemListModel の完全型が必要（unique_ptr）
+DelayIrTab::~DelayIrTab() = default;
 
 // IR再構築をバックグラウンドワーカーに要求（issue #65）
 void DelayIrTab::requestIrRebuild (const eeq::dsp::SpectrumFrame& frame)
@@ -666,8 +490,8 @@ void DelayIrTab::checkIrRebuildResult()
     {
         cachedIr = std::move (result.ir);
 
-        // Issue #142: IR保持
-        if (irClipHold && cachedIr)
+        // Issue #142: IR保持 - 既に保持中の heldIr があれば上書きしない
+        if (irClipHold && ! heldIr && cachedIr)
             heldIr = std::make_unique<eeq::dsp::ImpulseResponse> (*cachedIr);
 
         // cachedIrAverages 等は requestIrRebuild 側で更新するが、ここでも念のため
@@ -685,10 +509,6 @@ void DelayIrTab::checkIrRebuildResult()
 
 void DelayIrTab::timerTick()
 {
-    // デバイスが開き直されたら出力chの選択肢を作り直す（issue #15）
-    if (ctx.engine.getDeviceGeneration() != seenDeviceGenerationForChannels)
-        refreshChannelComboChoices();
-
     // ループバック校正の自動進行（issue #17/#31/#55）
     processLoopbackRanging();
     trackDelayStep();
@@ -697,10 +517,64 @@ void DelayIrTab::timerTick()
     // IR再構築ワーカーの結果をチェック（issue #65: バックグラウンドで重いFFTを実行）
     checkIrRebuildResult();
 
-    // IRの再構築が必要か（平均数・幅・FFTサイズが変わったら）
-    auto framePtr = ctx.engine.getMeasurement().getLatestFrame();
-    if (framePtr)
-        requestIrRebuild (*framePtr);
+    // #186-3: スイープ結果表示中は生のスイープ IR（因果部分のみ）から cachedIr を構築する
+    if (ctx.sweep != nullptr && ctx.sweep->isShowingResult())
+    {
+        auto sweepImp = ctx.sweep->getImpulse();
+        if (sweepImp != nullptr && ! sweepImp->ir.empty())
+        {
+            if (ctx.sweep->getResultVersion() != lastSweepIrVersion)
+            {
+                // 新しいスイープ結果が出たら、生 IR から因果部分だけ切り出して cachedIr を作る
+                lastSweepIrVersion = ctx.sweep->getResultVersion();
+
+                auto ir = std::make_unique<eeq::dsp::ImpulseResponse>();
+                const int n = (int) sweepImp->ir.size();
+                const int halfN = n / 2;
+
+                // tailSeconds に基づくテール長（最低 2 秒、最大は halfN）
+                const auto tailSec = std::max (2.0, ctx.sweep->tailSeconds);
+                const int causalLen = juce::jlimit (1, halfN,
+                    sweepImp->peakIndex + (int) std::lround (sweepImp->sampleRate * tailSec));
+
+                ir->samples.assign (sweepImp->ir.begin(), sweepImp->ir.begin() + causalLen);
+                ir->sampleRate = sweepImp->sampleRate;
+
+                // peakValue: 因果区間の絶対値最大
+                float peakVal = 0.0f;
+                for (int i = 0; i < causalLen; ++i)
+                    peakVal = std::max (peakVal, std::abs (ir->samples[(size_t) i]));
+                ir->peakValue = peakVal;
+
+                // peakTimeSamples: サブサンプル補間済みピーク位置
+                ir->peakTimeSamples = (double) sweepImp->peakIndex
+                                    + eeq::dsp::subsamplePeakOffset (sweepImp->ir.data(), causalLen, sweepImp->peakIndex);
+
+                cachedIr = std::move (ir);
+
+                // IR保持中なら heldIr も更新（上書きしない）
+                if (irClipHold && ! heldIr && cachedIr)
+                    heldIr = std::make_unique<eeq::dsp::ImpulseResponse> (*cachedIr);
+
+                repaint();
+            }
+        }
+        else
+        {
+            // sweepImp が無効ならバージョンをリセット
+            lastSweepIrVersion = -1;
+        }
+    }
+    else
+    {
+        // スイープ結果表示中でないときはバージョンをリセットし、従来通り IR 再構築を要求
+        lastSweepIrVersion = -1;
+
+        // IRの再構築が必要か（平均数・幅・FFTサイズが変わったら）
+        auto framePtr = ctx.engine.getMeasurement().getLatestFrame();
+        if (framePtr)
+            requestIrRebuild (*framePtr);
+    }
 
     // ---- 温度変化による遅延のずれ予測（仕様 3.8）----
     // 遅延を適用したときの気温を基準に、現在の気温でのずれを計算する
@@ -878,34 +752,41 @@ void DelayIrTab::paint (juce::Graphics& g)
     if (showEtc)
     {
         // ETC（対数エンベロープ。仕様 3.3）
-        float maxDb = -300.0f, minDb = 0.0f;
-        std::vector<float> etc (ir.samples.size());
+        // 表示範囲 [t0, t1] に対応するサンプル範囲だけを走査して maxDb を計算
+        // （1M サンプル IR でも一瞬で描画できる）
+        const auto startSample = (size_t) juce::jlimit (0, (int) ir.samples.size() - 1,
+            (int) std::floor (t0 * sampleRate / 1000.0));
+        const auto endSample = (size_t) juce::jlimit (1, (int) ir.samples.size(),
+            (int) std::ceil (t1 * sampleRate / 1000.0));
 
-        for (size_t i = 0; i < ir.samples.size(); ++i)
+        float maxDb = -300.0f, minDb = 0.0f;
+        std::vector<float> etc (endSample - startSample);
+
+        for (size_t idx = 0, i = startSample; i < endSample; ++idx, ++i)
         {
-            etc[i] = 20.0f * std::log10 (juce::jmax (std::abs (ir.samples[i]), 1.0e-6f));
-            maxDb = std::max (maxDb, etc[i]);
-            minDb = std::min (minDb, etc[i]);
+            etc[idx] = 20.0f * std::log10 (juce::jmax (std::abs (ir.samples[i]), 1.0e-6f));
+            maxDb = std::max (maxDb, etc[idx]);
+            minDb = std::min (minDb, etc[idx]);
         }
+
+        // maxDb の基準には ir.peakValue または可視範囲最大を使う
+        if (ir.peakValue > 0.0)
+            maxDb = std::max (maxDb, 20.0f * std::log10 (juce::jmax ((float) ir.peakValue, 1.0e-6f)));
 
         minDb = std::max (minDb, maxDb - 80.0f);
 
         auto etcY = [&] (float db)
         { return irArea.getBottom() - (db - minDb) / std::max (1.0f, maxDb - minDb) * (irArea.getHeight() - 24.0f); };
 
-        // 1 ピクセルの列ごとに最大値を取ってエンベロープとして描く（全サンプルを結ぶと塗りつぶしに見える）
+        // 1 ピクセルの列ごとに最大値を取ってエンベロープとして描く
         const auto columns = juce::jmax (1, (int) irArea.getWidth());
         std::vector<float> columnMax ((size_t) columns, -1.0e9f);
 
-        for (size_t i = 0; i < ir.samples.size(); ++i)
+        for (size_t idx = 0, i = startSample; i < endSample; ++idx, ++i)
         {
             const auto timeMs = (double) i * 1000.0 / sampleRate;
-
-            if (timeMs < t0 || timeMs > t1)
-                continue;
-
             const auto column = juce::jlimit (0, columns - 1, (int) (timeToX (timeMs) - irArea.getX()));
-            columnMax[(size_t) column] = std::max (columnMax[(size_t) column], etc[i]);
+            columnMax[(size_t) column] = std::max (columnMax[(size_t) column], etc[idx]);
         }
 
         juce::Path fill;
@@ -1290,6 +1171,7 @@ void DelayIrTab::clearDisplayedData()
     irHoldToggle.setToggleState (false, juce::dontSendNotification);
     lastIrFramePointer = nullptr;
     cachedIrAverages = -1;
+    lastSweepIrVersion = -1; // #186-3
     tracker.reset();
     trackFollowEnabled = false;
     trackFollowToggle.setToggleState (false, juce::dontSendNotification);
@@ -1345,6 +1227,19 @@ void DelayIrTab::startLoopbackMeasurement()
 
     auto& measurement = ctx.engine.getMeasurement();
 
+    // #184-3: FIFO 設定が 1 または 2 のとき（requiredAverages = 4）はデッドロックするので、
+    // 開始前ガードで防ぐ
+    const auto cap = measurement.getAverageCapacity();
+    const auto req = eeq::core::DelayService::loopbackRequiredAverages (cap);
+    if (cap < req)
+    {
+        loopbackStatusLabel.setText (juce::String (u8"ループバック校正には平均回数 4 以上（FIFO 4 以上、または指数・累積平均）が必要です"),
+                                     juce::dontSendNotification);
+        loopbackStatusLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::danger));
+        eeq::log::write ("loopback: aborted, average capacity " + juce::String (cap) + " < required " + juce::String (req));
+        return;
+    }
+
     // 往復遅延だけの系を測るので、Ref の遅延補償は一時的に外す（issue #106）。
     // 遅延検出後は loopbackTempRefDelaySamples に仮適用する（W5-1）
     ctx.state.suspendReferenceDelay.store (true);
@@ -1359,13 +1254,20 @@ void DelayIrTab::startLoopbackMeasurement()
     ctx.engine.startExcitation();
 
     loopbackPhase = LoopbackPhase::rangingDelay;
-    loopbackDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (12.0);
     loopbackPhaseStart = juce::Time::getCurrentTime();
+
+    // 動的タイムアウト計算: avgSeconds = (req + 1) * (fftSize * 0.5) / sampleRate
+    const auto fftSize = measurement.getFftSize();
+    const auto sampleRate = measurement.getSampleRate();
+    const auto avgSeconds = (double) (req + 1) * ((double) fftSize * 0.5) / std::max (1.0, sampleRate);
+    const auto initialTimeoutSec = std::max (12.0, 4.0 + avgSeconds * 1.6 + 3.0);
+    loopbackDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (initialTimeoutSec);
+
     loopbackMeasureButton.setEnabled (false);
     loopbackMeasureButton.setButtonText (strings::loopbackMeasuring);
     loopbackStatusLabel.setText (juce::String (u8"ループバックを測定中です（出力→入力をケーブルで接続してください）"),
                                  juce::dontSendNotification);
-    eeq::log::write ("loopback: measurement started (ranging delay)");
+    eeq::log::write ("loopback: measurement started (ranging delay), avgSeconds=" + juce::String (avgSeconds, 2) + ", timeout=" + juce::String (initialTimeoutSec, 1) + "s");
 }
 
 void DelayIrTab::finishLoopbackMeasurement()
@@ -1386,11 +1288,11 @@ void DelayIrTab::finishLoopbackMeasurement()
     const auto requiredAverages = eeq::core::DelayService::loopbackRequiredAverages (measurement.getAverageCapacity());
     const auto detail = eeq::core::DelayService::validateLoopbackFrameDetailed (frame, requiredAverages);
 
-    // 推定遅延（診断表示用）。不合格でも「何サンプルで見えていたか」を残す
-    auto estimate = measurement.estimateCurrentDelay (false);
+    // #184-4: ループバック校正のピンクノイズ遅延推定を PHAT 優先・非 PHAT フォールバックにする
+    auto estimate = measurement.estimateCurrentDelay (true);
 
     if (! estimate.valid)
-        estimate = measurement.estimateCurrentDelay (true);
+        estimate = measurement.estimateCurrentDelay (false);
 
     if (detail.error.isNotEmpty())
     {
@@ -1511,10 +1413,11 @@ void DelayIrTab::processLoopbackRanging()
         if ((now - loopbackPhaseStart).inSeconds() < 0.9)
             return;
 
-        auto estimate = measurement.estimateCurrentDelay (false);
+        // #184-4: PHAT 優先・非 PHAT フォールバック
+        auto estimate = measurement.estimateCurrentDelay (true);
 
         if (! estimate.valid)
-            estimate = measurement.estimateCurrentDelay (true);
+            estimate = measurement.estimateCurrentDelay (false);
 
         if (estimate.valid && std::isfinite (estimate.delaySamples) && estimate.delaySamples >= 0.0)
         {
@@ -1524,12 +1427,19 @@ void DelayIrTab::processLoopbackRanging()
             measurement.resetAverages();
             loopbackPhase = LoopbackPhase::averaging;
 
+            // #184-3: rangingDelay → averaging 遷移時にも動的タイムアウトを再設定
+            const auto fftSize = measurement.getFftSize();
+            const auto sampleRate = measurement.getSampleRate();
+            const auto avgSeconds = (double) (requiredAverages + 1) * ((double) fftSize * 0.5) / std::max (1.0, sampleRate);
+            const auto averagingTimeoutSec = std::max (10.0, avgSeconds * 1.6 + 3.0);
+            loopbackDeadline = now + juce::RelativeTime::seconds (averagingTimeoutSec);
+
             loopbackStatusLabel.setText (juce::String (u8"往復遅延 ")
                                              + juce::String (hardwareDelaySamples, 1)
                                              + juce::String (u8" サンプルを検出。平均を取っています…"),
                                          juce::dontSendNotification);
             eeq::log::write ("loopback: ranging estimated hardware delay="
-                             + juce::String (hardwareDelaySamples, 2) + " samples (averaging)");
+                             + juce::String (hardwareDelaySamples, 2) + " samples (averaging), timeout=" + juce::String (averagingTimeoutSec, 1) + "s");
             return;
         }
 
@@ -1608,91 +1518,6 @@ void DelayIrTab::autoDelayStep()
     const auto ms = eeq::acoustics::delayMsForSamples (estimate.delaySamples, ctx.engine.getCurrentSampleRate());
     trackStatusLabel.setText (strings::delayAutoApplied + juce::String (ms, 2) + " ms", juce::dontSendNotification);
     eeq::log::write ("delay: auto-applied at measurement start (" + juce::String (estimate.delaySamples, 2) + " samples)");
-}
-
-void DelayIrTab::rebuildSystemList()
-{
-    systemList.updateContent();
-}
-
-void DelayIrTab::refreshChannelComboChoices()
-{
-    // 開かれている出力chから選択肢を作る（issue #15）
-    juce::Array<int> indices;
-    juce::StringArray names;
-    ctx.engine.getOpenedOutputChannels (indices, names);
-
-    const auto currentId = systemChannelCombo.getSelectedId();
-    systemChannelCombo.clear (juce::dontSendNotification);
-
-    for (int i = 0; i < indices.size(); ++i)
-        systemChannelCombo.addItem (names[i], indices[i] + 1);
-
-    if (currentId > 0)
-        systemChannelCombo.setSelectedId (currentId, juce::dontSendNotification);
-
-    seenDeviceGenerationForChannels = ctx.engine.getDeviceGeneration();
-}
-
-void DelayIrTab::refreshSystemEditors()
-{
-    const auto row = systemList.getSelectedRow();
-    auto& systems = ctx.project.currentVenue().systems;
-
-    const auto enabled = row >= 0 && row < (int) systems.size();
-    systemNameEditor.setEnabled (enabled);
-    systemChannelCombo.setEnabled (enabled);
-
-    if (! enabled)
-    {
-        systemNameEditor.setText ({}, juce::dontSendNotification);
-        return;
-    }
-
-    systemNameEditor.setText (systems[(size_t) row].name, juce::dontSendNotification);
-
-    if (systemChannelCombo.getNumItems() == 0)
-        refreshChannelComboChoices();
-
-    systemChannelCombo.setSelectedId (systems[(size_t) row].outputChannel + 1,
-                                      juce::dontSendNotification);
-}
-
-void DelayIrTab::setExciteTarget (int index)
-{
-    exciteTarget = index;
-    auto& systems = ctx.project.currentVenue().systems;
-    uint64_t mask = 0;
-
-    if (index < 0)
-    {
-        // 全体（合成）: 全系統を鳴らす（仕様 3.3.4）
-        for (const auto& system : systems)
-            mask |= (uint64_t) 1 << juce::jlimit (0, 63, system.outputChannel);
-
-        ctx.state.currentSystemName = strings::systemsAll;
-    }
-    else if (index < (int) systems.size())
-    {
-        mask = (uint64_t) 1 << juce::jlimit (0, 63, systems[(size_t) index].outputChannel);
-        ctx.state.currentSystemName = systems[(size_t) index].name;
-    }
-
-    // 系統が1つもないときの「全体」は、現在の出力ルーティング（1+2 同時等）または出力chどおりに鳴らす（issue #140）
-    if (mask == 0)
-        mask = ctx.engine.getOutputRoutingMask() != 0
-                   ? ctx.engine.getOutputRoutingMask()
-                   : (uint64_t) 1 << juce::jlimit (0, 63, juce::jmax (0, ctx.engine.getOutputChannel()));
-
-    ctx.engine.setOutputRoutingMask (mask);
-    systemList.updateContent();
-    eeq::log::write (juce::String ("excitation target: ") + (index < 0 ? "all systems" : juce::String (index)));
-}
-
-void DelayIrTab::saveSystemsToVenue()
-{
-    // 会場メモ（6.4）と系統は共通なので、変更のたびに保存フラグを立てる程度でよい
-    ctx.state.snapshotVersion.fetch_add (1);
 }
 
 void DelayIrTab::updateCompare()
@@ -1983,7 +1808,7 @@ void DelayIrTab::syncCrossoverEditorFromVenue()
 void DelayIrTab::resized()
 {
     // 2026-12 リデザイン: セクションごとにカードへ分ける
-    //   左: [インパルス応答] / [遅延（検出・適用・手動）]   右: [ループバック補正] / [系統] / [系統比較]
+    //   左: [インパルス応答] / [遅延（検出・適用・手動）]   右: [ループバック補正] / [系統比較]
     // 右カラムは Viewport の中に高さ固定で上から並べる。1100×700 でも系統比較のラベルが
     // 高さ 0 に潰れず、入りきらない分は縦スクロールで見られる（安全確認ボタンも常に押せる）
     auto bounds = getLocalBounds().reduced (16);
@@ -2096,46 +1921,7 @@ void DelayIrTab::resized()
         loopbackStatusLabel.setBounds (loopback);
     }
 
-    // ---- 右中: 系統 ----
-    {
-        auto systemsCard = placeCard (220);
-        auto systems = systemsCard.reduced (14, 10);
-        systemsTitle.setBounds (systems.removeFromTop (22));
-        systemsHint.setBounds (systems.removeFromTop (16));
-        systems.removeFromTop (4);
-        // ボタンは幅が足りなければ 2 段に分ける（最小ウィンドウで潰れないように）
-        {
-            const bool twoRows = systems.getWidth() < 420;
-            auto rowA = systems.removeFromTop (28);
-            auto rowB = twoRows ? (systems.removeFromTop (6), systems.removeFromTop (28)) : rowA;
-            const auto half = (rowA.getWidth() - 6) / 2;
-
-            if (twoRows)
-            {
-                systemsTargetButton.setBounds (rowA.removeFromLeft (half));
-                rowA.removeFromLeft (6);
-                systemsAllButton.setBounds (rowA);
-                systemsAddButton.setBounds (rowB.removeFromLeft (half));
-                rowB.removeFromLeft (6);
-                systemsRemoveButton.setBounds (rowB);
-            }
-            else
-            {
-                const auto w = (rowA.getWidth() - 18) / 4;
-                systemsTargetButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
-                systemsAllButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
-                systemsAddButton.setBounds (rowA.removeFromLeft (w)); rowA.removeFromLeft (6);
-                systemsRemoveButton.setBounds (rowA);
-            }
-        }
-        systems.removeFromTop (6);
-        auto systemEditRow = systems.removeFromTop (28);
-        systemChannelCombo.setBounds (systemEditRow.removeFromRight (96));
-        systemEditRow.removeFromRight (6);
-        systemNameEditor.setBounds (systemEditRow);
-        systems.removeFromTop (4);
-        systemList.setBounds (systems);
-    }
+    // ---- 右中: 系統（追加/削除/名前・ch編集/測定対象の選択 UI は P3-4 で他画面へ集約済み）----
 
     // ---- 右下: 系統比較 ----
     {

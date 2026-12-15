@@ -1024,7 +1024,7 @@ juce::String buildHtml (const ReportData& data, bool summary)
         metaRow (u8"使用機材", data.equipment);
     if (data.notes.isNotEmpty())
         metaRow (u8"メモ", data.notes);
-    metaRow (u8"作成", formatTime (data.generatedAt) + "  /  Easy EQ assistant " + data.appVersion
+    metaRow (u8"作成", formatTime (data.generatedAt) + "  /  Easy EQ Assistant " + data.appVersion
                            + (data.commit.isNotEmpty() ? " (" + data.commit + ")" : juce::String()));
     h << "</table>\n";
     h << "<p class=\"note\">" << juce::String (u8"座標: 原点 = ステージ側の壁の左隅（客席からステージを見て左）の床。x = 左右（右へ +）、y = 前後（ステージ = 0、後方へ +）、z = 高さ（床 = 0）。単位 m。") << "</p>\n";

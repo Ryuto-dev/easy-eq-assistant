@@ -39,12 +39,23 @@ struct SpectrumFrame
     double sampleRate = 48000.0;
     int averages = 0;
 
+    /** 実効平均フレーム数 n_eff = 1 / Σw_i²（Kish）。指数平均や FIFO 置き換えでは
+        公称の averages より自由度が小さいため、コヒーレンスの自由度バイアス補正は
+        この値を使う（#176-3）。0 なら averages を代用する */
+    double effectiveAverages = 0.0;
+
     std::vector<std::complex<float>> transfer; // H1（複素）
     std::vector<float> magnitudeDb;            // H1 の振幅 (dB)
     std::vector<float> phaseDeg;               // H1 の位相（−180..180、生位相）
     std::vector<float> coherence;              // γ²（0..1）。平均2回未満では未確定なので全 bin 0（#119）
     std::vector<float> refPowerDb;             // Ref の自己パワー (dB)（S/N表示用）
     std::vector<float> measPowerDb;            // Meas の自己パワー (dB)
+
+    /** 時間領域の実効入力レベル（真の dBFS RMS）。JUCE の FFT は未正規化のため
+        refPowerDb / measPowerDb は FFT スケールの相対値で、窓種別・FFTサイズに依存する。
+        無音判定など絶対レベルが必要な場合はこちらを使う（#184-1） */
+    float measRmsDb = -300.0f;
+    bool hasMeasRmsDb = false;
 
     /** coherence が線形相関 γ² ではなく S/N の擬似コヒーレンス（S/(S+N)）か。
         スイープ由来のフレームでは true（A-8 / W5-3）。表示側は「S/N 指標」として区別する */
@@ -126,17 +137,23 @@ private:
     std::atomic<int> averageCapacity { std::numeric_limits<int>::max() };
     std::atomic<long long> nonFiniteSamples { 0 };
 
+    // 実効平均数 n_eff = 1 / Σw_i²（#176-3）と、窓掛け前の生 Meas 信号の平均二乗エネルギー（#184-1）
+    double sumWeightSq = 1.0;
+    double avgMeasRawEnergy = 0.0;
+
     // FIFO 平均用: フレームごとの自己/相互パワー（float で保持してメモリを抑える）
     struct FifoSlot
     {
         std::vector<float> xx, yy;
         std::vector<std::complex<float>> xy;
+        float measRawEnergy = 0.0f; // 窓掛け前の生 Meas 二乗和（#184-1）
     };
     std::vector<FifoSlot> fifoSlots;
     int fifoWrite = 0;
     int fifoCount = 0;
     std::vector<double> fifoSumXx, fifoSumYy;
     std::vector<std::complex<double>> fifoSumXy;
+    double fifoSumMeasEnergy = 0.0;
     int framesSinceFifoRecompute = 0;
     void recomputeFifoSums();
 

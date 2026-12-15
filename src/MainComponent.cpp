@@ -11,6 +11,8 @@
 #include "Core/Log.h"
 #include "Core/DelayService.h"
 #include "Core/RoomReport.h"
+#include "Core/ReportExporter.h"
+#include "Core/SnapshotService.h"
 #include "DSP/ImpulseResponseBuilder.h"
 #include "DSP/SystemAlignment.h"
 #include "Core/MicPermission.h"
@@ -45,7 +47,7 @@ MainComponent::MainComponent()
     {
         delayTab.applySweepDetectedDelay (peakSamples);
     };
-    eeq::log::write ("--- Easy EQ assistant started --- v" + juce::String (eeq::buildinfo::version) + " commit " + eeq::buildinfo::commit
+    eeq::log::write ("--- Easy EQ Assistant started --- v" + juce::String (eeq::buildinfo::version) + " commit " + eeq::buildinfo::commit
                      + " built " + eeq::buildinfo::builtAt);
     setOpaque (true);
 
@@ -123,14 +125,33 @@ MainComponent::MainComponent()
         if (newSystemName.isNotEmpty() && newSystemName != uiState.currentSystemName)
         {
             uiState.currentSystemName = newSystemName;
-            // 系統切替時に出力ルーティングを同期（フェード付き）
-            auto& venue = project.currentVenue();
-            for (const auto& system : venue.systems)
+
+            // "全体（合成）" が選ばれたときは、現在の会場全系統の outputChannel を OR したマスクを適用
+            if (newSystemName == strings::systemsAll)
             {
-                if (system.name == newSystemName && system.outputChannel >= 0 && system.outputChannel < 64)
+                std::uint64_t mask = 0;
+                auto& venue = project.currentVenue();
+                for (const auto& system : venue.systems)
                 {
-                    engine.setOutputRoutingMask ((std::uint64_t) 1 << system.outputChannel);
-                    break;
+                    if (system.outputChannel >= 0 && system.outputChannel < 64)
+                        mask |= (std::uint64_t) 1 << system.outputChannel;
+                }
+                // 系統が空または全範囲外なら既存マスクを維持（0 のときは outputChannel 由来のマスクへ）
+                if (mask == 0)
+                    mask = engine.getOutputRoutingMask();
+                engine.setOutputRoutingMask (mask);
+            }
+            else
+            {
+                // 既存の単一系統切替ロジック
+                auto& venue = project.currentVenue();
+                for (const auto& system : venue.systems)
+                {
+                    if (system.name == newSystemName && system.outputChannel >= 0 && system.outputChannel < 64)
+                    {
+                        engine.setOutputRoutingMask ((std::uint64_t) 1 << system.outputChannel);
+                        break;
+                    }
                 }
             }
         }
@@ -151,30 +172,14 @@ MainComponent::MainComponent()
 
     applySummary.onOpenSheet = [this] { showPage (pageApply); };
 
-    // ヘルパー: LiveModeOverlay から LiveSplSummary を構築
-    auto buildLiveSplSummary = [this]() -> eeq::core::report_v2::LiveSplSummary
-    {
-        eeq::core::report_v2::LiveSplSummary summary;
-        eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
-        if (engine.getSplAnalyzer().tryCopySpl (spl))
-        {
-            summary.hasData = true;
-            summary.calibrated = engine.getSplAnalyzer().getCalibrationOffsetDb() != 0.0;
-            summary.calibrationOffsetDb = engine.getSplAnalyzer().getCalibrationOffsetDb();
-            const auto w = engine.getSplAnalyzer().getWeighting();
-            summary.weighting = w == eeq::dsp::RtaSplAnalyzer::Weighting::aWeighted ? "A"
-                            : w == eeq::dsp::RtaSplAnalyzer::Weighting::cWeighted ? "C" : "Z";
-            summary.leqSessionDb = spl.leqSessionDb;
-            summary.maxSplDb = spl.peakDb; // peakDb を max として使用
-            summary.peakDb = spl.peakDb;
-            // historyPoints は LiveModeOverlay の historySpl から取得するのが理想だが、ここでは簡易的に直近値のみ
-            // 本来は LiveModeOverlay::historySpl (deque) を公開する必要がある
-        }
-        return summary;
-    };
+    // ApplySheetPage: 「この系統を測る」→ 測定ページへ遷移（P3-4）
+    applyPage.onGoToMeasure = [this] { showPage (pageMeasure); };
+
+    // SetupPage: ループバック校正開始 → DelayIrTab へ遷移して校正測定を始める
+    setupPage.onStartLoopbackCalibration = [this] { delayTab.measureLoopback(); };
 
     // ApplySheetPage レポート作成要求: 新しい ReportDialog を開く
-    applyPage.onReportRequested = [this, buildLiveSplSummary]
+    applyPage.onReportRequested = [this]
     {
         eeq::ui::report_v2::ReportDialog::show (context, buildLiveSplSummary());
     };
@@ -192,7 +197,7 @@ MainComponent::MainComponent()
     liveOverlay.onHideRequested = [this] { liveOverlay.endLiveMode(); };
 
     // VenueTab のレポート作成ボタン → 新しい ReportDialog を開く（T016）
-    venueTab.onReportDialogRequested = [this, buildLiveSplSummary]
+    venueTab.onReportDialogRequested = [this]
     {
         eeq::ui::report_v2::ReportDialog::show (context, buildLiveSplSummary());
     };
@@ -241,8 +246,19 @@ MainComponent::MainComponent()
             // タブ類に一覧の張り直しを促す（スナップショット等の生ポインタも入れ替わる）
             uiState.snapshotVersion.fetch_add (1);
             uiState.eqVersion.fetch_add (1);
+
+            // 起動時のプロジェクト読込後に EQTab を同期（T044: ターゲット曲線同期）
+            eqTab.syncFromVenue();
+            lastSyncedVenueIndex = project.getCurrentVenueIndex();
         }
     }
+
+    // VenueTab のプロジェクト読込通知 → EQTab 同期（T044: 会場切替時のターゲット曲線同期）
+    venueTab.onProjectLoaded = [this]
+    {
+        lastSyncedVenueIndex = project.getCurrentVenueIndex();
+        eqTab.syncFromVenue();
+    };
 
     // ループバック補正（システム補正）を復元する（issue #21）。
     // fftSize/サンプルレートが現在と違う場合は matches() が適用を止めるので安全
@@ -437,7 +453,7 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
             "ping, help, state, devices, setDevices{input,output,sampleRate,bufferSize}, "
             "measurement{action:start|stop}, frame{curve?,points?}, spl, noise{action:start|stop,levelDb?}, "
             "delay{samples|ms}, channel{output?,ref?,meas?,routingMask?}, temperature{c}, "
-            "log{lines?}, report, ui{page}, snapshots, snapshotSave{name?,micPoint?,systemName?}, snapshotDelete{index}, "
+            "log{lines?}, report{format?,preset?}, ui{page}, snapshots, snapshotSave{name?,micPoint?,systemName?}, snapshotDelete{index}, "
             "delayDetect{phat?,apply?}, rta, venue{...get/set,micPointName?}, systemAdd{name,outputChannel?}, "
             "sweep{action:start|stop|status,seconds?}, mtw{enabled?}, align{a,b,crossoverHz?}"));
         return juce::var (o);
@@ -871,20 +887,59 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
     if (command == "report")
     {
         const auto& venue = project.currentVenue();
-        const auto data = eeq::core::report::collect (venue, eeq::buildinfo::version, eeq::buildinfo::commit);
+
+        // format 引数: "pdf" | "png" | "html" （既定 "pdf"）
+        const auto formatStr = getString ("format").toLowerCase();
+        eeq::core::report_v2::ReportFormat format = eeq::core::report_v2::ReportFormat::pdf;
+        if (formatStr == "png")
+            format = eeq::core::report_v2::ReportFormat::png;
+        else if (formatStr == "html")
+            format = eeq::core::report_v2::ReportFormat::html;
+
+        // preset 引数: "pa_sheet" | "alignment_detail" | "room_acoustics" | "live_spl" （既定 "pa_sheet"）
+        const auto presetStr = getString ("preset");
+        auto config = eeq::core::report_v2::ReportConfig::makePreset (presetStr.isEmpty() ? u8"pa_sheet" : presetStr);
+        config.format = format;
+
+        // MeasurementEnvInfo を構築（ReportDialog::buildEnvInfo と同等）
+        eeq::core::report_v2::MeasurementEnvInfo env;
+        auto latestFrame = context.latestDisplayFrame();
+        if (latestFrame != nullptr)
+            env.systemCorrectionActive = context.correction.matches (*latestFrame, context.currentReferenceMode());
+        else
+            env.systemCorrectionActive = false;
+
+        env.micCalibrationLoaded = uiState.micCalibration != nullptr;
+        env.micCalibrationName = uiState.micCalibration ? uiState.micCalibration->name : u8"";
+        env.splCalibrated = engine.getSplAnalyzer().getCalibrationOffsetDb() != 0.0;
+        env.splCalibrationOffsetDb = engine.getSplAnalyzer().getCalibrationOffsetDb();
+        env.appVersion = eeq::buildinfo::version;
+        env.commitHash = eeq::buildinfo::commit;
+
+        // 出力先ディレクトリとファイル名を決定
         const auto dir = eeq::core::report::reportDirectory (eeq::core::report::defaultReportBase(),
                                                              venue.name, juce::Time::getCurrentTime());
-        const auto error = eeq::core::report::writeReport (data, dir);
+        dir.createDirectory();
+        const auto destFile = dir.getChildFile (eeq::core::report_v2::suggestedFileName (venue, config));
 
-        if (error.isNotEmpty())
-            return makeError (error);
+        // エクスポート実行
+        const auto res = eeq::core::report_v2::exportReport (venue, config, env, destFile, buildLiveSplSummary());
+
+        if (! res.ok)
+            return makeError (res.errorMessage);
 
         eeq::log::write ("automation: report written to " + dir.getFullPathName());
 
         auto* o = new juce::DynamicObject();
+        juce::Array<juce::var> filesArray;
+        for (const auto& f : res.writtenFiles)
+            filesArray.add (f.getFullPathName());
+        o->setProperty ("files", filesArray);
         o->setProperty ("directory", dir.getFullPathName());
-        o->setProperty ("summary", dir.getChildFile ("summary.html").getFullPathName());
-        o->setProperty ("full", dir.getChildFile ("report.html").getFullPathName());
+        o->setProperty ("format", formatStr.isEmpty() ? u8"pdf" : formatStr);
+        o->setProperty ("preset", config.presetId);
+        if (! res.writtenFiles.isEmpty())
+            o->setProperty ("path", res.writtenFiles[0].getFullPathName());
         return juce::var (o);
     }
 
@@ -1237,56 +1292,43 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
 
     if (command == "snapshotSave")
     {
-        // S キーと同じ（表示中のフレームに、表示と同じ補正をかけて保存する）
-        eeq::log::write ("automation: snapshotSave args: has(name)=" + juce::String (has ("name") ? "y" : "n")
-                         + " name=" + getString ("name") + " micPoint=" + getString ("micPoint")
-                         + " systemName=" + getString ("systemName"));
+        // SnapshotService へ移行（T044: 重複排除・統一化）
         auto latest = context.latestDisplayFrame();
 
         if (latest == nullptr || latest->averages == 0)
             return makeError (juce::String (u8"保存できる測定結果がありません（測定を開始して平均をためてください）"));
 
-        eeq::core::Snapshot snapshot;
-        snapshot.name = getString ("name").trim();
+        // パレット色を UI と同じ順序で用意（snapshotPalette1..6）
+        std::array<juce::Colour, 6> palette = {
+            theme::get (theme::ColourId::snapshotPalette1),
+            theme::get (theme::ColourId::snapshotPalette2),
+            theme::get (theme::ColourId::snapshotPalette3),
+            theme::get (theme::ColourId::snapshotPalette4),
+            theme::get (theme::ColourId::snapshotPalette5),
+            theme::get (theme::ColourId::snapshotPalette6)
+        };
 
-        if (snapshot.name.isEmpty())
-            snapshot.name = juce::Time::getCurrentTime().formatted ("%H:%M:%S");
+        eeq::core::SnapshotService::Request req;
+        req.name = getString ("name").trim();
+        req.micPoint = getString ("micPoint").trim();
+        req.systemName = getString ("systemName").trim();
+        if (req.systemName.isEmpty())
+            req.systemName = uiState.currentSystemName;
+        req.temperatureC = uiState.airTemperatureC.load();
+        req.delaySamples = uiState.appliedDelaySamples.load();
+        req.frame = *latest;
+        req.micCalibration = uiState.micCalibration.get();
+        req.loopbackEnabled = uiState.loopbackEnabled.load();
+        req.referenceMode = context.currentReferenceMode();
+        req.palette = palette;
+        req.snapshotVersion = &uiState.snapshotVersion;
 
-        snapshot.note = getString ("note");
-        snapshot.micPoint = getString ("micPoint").trim();
-        snapshot.systemName = getString ("systemName").trim();
+        const auto result = eeq::core::SnapshotService::saveSnapshot (project, context.correction, req);
 
-        if (snapshot.systemName.isEmpty())
-            snapshot.systemName = uiState.currentSystemName;
+        if (! result.ok)
+            return makeError (result.error);
 
-        snapshot.temperatureC = uiState.airTemperatureC.load();
-        snapshot.timestamp = juce::Time::getCurrentTime();
-
-        const int paletteCount = 6;
-        snapshot.colour = theme::get ((theme::ColourId) ((int) theme::ColourId::snapshotPalette1
-                                                       + project.snapshots().size() % paletteCount));
-        snapshot.frame = *latest;
-        snapshot.delaySamples = uiState.appliedDelaySamples.load();
-
-        if (context.correction.isActive() && uiState.loopbackEnabled.load()
-            && context.correction.matches (snapshot.frame, context.currentReferenceMode()))
-        {
-            eeq::dsp::SpectrumFrame corrected;
-            context.correction.apply (snapshot.frame, corrected, true);
-            snapshot.frame = corrected;
-            snapshot.correctionApplied = true;
-        }
-
-        uiState.applyMicCalibration (snapshot.frame);
-
-        auto& snapshots = project.snapshots();
-        project.currentSession().notePhaseFrame (snapshot.frame);
-        snapshots.push_back (std::move (snapshot));
-        uiState.snapshotVersion.fetch_add (1);
-
-        // push_back(std::move) 後の snapshot はムーブ済み（空）なので、
-        // 保存した実体から読む
-        const auto& stored = snapshots.back();
+        const auto& stored = *result.saved;
         eeq::log::write ("automation: snapshot saved " + stored.name + " system=" + stored.systemName
                          + " point=" + stored.micPoint);
 
@@ -1294,8 +1336,8 @@ juce::var MainComponent::handleAutomationCommand (const juce::String& command, c
         o->setProperty ("name", stored.name);
         o->setProperty ("systemName", stored.systemName);
         o->setProperty ("micPoint", stored.micPoint);
-        o->setProperty ("index", (int) snapshots.size() - 1);
-        o->setProperty ("count", (int) snapshots.size());
+        o->setProperty ("index", result.index);
+        o->setProperty ("count", result.count);
         return juce::var (o);
     }
 
@@ -1789,6 +1831,13 @@ void MainComponent::timerCallback()
         saveProjectIfPossible();
     }
 
+    // 会場切替検知 → EQTab 同期（T044: ターゲット曲線同期）
+    if (project.getCurrentVenueIndex() != lastSyncedVenueIndex)
+    {
+        lastSyncedVenueIndex = project.getCurrentVenueIndex();
+        eqTab.syncFromVenue();
+    }
+
     // 適用中の遅延で Ref を時間合わせする（issue #106: 位相表示だけでなく H1 とコヒーレンスの偏りを無くす）
     {
         // ループバック校正中（suspendReferenceDelay）は、自動推定した仮の往復遅延を優先する（W5-1）。
@@ -2151,4 +2200,45 @@ void MainComponent::showError (const juce::String& message)
             if (safeThis != nullptr)
                 safeThis->errorDialogOpen = false;
         }));
+}
+
+eeq::core::report_v2::LiveSplSummary MainComponent::buildLiveSplSummary()
+{
+    eeq::core::report_v2::LiveSplSummary summary;
+    const auto hist = liveOverlay.getSplHistorySnapshot();
+
+    // 1 秒間隔の履歴を (経過分, dB) に変換して詰める
+    for (size_t i = 0; i < hist.historySpl.size(); ++i)
+    {
+        summary.historyPoints.emplace_back ((double) i / 60.0, (double) hist.historySpl[i]);
+    }
+
+    summary.warningCount = hist.warningCount;
+    summary.limitExceedCount = hist.limitExceedCount;
+
+    if (hist.maxSplDb > -199.0f)
+        summary.maxSplDb = (double) hist.maxSplDb;
+
+    // 現在の SPL スナップショットから補完情報を取得
+    eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
+    if (engine.getSplAnalyzer().tryCopySpl (spl))
+    {
+        summary.hasData = true;
+        summary.calibrated = engine.getSplAnalyzer().getCalibrationOffsetDb() != 0.0;
+        summary.calibrationOffsetDb = engine.getSplAnalyzer().getCalibrationOffsetDb();
+        const auto w = engine.getSplAnalyzer().getWeighting();
+        summary.weighting = w == eeq::dsp::RtaSplAnalyzer::Weighting::aWeighted ? "A"
+                        : w == eeq::dsp::RtaSplAnalyzer::Weighting::cWeighted ? "C" : "Z";
+        summary.leqSessionDb = spl.leqSessionDb;
+        summary.peakDb = spl.peakDb;
+
+        // maxSplDb が履歴から取れなかった場合のフォールバック
+        if (summary.maxSplDb == 0.0)
+            summary.maxSplDb = spl.peakDb;
+    }
+
+    if (! summary.historyPoints.empty())
+        summary.hasData = true;
+
+    return summary;
 }

@@ -21,20 +21,20 @@ namespace
         if (overridePath.isNotEmpty())
         {
             logFile = juce::File (overridePath);
-            logger = std::make_unique<juce::FileLogger> (logFile, "Easy EQ assistant log", 1024 * 1024);
+            logger = std::make_unique<juce::FileLogger> (logFile, "Easy EQ Assistant log", 1024 * 1024);
         }
         else if (juce::JUCEApplicationBase::getInstance() == nullptr)
         {
             logFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
                           .getChildFile ("EasyEQAssistant-tests").getChildFile ("eeq-test.log");
-            logger = std::make_unique<juce::FileLogger> (logFile, "Easy EQ assistant test log", 1024 * 1024);
+            logger = std::make_unique<juce::FileLogger> (logFile, "Easy EQ Assistant test log", 1024 * 1024);
         }
         else
         {
             logFile = juce::FileLogger::getSystemLogFileFolder()
                           .getChildFile ("EasyEQAssistant").getChildFile ("eeq.log");
             logger.reset (juce::FileLogger::createDefaultAppLogger ("EasyEQAssistant", "eeq.log",
-                                                                    "Easy EQ assistant log", 4 * 1024 * 1024));
+                                                                    "Easy EQ Assistant log", 4 * 1024 * 1024));
         }
     }
 }

@@ -222,9 +222,11 @@ public:
                 // メイン長窓の自由度バイアス補正後 γ² と比較して大きい方を採用する。
                 const auto mtwCoh = coherence / used;
                 double finalCoh = mtwCoh;
-                if (main.averages >= 4 && k < main.coherence.size())
+                // 自由度は実効平均フレーム数 n_eff = 1/Σw_i²（指数平均や立ち上がり過渡期では
+                // 公称の averages より小さい。#176-3）
+                const auto nEff = main.effectiveAverages > 0.0 ? main.effectiveAverages : (double) main.averages;
+                if (nEff >= 4.0 && main.hasReliableCoherence() && k < main.coherence.size())
                 {
-                    const auto nEff = (double) main.averages;
                     const auto mainCohRaw = (double) main.coherence[k];
                     const auto mainCohUnbiased = juce::jlimit (0.0, 1.0, (nEff * mainCohRaw - 1.0) / std::max (1.0, nEff - 1.0));
                     finalCoh = std::max (mtwCoh, mainCohUnbiased);

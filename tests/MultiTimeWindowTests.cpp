@@ -173,6 +173,145 @@ TEST (MultiTimeWindow, InterpolateTransferKeepsFlatMagnitudeUnderResidualDelay)
     }
 }
 
+// #176-3: 指数平均（w = 1/maxAverages）の自由度は公称の平均回数ではなく
+// 実効平均数 n_eff = 1/Σw_i²。maxAverages = 4 なら 7.0 に収束し、無相関ノイズの
+// γ² バイアス（≈ 1/n_eff）を n_eff で補正すると 0 付近になる
+TEST (MultiTimeWindow, ExponentialAveragingUsesEffectiveAveragesForBiasCorrection)
+{
+    constexpr double rate = 48000.0;
+    constexpr int mainSize = 16384;
+    constexpr int hop = mainSize / 2;
+    constexpr int frames = 100;
+    const auto total = mainSize + (frames - 1) * hop;
+
+    std::mt19937 rng (23);
+    std::normal_distribution<float> gauss (0.0f, 0.2f);
+    std::vector<float> ref ((size_t) total), meas ((size_t) total);
+
+    for (int i = 0; i < total; ++i)
+    {
+        ref[(size_t) i] = gauss (rng);
+        meas[(size_t) i] = gauss (rng); // 無相関ノイズ（真の γ² = 0）
+    }
+
+    eeq::dsp::AveragingConfig averaging;
+    averaging.mode = eeq::dsp::AveragingConfig::Mode::exponential;
+    averaging.maxAverages = 4;
+
+    eeq::dsp::TransferFunctionAccumulator main;
+    main.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+    eeq::dsp::MultiTimeWindow mtw;
+    mtw.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+
+    main.feedSamples (ref.data(), meas.data(), total);
+    mtw.feedSamples (ref.data(), meas.data(), total);
+
+    eeq::dsp::SpectrumFrame single, composite;
+    main.copyResult (single);
+    mtw.compose (single, composite);
+
+    // 公称の平均回数は増え続けるが、実効平均数は n_eff = 7.0 に収束する
+    EXPECT_GE (single.averages, frames - 2);
+    EXPECT_NEAR (single.effectiveAverages, 7.0, 0.2);
+
+    // 低域（メイン窓の担当域 40〜150 Hz）で評価。生 γ² は 1/n_eff ≈ 0.14 にバイアスし、
+    // n_eff で補正した値は 0 付近になる（旧実装は averages=100 を自由度に使い補正が過小だった）
+    const auto binHz = rate / (double) mainSize;
+    const auto nEff = single.effectiveAverages;
+    double rawSum = 0.0, unbiasedSum = 0.0, compositeSum = 0.0;
+    int count = 0;
+
+    for (size_t k = (size_t) std::lround (40.0 / binHz);
+         k <= (size_t) std::lround (150.0 / binHz) && k < single.coherence.size(); ++k)
+    {
+        const auto raw = (double) single.coherence[k];
+        rawSum += raw;
+        unbiasedSum += (nEff * raw - 1.0) / std::max (1.0, nEff - 1.0);
+        compositeSum += composite.coherence[k];
+        ++count;
+    }
+
+    ASSERT_GT (count, 10);
+    EXPECT_GT (rawSum / count, 0.05) << "biased raw gamma^2 should be around 1/n_eff";
+    EXPECT_NEAR (unbiasedSum / count, 0.0, 0.1);
+    EXPECT_LT (compositeSum / count, 0.3) << "MTW coherence must not be polluted upward";
+}
+
+// #176-1 / #176-3: maxAverages = 1 では実効平均が常に 1 でコヒーレンスは未確定（全 bin 0）。
+// MTW 合成でも 1.0 に汚染されない（旧実装は公開 averages が増えて自由度補正が 1.0 を返していた）
+TEST (MultiTimeWindow, SingleAverageMainDoesNotPolluteMtwCoherence)
+{
+    constexpr double rate = 48000.0;
+    constexpr int mainSize = 16384;
+    constexpr int hop = mainSize / 2;
+    constexpr int frames = 40;
+    const auto total = mainSize + (frames - 1) * hop;
+
+    std::mt19937 rng (29);
+    std::normal_distribution<float> gauss (0.0f, 0.2f);
+    std::vector<float> ref ((size_t) total), meas ((size_t) total);
+
+    for (int i = 0; i < total; ++i)
+    {
+        ref[(size_t) i] = gauss (rng);
+        meas[(size_t) i] = gauss (rng);
+    }
+
+    eeq::dsp::AveragingConfig averaging;
+    averaging.mode = eeq::dsp::AveragingConfig::Mode::exponential;
+    averaging.maxAverages = 1;
+
+    eeq::dsp::TransferFunctionAccumulator main;
+    main.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+    eeq::dsp::MultiTimeWindow mtw;
+    mtw.configure (mainSize, rate, averaging, juce::dsp::WindowingFunction<float>::hann);
+
+    main.feedSamples (ref.data(), meas.data(), total);
+    mtw.feedSamples (ref.data(), meas.data(), total);
+
+    eeq::dsp::SpectrumFrame single, composite;
+    main.copyResult (single);
+    mtw.compose (single, composite);
+
+    EXPECT_EQ (single.averages, 1);
+    EXPECT_DOUBLE_EQ (single.effectiveAverages, 1.0);
+    EXPECT_FALSE (single.hasReliableCoherence());
+
+    for (const auto c : single.coherence)
+        ASSERT_EQ (c, 0.0f);
+
+    const auto binHz = rate / (double) mainSize;
+
+    // 低域（メイン窓のみ）は未確定の 0 のまま
+    double lowSum = 0.0;
+    int lowCount = 0;
+
+    for (size_t k = (size_t) std::lround (40.0 / binHz);
+         k <= (size_t) std::lround (150.0 / binHz) && k < composite.coherence.size(); ++k)
+    {
+        lowSum += composite.coherence[k];
+        ++lowCount;
+    }
+
+    ASSERT_GT (lowCount, 10);
+    EXPECT_LT (lowSum / lowCount, 0.01);
+
+    // 高域（短い窓）もバイアス補正が働かないため 1.0 に汚染されない
+    double highSum = 0.0;
+    int highCount = 0;
+
+    for (size_t k = (size_t) std::lround (1000.0 / binHz);
+         k <= (size_t) std::lround (8000.0 / binHz) && k < composite.coherence.size(); ++k)
+    {
+        EXPECT_LT (composite.coherence[k], 0.9f) << "k=" << k;
+        highSum += composite.coherence[k];
+        ++highCount;
+    }
+
+    ASSERT_GT (highCount, 100);
+    EXPECT_LT (highSum / highCount, 0.5);
+}
+
 TEST (MultiTimeWindow, ReverberantRoomKeepsHighCoherenceWhileNoiseLowersIt)
 {
     constexpr double rate = 48000.0;

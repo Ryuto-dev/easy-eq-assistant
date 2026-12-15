@@ -138,11 +138,20 @@ public:
             return detail;
         }
 
-        // 無音でないこと: Meas 入力の実効パワーが -60 dBFS を超える bin がある
+        // 無音でないこと: Meas 入力の実効レベルが -60 dBFS を超えること。
+        // FFT は未正規化のため measPowerDb は窓種別・FFTサイズ依存の相対値。
+        // 時間領域の真の dBFS（measRmsDb）があればそれを優先する（#184-1）
         float bestMeas = -300.0f;
 
-        for (const auto power : frame.measPowerDb)
-            bestMeas = std::max (bestMeas, power);
+        if (frame.hasMeasRmsDb)
+        {
+            bestMeas = frame.measRmsDb;
+        }
+        else
+        {
+            for (const auto power : frame.measPowerDb)
+                bestMeas = std::max (bestMeas, power);
+        }
 
         detail.bestMeasPowerDb = bestMeas;
 
@@ -212,7 +221,8 @@ public:
 
         if (totalCount == 0 || (double) coherentCount / (double) totalCount < 0.8)
         {
-            detail.error = juce::String (u8"ループバックになっていません（マイク入力に部屋の音が入っています。通常測定を止めてから押してください）");
+            // 誤断定（「通常測定を止めてから」等）を避け、実際の原因切り分け候補を案内する（#184-2）
+            detail.error = juce::String (u8"ループバックになっていません（低コヒーレンス）。出力→入力のケーブルが接続されているか、入力chの割り当てが正しいか確認してください。それでも出ない場合は、周囲音・入出力デバイスのクロック差・S/N不足が原因の可能性があります");
             return detail;
         }
 
