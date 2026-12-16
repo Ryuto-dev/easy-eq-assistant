@@ -12,6 +12,8 @@ endif()
 
 project(EasyEQAssistant VERSION 0.3.0 LANGUAGES C CXX)
 
+option(EEQ_ENABLE_INFERNO "Enable optional teodly/inferno Dante bridge" OFF)
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -111,6 +113,11 @@ target_sources(EasyEQAssistant PRIVATE
     src/Audio/AudioEngine.h
     src/Audio/AggregateDevicePair.cpp
     src/Audio/AggregateDevicePair.h
+    src/Audio/AoipTransport.h
+    src/Audio/Aes67Transport.h
+    src/Audio/Aes67Transport.cpp
+    src/Audio/InfernoBridge.h
+    src/Audio/InfernoBridge.cpp
     src/Audio/BuiltInSpeakerKeepAlive.cpp
     src/Audio/BuiltInSpeakerKeepAlive.h
     src/Audio/PinkNoiseGenerator.h
@@ -172,6 +179,14 @@ target_sources(EasyEQAssistant PRIVATE
     src/UI/VenueTab.h
     src/UI/ReportDialog.cpp
     src/UI/ReportDialog.h
+    src/UI/AoipDialog.h
+    src/UI/AoipDialog.cpp
+    src/UI/OutputRoutingDialog.h
+    src/UI/OutputRoutingDialog.cpp
+    src/UI/MultiSplWebDialog.h
+    src/UI/MultiSplWebDialog.cpp
+    src/UI/MultiMeasureMacroDialog.h
+    src/UI/MultiMeasureMacroDialog.cpp
     src/UI/LiveModeOverlay.cpp
     src/UI/LiveModeOverlay.h
     src/UI/UiContext.h
@@ -184,6 +199,8 @@ target_sources(EasyEQAssistant PRIVATE
     src/Core/Utilities.h
     src/Core/Log.cpp
     src/Core/Log.h
+    src/Core/FilePermissions.cpp
+    src/Core/FilePermissions.h
     src/Core/KeepAwake.h
     src/Core/ProjectStore.cpp
     src/Core/ProjectStore.h
@@ -208,6 +225,8 @@ target_sources(EasyEQAssistant PRIVATE
     src/Core/MicPermission.h
     src/Automation/AutomationServer.cpp
     src/Automation/AutomationServer.h
+    src/Automation/SplWebViewerServer.cpp
+    src/Automation/SplWebViewerServer.h
 )
 
 if(APPLE)
@@ -222,6 +241,7 @@ target_compile_definitions(EasyEQAssistant PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     NOMINMAX=1 # windows.h の min/max マクロを抑止する（std::min/std::max が壊れるため）
+    EEQ_ENABLE_INFERNO=$<BOOL:${EEQ_ENABLE_INFERNO}>
 )
 
 target_link_libraries(EasyEQAssistant PRIVATE
@@ -240,6 +260,8 @@ if(APPLE)
     add_custom_command(TARGET EasyEQAssistant POST_BUILD
         COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:EasyEQAssistant>"
         VERBATIM)
+elseif(WIN32)
+    target_link_libraries(EasyEQAssistant PRIVATE advapi32 ws2_32)
 endif()
 
 # ---- ASIO（Windows・任意）----
@@ -271,6 +293,7 @@ if(EASYEQ_BUILD_TESTS)
 
     add_executable(EasyEQTests
         tests/AcousticsTests.cpp
+        tests/RoomAcousticsAdvisorTests.cpp
         tests/TransferFunctionTests.cpp
         tests/MeasurementEngineTests.cpp
         tests/CoherenceSummaryTests.cpp
@@ -300,13 +323,19 @@ if(EASYEQ_BUILD_TESTS)
         tests/AutomationServerTests.cpp
         tests/ReportModelTests.cpp
         tests/ReportPdfTests.cpp
+        tests/Wave2B2Tests.cpp
+        tests/AoipTests.cpp
         src/Audio/AudioEngine.cpp
         src/Audio/AggregateDevicePair.cpp
+        src/Audio/Aes67Transport.cpp
+        src/Audio/InfernoBridge.cpp
         src/Audio/BuiltInSpeakerKeepAlive.cpp
         src/Core/Log.cpp
+        src/Core/FilePermissions.cpp
         src/Core/ProjectStore.cpp
         src/Core/Exporters.cpp
         src/Automation/AutomationServer.cpp
+        src/Automation/SplWebViewerServer.cpp
         src/Core/RoomReport.cpp
         src/Core/ReportModel.cpp
         src/Core/ReportLayout.cpp
@@ -327,6 +356,7 @@ if(EASYEQ_BUILD_TESTS)
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         NOMINMAX=1 # windows.h の min/max マクロを抑止する（std::min/std::max が壊れるため）
+        EEQ_ENABLE_INFERNO=$<BOOL:${EEQ_ENABLE_INFERNO}>
     )
     target_link_libraries(EasyEQTests PRIVATE
         gtest_main
@@ -339,6 +369,8 @@ if(EASYEQ_BUILD_TESTS)
 
     if(APPLE)
         target_sources(EasyEQTests PRIVATE src/Core/ReportPdfMac.mm)
+    elseif(WIN32)
+        target_link_libraries(EasyEQTests PRIVATE advapi32 ws2_32)
     endif()
 
     include(GoogleTest)

@@ -39,9 +39,10 @@ public:
         const auto scale = juce::jmax (1, (int) std::lround (rate / 48000.0));
         const int baseSizes[numShortWindows] = { 8192, 2048, 512 };
 
-        // メインの平均の時間幅（フレームの間隔は 50% オーバーラップで N/2）
+        // メインの平均の時間幅（窓種別に応じたホップ幅: Blackman-Harris/Flat-top は N/4、その他は N/2）
         const auto mainFrames = juce::jlimit (1, 256, mainAveraging.maxAverages);
-        const auto spanSamples = (double) mainFrames * (double) mainFftSize * 0.5;
+        const auto mainHop = std::max (1, TransferFunctionAccumulator::hopSizeFor (mainFftSize, windowMethod));
+        const auto spanSamples = (double) mainFrames * (double) mainHop;
 
         for (int w = 0; w < numShortWindows; ++w)
         {
@@ -50,7 +51,8 @@ public:
             // メインと同じ平均モードに揃える（cumulative / fifo / exponential）。上限を 4096 まで
             // 許し、短い窓でもメインと同じ時間幅ぶんの平均を確保する（D-4）。
             config.mode = mainAveraging.mode;
-            config.maxAverages = juce::jlimit (1, 4096, (int) std::lround (spanSamples / (sizes[(size_t) w] * 0.5)));
+            const auto winHop = std::max (1, TransferFunctionAccumulator::hopSizeFor (sizes[(size_t) w], windowMethod));
+            config.maxAverages = juce::jlimit (1, 4096, (int) std::lround (spanSamples / (double) winHop));
             accumulators[(size_t) w].configure (sizes[(size_t) w], rate, config, windowMethod);
         }
     }

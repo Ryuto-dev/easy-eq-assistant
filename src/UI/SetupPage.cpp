@@ -130,6 +130,11 @@ void SetupPage::evaluate()
     //    設定後の過不足警告は平均化したうえでステータス帯に別枠表示する）
     {
         Check c { strings::checkInputTitle, {}, State::info, true, Destination::gainAssist, strings::checkOpenGainAssist };
+        const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const auto dt = lastPeakTickSec > 0.0 ? juce::jlimit (0.001, 0.5, nowSec - lastPeakTickSec) : 0.033;
+        lastPeakTickSec = nowSec;
+        const float alpha = 1.0f - std::exp ((float) (-dt / 0.4));
+
         const auto rawPeakDb = juce::Decibels::gainToDecibels (engine.getMeasMeter().peakLinear.load(), -100.0f);
         if (! smoothedPeakInit)
         {
@@ -138,7 +143,7 @@ void SetupPage::evaluate()
         }
         else
         {
-            smoothedPeakDb += 0.08f * (rawPeakDb - smoothedPeakDb);
+            smoothedPeakDb += alpha * (rawPeakDb - smoothedPeakDb);
         }
         ctx.state.smoothedMeasPeakDb.store (smoothedPeakDb, std::memory_order_relaxed);
 
@@ -148,7 +153,7 @@ void SetupPage::evaluate()
 
         if (! deviceOpen)
         {
-            optimalHoldTicks = 0;
+            optimalHoldSec = 0.0;
             c.state = State::bad;
             c.detail = strings::checkDeviceMissing;
         }
@@ -159,14 +164,15 @@ void SetupPage::evaluate()
         }
         else if (! inputPresent)
         {
-            optimalHoldTicks = 0;
+            optimalHoldSec = 0.0;
             c.state = State::info;
             c.detail = signalActive ? juce::String (u8"入力が小さいです。ゲイン設定アシストで調整してください")
                                     : strings::checkInputPlayNoise;
         }
         else if (smoothedPeakDb >= -40.0f && smoothedPeakDb <= -6.0f && ! engine.getMeasMeter().clip.load())
         {
-            if (++optimalHoldTicks >= 45)
+            optimalHoldSec += dt;
+            if (optimalHoldSec >= 1.5)
             {
                 ctx.state.gainConfigured.store (true, std::memory_order_relaxed);
                 c.state = State::ok;
@@ -180,7 +186,7 @@ void SetupPage::evaluate()
         }
         else
         {
-            optimalHoldTicks = 0;
+            optimalHoldSec = 0.0;
             c.state = State::info;
             c.detail = juce::String (u8"ゲイン設定アシストで調整してください（現在 ")
                      + juce::String (smoothedPeakDb, 1) + juce::String (u8" dBFS）");

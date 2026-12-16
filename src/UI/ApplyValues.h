@@ -25,6 +25,10 @@ namespace applyvalues
     void recordPolarity (UiContext& ctx, const juce::String& systemName, bool invert);
     void recordEq (UiContext& ctx, const juce::String& systemName, const std::vector<eeq::dsp::peq::Band>& bands,
                    const juce::String& sourceNote = {});
+    void recordGeq (UiContext& ctx, const juce::String& systemName, const eeq::dsp::geq::Settings& geq,
+                    const juce::String& sourceNote = {});
+    void recordEqAndGeq (UiContext& ctx, const juce::String& systemName, const std::vector<eeq::dsp::peq::Band>& bands,
+                         const eeq::dsp::geq::Settings& geq, const juce::String& sourceNote = {});
     /** 全系統の入れる値をテキストにする（書き出し・コピー用） */
     juce::String sheetAsText (UiContext& ctx);
     juce::String bandTypeName (eeq::dsp::peq::Band::Type type);

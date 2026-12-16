@@ -4,6 +4,7 @@
 #include "../Core/MicCalibration.h"
 #include "../Core/ProjectStore.h"
 #include "../Core/SystemCorrection.h"
+#include "../DSP/GEQ.h"
 #include "../DSP/OctaveSmoother.h"
 #include "../DSP/PEQ.h"
 #include "Theme.h"
@@ -71,6 +72,7 @@ struct UiState
     std::vector<eeq::dsp::GridPoint> targetPoints;    // ターゲット曲線（EQ案タブが更新）
     std::vector<eeq::dsp::GridPoint> predictionPoints; // EQ予測（補正後）カーブ
     std::vector<eeq::dsp::peq::Band> proposedBands;   // 補正EQ案（EQ案タブが更新）
+    eeq::dsp::geq::Settings proposedGeq;              // ミキサー側 31バンド GEQ 案（issue #182）
     double targetLevelOffsetDb = 0.0;
 
     // 測定マイクの補正（ロードマップ B-5）。読み込んだら Meas 側から差し引く（表示・スナップショット・EQ 案）。

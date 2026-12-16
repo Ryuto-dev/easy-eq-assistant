@@ -396,3 +396,28 @@ TEST (TransferFunction, MergeMagnitudeWithRawPhaseReplacesOnlyPhase)
                      (double) rawPhase[i], 1.0e-4);
     }
 }
+
+TEST (TransferFunction, OverlapUses75PercentForBlackmanHarrisAndFlatTop)
+{
+    using Acc = eeq::dsp::TransferFunctionAccumulator;
+    using W = juce::dsp::WindowingFunction<float>;
+
+    constexpr int fftSize = 1024;
+    EXPECT_EQ (Acc::hopSizeFor (fftSize, W::hann), 512);
+    EXPECT_EQ (Acc::hopSizeFor (fftSize, W::blackmanHarris), 256);
+    EXPECT_EQ (Acc::hopSizeFor (fftSize, W::flatTop), 256);
+
+    const std::vector<float> sig ((size_t) (2 * fftSize), 0.25f);
+
+    Acc hannAcc;
+    hannAcc.configure (fftSize, 48000.0, { eeq::dsp::AveragingConfig::Mode::cumulative, 64 }, W::hann);
+    EXPECT_EQ (hannAcc.feedSamples (sig.data(), sig.data(), (int) sig.size()), 3);
+
+    Acc bhAcc;
+    bhAcc.configure (fftSize, 48000.0, { eeq::dsp::AveragingConfig::Mode::cumulative, 64 }, W::blackmanHarris);
+    EXPECT_EQ (bhAcc.feedSamples (sig.data(), sig.data(), (int) sig.size()), 5);
+
+    Acc ftAcc;
+    ftAcc.configure (fftSize, 48000.0, { eeq::dsp::AveragingConfig::Mode::cumulative, 64 }, W::flatTop);
+    EXPECT_EQ (ftAcc.feedSamples (sig.data(), sig.data(), (int) sig.size()), 5);
+}

@@ -32,11 +32,12 @@ private:
     float rmsDb = -100.0f;
     float holdDb = -100.0f;
     float displayedHoldDb = 1000.0f;
-    int holdTicks = 0;
+    double lastUpdateSec = 0.0;
+    double holdRemainingSec = 0.0;
     bool clipping = false;
 
-    static constexpr int holdTicksInitial = 30; // 1秒ホールド（30Hz想定）
-    static constexpr float holdDecayDbPerTick = 0.5f; // 約15 dB/sで落下
+    static constexpr double holdSecondsInitial = 1.0;   // 1秒ホールド
+    static constexpr float holdDecayDbPerSec = 15.0f;   // 15 dB/sで落下
 };
 
 } // namespace eeq::ui

@@ -8,6 +8,8 @@
 
 #include "Core/ReportPdfBackend.h" // writeRasterPdf / writePngPages / writePdf の宣言。実装は EasyEQTests ターゲットに含まれる ReportPdfRaster.cpp（+ macOS は ReportPdfMac.mm）経由でリンクされる
 #include "Core/ReportExporter.h"
+#include "Core/ReportLayout.h"
+#include "UI/ReportRenderer.h"
 #include "UI/LiveModeOverlay.h"
 
 #include <BuildInfo.h>
@@ -553,6 +555,210 @@ TEST (ReportModel, LiveSplHistorySnapshotStructure)
     EXPECT_FLOAT_EQ (snapshot.maxSplDb, 95.0f);
     EXPECT_EQ (snapshot.warningCount, 3);
     EXPECT_EQ (snapshot.limitExceedCount, 1);
+}
+
+TEST (ReportExporter, SuggestedFileNameUsesYyyyMmDdHhMmTimestamp)
+{
+    eeq::core::Venue venue;
+    venue.name = "Hall A";
+    const auto cfg = eeq::core::report_v2::ReportConfig::makePreset (u8"pa_sheet");
+
+    const auto name = eeq::core::report_v2::suggestedFileName (venue, cfg);
+    EXPECT_TRUE (name.endsWith (".pdf"));
+
+    // 末尾 "_YYYYMMDD_HHMM.pdf" の数字桁形式を検証する
+    const auto stem = name.upToLastOccurrenceOf (".pdf", false, false);
+    const auto ts = stem.fromLastOccurrenceOf ("_PAレポート_", false, false);
+    ASSERT_EQ (ts.length(), 13) << "suggestedFileName=" << name.toStdString();
+    EXPECT_EQ (ts[8], juce::juce_wchar ('_'));
+    for (int i = 0; i < 13; ++i)
+    {
+        if (i == 8) continue;
+        EXPECT_TRUE (juce::CharacterFunctions::isDigit (ts[i])) << "ts=" << ts.toStdString();
+    }
+}
+
+TEST (ReportRenderer, ColourChipStaysInColumn1AndHeatmapUses1kHzIndex4AndReverbHandlesUnmeasured)
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    eeq::core::Venue venue;
+    venue.name = "RendererTestHall";
+    venue.date = juce::Time::getCurrentTime();
+    venue.roomWidthM = 10.0;
+    venue.roomDepthM = 10.0;
+    venue.subCrossoverHz = 80.0;
+
+    eeq::core::SpeakerSystemInfo sys;
+    sys.name = "FOH";
+    sys.colour = juce::Colours::lime;
+    sys.outputChannel = 0;
+    sys.delaySet = true;
+    sys.delayMs = 5.0;
+    venue.systems.push_back (sys);
+
+    // 2 地点: octaveBandsHz = {63, 125, 250, 500, 1000, 2000, 4000, 8000}
+    // index 2 (250 Hz) を -12 dB（負偏差）、index 4 (1 kHz) を +12 dB（正偏差・赤）にして 1 kHz 参照を検証
+    eeq::core::Session session;
+    session.name = "S";
+
+    for (int i = 0; i < 2; ++i)
+    {
+        eeq::core::MicPoint pt;
+        pt.name = juce::String ("P") + juce::String (i + 1);
+        pt.positionSet = true;
+        pt.x = i == 0 ? 2.0 : 8.0;
+        pt.y = 5.0;
+        venue.micPoints.push_back (pt);
+
+        eeq::core::Snapshot snap;
+        snap.name = juce::String ("Snap") + juce::String (i + 1);
+        snap.systemName = "FOH";
+        snap.micPoint = pt.name;
+        snap.colour = juce::Colours::lime;
+        snap.visible = true;
+        snap.timestamp = juce::Time::getCurrentTime();
+        snap.frame.fftSize = 1024;
+        snap.frame.sampleRate = 48000.0;
+        snap.frame.averages = 4;
+        snap.frame.transfer.resize (513, { 1.0f, 0.0f });
+        snap.frame.magnitudeDb.resize (513, 0.0f);
+        snap.frame.coherence.resize (513, 1.0f);
+        for (int k = 1; k < 513; ++k)
+        {
+            const double hz = (double) k * 48000.0 / 1024.0;
+            float db = 0.0f;
+            if (i == 0)
+            {
+                if (hz >= 177.0 && hz <= 354.0) db = -12.0f;
+                if (hz >= 707.0 && hz <= 1414.0) db = +12.0f;
+            }
+            snap.frame.magnitudeDb[(size_t) k] = db;
+            snap.frame.transfer[(size_t) k] = { std::pow (10.0f, db / 20.0f), 0.0f };
+        }
+        session.snapshots.push_back (snap);
+    }
+    venue.sessions.push_back (session);
+
+    // 残響記録（全帯域未測定 t30 = -1, sti = -1 を含む）
+    eeq::dsp::ReverbResult rev;
+    for (double hz : { 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0 })
+    {
+        eeq::dsp::ReverbBand b;
+        b.centreHz = hz;
+        b.t30 = (hz == 1000.0) ? 1.25 : -1.0;
+        rev.bands.push_back (b);
+    }
+    rev.sti = -1.0;
+    venue.reverbRecords.push_back (eeq::core::ReverbRecord::fromResult (rev, "P1", 48000.0, juce::Time::getCurrentTime()));
+
+    eeq::core::report_v2::MeasurementEnvInfo env;
+    env.appVersion = "test";
+    env.commitHash = "abc";
+
+    // 1. systemsAndEq: 色チップが 2 列目（x=80..100）に収まり 3 列目（x=120..200）へ漏れない
+    {
+        auto cfg = eeq::core::report_v2::ReportConfig::makePreset (u8"pa_sheet");
+        const auto doc = eeq::core::report_v2::collectReportData (venue, cfg, env);
+        const auto layout = eeq::core::report_v2::computeLayout (doc, cfg);
+        eeq::ui::report_v2::ReportRenderer renderer (doc, cfg, layout);
+
+        juce::Image img (juce::Image::ARGB, (int) layout.pageWidthPt, (int) layout.pageHeightPt, true);
+        {
+            juce::Graphics g (img);
+            renderer.paintPage (g, 0, juce::Rectangle<float> (0.0f, 0.0f, layout.pageWidthPt, layout.pageHeightPt));
+        }
+
+        // systemsAndEq の配置先を探索し、行内の列 1 (80..100) と列 3 (120..160) を比較
+        const eeq::core::report_v2::SectionPlacement* sysSec = nullptr;
+        for (const auto& s : layout.pages[0].items)
+            if (s.kind == eeq::core::report_v2::SectionKind::systemsAndEq)
+                sysSec = &s;
+        ASSERT_NE (sysSec, nullptr);
+
+        const int chipX = (int) (sysSec->boundsPt.getX() + 10.0f + 80.0f + 10.0f);
+        const int leakX = (int) (sysSec->boundsPt.getX() + 10.0f + 130.0f);
+        const int rowY = (int) (sysSec->boundsPt.getY() + 18.0f + 16.0f + 20.0f + 11.0f);
+        ASSERT_FALSE (img.getPixelAt (5, 5).isTransparent());
+        EXPECT_EQ (img.getPixelAt (chipX, rowY), juce::Colours::lime);
+        EXPECT_NE (img.getPixelAt (leakX, rowY), juce::Colours::lime);
+    }
+
+    // 2. room_acoustics (ヒートマップ＋残響表) がエラーなく描画でき、1 kHz ヒートマップが P1 付近で赤系（R > B）になること
+    {
+        auto cfg = eeq::core::report_v2::ReportConfig::makePreset (u8"room_acoustics");
+        const auto doc = eeq::core::report_v2::collectReportData (venue, cfg, env);
+        ASSERT_GE (doc.points.size(), (size_t) 2);
+        ASSERT_GT (doc.points[0].bandDeviationDb.size(), (size_t) 4);
+        EXPECT_LT (doc.points[0].bandDeviationDb[2], 0.0); // 250 Hz は負偏差
+        EXPECT_GT (doc.points[0].bandDeviationDb[4], 0.0); // 1 kHz は正偏差
+
+        const auto layout = eeq::core::report_v2::computeLayout (doc, cfg);
+        eeq::ui::report_v2::ReportRenderer renderer (doc, cfg, layout);
+        juce::Image img (juce::Image::ARGB, (int) layout.pageWidthPt, (int) layout.pageHeightPt, true);
+        {
+            juce::Graphics g (img);
+            renderer.paintPage (g, 0, juce::Rectangle<float> (0.0f, 0.0f, layout.pageWidthPt, layout.pageHeightPt));
+        }
+
+        const eeq::core::report_v2::SectionPlacement* hmSec = nullptr;
+        for (const auto& s : layout.pages[0].items)
+            if (s.kind == eeq::core::report_v2::SectionKind::multiPointHeatmap)
+                hmSec = &s;
+        ASSERT_NE (hmSec, nullptr);
+        const auto contentW = hmSec->boundsPt.getWidth() - 20.0f;
+        const auto hmW = contentW * 0.55f;
+        const int px = (int) (hmSec->boundsPt.getX() + 10.0f + hmW * 0.2f);
+        const int py = (int) (hmSec->boundsPt.getY() + 18.0f + 16.0f + 40.0f);
+        const auto c = img.getPixelAt (px, py);
+        EXPECT_GT (c.getRed(), c.getBlue());
+    }
+}
+
+TEST (ReportRenderer, DrawsMixerGeqWithoutClipping)
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    eeq::core::Venue venue;
+    venue.name = "GeqReportHall";
+    venue.date = juce::Time::getCurrentTime();
+
+    eeq::core::SpeakerSystemInfo sys;
+    sys.name = "FOH";
+    sys.colour = juce::Colours::cyan;
+    sys.geqSet = true;
+    sys.geqSettings.enabled = true;
+    sys.geqSettings.topology = eeq::dsp::geq::Topology::proportionalQ;
+    sys.geqSettings.stepDb = 0.5;
+    sys.geqSettings.gainsDb[8] = -3.5;  // 125 Hz
+    sys.geqSettings.gainsDb[17] = -2.0; // 1 kHz
+    venue.systems.push_back (sys);
+
+    eeq::core::Session session;
+    session.name = "S1";
+    venue.sessions.push_back (session);
+
+    eeq::core::report_v2::MeasurementEnvInfo env;
+    env.appVersion = "test";
+    env.commitHash = "abc";
+
+    auto cfg = eeq::core::report_v2::ReportConfig::makePreset (u8"pa_sheet");
+    const auto doc = eeq::core::report_v2::collectReportData (venue, cfg, env);
+    const auto layout = eeq::core::report_v2::computeLayout (doc, cfg);
+    ASSERT_FALSE (layout.pages.empty());
+
+    const eeq::core::report_v2::SectionPlacement* sysSec = nullptr;
+    for (const auto& s : layout.pages[0].items)
+        if (s.kind == eeq::core::report_v2::SectionKind::systemsAndEq)
+            sysSec = &s;
+    ASSERT_NE (sysSec, nullptr);
+    EXPECT_GE (sysSec->boundsPt.getHeight(), 170.0f);
+
+    eeq::ui::report_v2::ReportRenderer renderer (doc, cfg, layout);
+    juce::Image img (juce::Image::ARGB, (int) layout.pageWidthPt, (int) layout.pageHeightPt, true);
+    {
+        juce::Graphics g (img);
+        renderer.paintPage (g, 0, juce::Rectangle<float> (0.0f, 0.0f, layout.pageWidthPt, layout.pageHeightPt));
+    }
+    EXPECT_FALSE (img.getPixelAt (10, 10).isTransparent());
 }
 
 // ============================================================================

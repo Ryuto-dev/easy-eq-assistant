@@ -377,6 +377,9 @@ inline void frameFromSweep (const SweepImpulse& impulse, int fftSize, int refDel
 
             shortSizes.push_back (size);
             shortSpectra.push_back (segmentSpectrum (impulse.ir, refDelaySamples, size));
+            // FDW クロスオーバー周波数 = 30 * (sampleRate / size)（#180 / MultiTimeWindow と同一基準）:
+            // 短窓の周波数分解能 Δf = fs / size の約 30 倍（= 1 窓あたり 30 サイクル以上）を目安に切り替える経験則。
+            // 1/6 oct スムージング帯域幅内に少なくとも約 3.5〜4 bin が入り、かつクロスオーバー後の窓長が過渡応答を保てる
             crossovers.push_back (30.0 * impulse.sampleRate / (double) size);
         }
 

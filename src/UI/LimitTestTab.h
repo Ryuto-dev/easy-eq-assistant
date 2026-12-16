@@ -54,15 +54,28 @@ private:
     void overrideCeilingForTest();
     std::optional<double> readCeilingInput();
     void restoreCeilingAfterTest();
+    [[nodiscard]] eeq::audio::AudioEngine::ExcitationSource selectedSignalSource() const noexcept;
+    [[nodiscard]] bool isAes75Mode() const noexcept;
 
     // レベルステップの進行（メッセージスレッドのタイマー＝MainComponentの30Hzで進める）
-    enum class Phase { idle, settling, measuring };
+    enum class Phase { idle, ambientCheck, settling, measuring };
     Phase stepPhase = Phase::idle;
     double stepLevel = -40.0;      // 現在のステップの出力レベル (dBFS)
     std::vector<double> stepLevels;
     std::vector<double> stepSpl;
     juce::Time phaseDeadline;
     juce::Time testStartTime;
+    double ambientSplPowerSum = 0.0;
+    int ambientSplCount = 0;
+    double ambientSplDb = -100.0;
+    bool hasAmbientSpl = false;
+    bool lowSnrWarned = false;
+    double stepSplPowerSum = 0.0;
+    int stepSplCount = 0;
+    std::vector<double> aes75BaselineBandDb;
+    double aes75MaxDeviationDb = 0.0;
+    double aes75MinMidCoherence = 1.0;
+    juce::String aes75StopReason;
 
     // THD測定
     enum class ThdPhase { idle, playing, waiting };
@@ -85,6 +98,8 @@ private:
 
     juce::Label title, safetyTitle, warnLabel, progressLabel, suggestionLabel, thdLabel, coherenceNoteLabel;
     juce::Label ceilingLabel, stepLabel, durationLabel, ampGainLabel, speakerLabel;
+    juce::Label signalLabel, modeLabel;
+    juce::ComboBox signalCombo, modeCombo;
     juce::TextEditor ceilingEditor, stepEditor, durationEditor, ampGainEditor, speakerEditor;
     juce::ToggleButton acknowledgeToggle;
     juce::TextButton startButton, thdButton, thermalButton;

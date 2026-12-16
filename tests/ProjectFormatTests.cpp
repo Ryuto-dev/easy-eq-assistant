@@ -299,3 +299,55 @@ TEST (ProjectFormat, ReadsOldFileWithoutTargetCurve)
     EXPECT_EQ ((int) savedVenue->getProperty ("type"), 0);
     file.getParentDirectory().deleteRecursively();
 }
+
+// #182: 系統ごとのミキサー 31 バンド GEQ 設定の往復保存と、旧 .eea ファイルの後方互換読み込み
+TEST (ProjectFormat, RoundTripsMixerGeqSettingsAndReadsOldFilesSafely)
+{
+    const auto file = tempProject();
+
+    {
+        eeq::core::ProjectStore store;
+        eeq::core::SpeakerSystemInfo sys;
+        sys.name = "FOH";
+        sys.geqSet = true;
+        sys.geqSettings.enabled = true;
+        sys.geqSettings.topology = eeq::dsp::geq::Topology::proportionalQ;
+        sys.geqSettings.stepDb = 1.0;
+        sys.geqSettings.gainsDb[11] = -3.0; // 250 Hz
+        sys.geqSettings.gainsDb[17] = -2.0; // 1 kHz
+        store.venues()[0].systems.push_back (sys);
+        ASSERT_TRUE (store.saveToFile (file).isEmpty());
+    }
+
+    {
+        eeq::core::ProjectStore loaded;
+        ASSERT_TRUE (loaded.loadFromFile (file).isEmpty());
+        ASSERT_EQ (loaded.currentVenue().systems.size(), 1u);
+        const auto& sys = loaded.currentVenue().systems[0];
+        EXPECT_TRUE (sys.geqSet);
+        EXPECT_TRUE (sys.geqSettings.enabled);
+        EXPECT_EQ (sys.geqSettings.topology, eeq::dsp::geq::Topology::proportionalQ);
+        EXPECT_DOUBLE_EQ (sys.geqSettings.stepDb, 1.0);
+        EXPECT_DOUBLE_EQ (sys.geqSettings.gainsDb[11], -3.0);
+        EXPECT_DOUBLE_EQ (sys.geqSettings.gainsDb[17], -2.0);
+    }
+
+    // geqSet / geqSettings を持たない旧形式 .eea を再現
+    auto json = juce::JSON::parse (file.loadFileAsString());
+    auto* sysObj = json["venues"][0]["systems"][0].getDynamicObject();
+    ASSERT_NE (sysObj, nullptr);
+    sysObj->removeProperty ("geqSet");
+    sysObj->removeProperty ("geqSettings");
+    ASSERT_TRUE (file.replaceWithText (juce::JSON::toString (json)));
+
+    {
+        eeq::core::ProjectStore loaded;
+        ASSERT_TRUE (loaded.loadFromFile (file).isEmpty());
+        ASSERT_EQ (loaded.currentVenue().systems.size(), 1u);
+        const auto& sys = loaded.currentVenue().systems[0];
+        EXPECT_FALSE (sys.geqSet);
+        EXPECT_FALSE (sys.geqSettings.hasActiveBands());
+    }
+
+    file.getParentDirectory().deleteRecursively();
+}

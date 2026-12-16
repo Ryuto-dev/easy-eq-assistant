@@ -1,6 +1,6 @@
 # Orchestra Status
 
-最終更新: 2026-12-09
+最終更新: 2026-12-16
 司令塔: Antigravity (Orchestrator)
 ワーカー実行基盤: OpenCode 複数並列（`--standalone`・非重複ファイル分割・多層無料フォールバック）
 
@@ -78,4 +78,19 @@
 | T045 | Phase 3 独立コードレビュー | `reviewer` | `done` | [T045](tasks/T045-p3-review.md) | [T045](reports/T045-p3-review.md) |
 
 - Phase 3 実装完了後の検証: `cmake --build build --target EasyEQTests EasyEQAssistant -j && ./build/EasyEQTests --gtest_brief=1` → **279 PASS / 0 FAIL / 3 SKIP**（全 40 スイート 282 テスト中、ハードウェアテスト 3 件のみ SKIP）、`EasyEQAssistant.app` ビルド・署名成功。`T045` 独立レビュー `Approved`（Critical 0 / High 0）。
-- **ビルド環境補足**: `T045` 実行中にワーカーが `build/` 内で `cmake` / `make` を実行し Ninja から Makefile へ上書きされた上、ディスク空き容量不足（約 265 MiB）により `lipo` が失敗して `build/EasyEQTests` と `build/EasyEQAssistant.app` が削除された状態（ソースコードは 279 PASS 確認時点から無変更）。空き容量確保後に `rm -rf build && cmake -B build -G Ninja && cmake --build build --target EasyEQTests EasyEQAssistant -j` で再構築可能。
+
+## Wave 2C (#188) & Wave 2B-2 UI 結線 (#75–#79)（#189）
+
+| ID | タイトル | 担当ワーカー | 状態 | 指示書 | 報告書 |
+|---|---|---|---|---|---|
+| T046 | Wave 2C: AoIP / AES67 トランスポート・Inferno ブリッジ | `implementer` | `done` | [T046](tasks/T046-wave2c-aoip-transport.md) | [T046](reports/T046-wave2c-aoip-transport.md) |
+| T047 | Wave 2C/2B-2 UI Part 1: AoipDialog・OutputRoutingDialog | `implementer` | `done` | [T047](tasks/T047-wave2b2-ui-dialogs-part1.md) | [T047](reports/T047-wave2b2-ui-dialogs-part1.md) |
+| T048 | Wave 2B-2 UI Part 2: MultiSplWebDialog・MultiMeasureMacroDialog | `implementer` | `done` | [T048](tasks/T048-wave2b2-ui-dialogs-part2.md) | [T048](reports/T048-wave2b2-ui-dialogs-part2.md) |
+| T049 | Wave 2C: AudioEngine AoIP 統合・CMake・AoipTests | `implementer` | `done` | [T049](tasks/T049-wave2c-audioengine-and-tests.md) | [T049](reports/T049-wave2c-audioengine-and-tests.md) |
+| T050 | Wave 2B-2/2C: TopBar・RtaSplTab・MainComponent 結線 | `implementer` | `done` | [T050](tasks/T050-wave2bc-ui-wiring.md) | [T050](reports/T050-wave2bc-ui-wiring.md) |
+| T051a | UI ダイアログ修正 Part 1 (AoipDialog / OutputRoutingDialog) | `implementer` | `done` | [T051a](tasks/T051a-fix-aoip-and-routing-dialogs.md) | [T051a](reports/T051a-fix-aoip-and-routing-dialogs.md) |
+| T051b | UI ダイアログ修正 Part 2 (MultiSplWeb / MultiMeasureMacro) | `implementer` | `done` | [T051b](tasks/T051b-fix-multispl-and-macro-dialogs.md) | [T051b](reports/T051b-fix-multispl-and-macro-dialogs.md) |
+| T052 | Wave 2C / 2B-2 UI 独立コードレビュー | `reviewer` | `done` | [T052](tasks/T052-wave2bc-review.md) | [T052](reports/T052-wave2bc-review.md) |
+| T053 | T052 レビュー指摘修正（H-2・M-4・L-5・L-7） | `implementer` | `done` | [T053](tasks/T053-wave2bc-review-fixes.md) | [T053](reports/T053-wave2bc-review-fixes.md) |
+
+- **最終ビルド・テスト検証**: `cmake --build build --target EasyEQAssistant EasyEQTests -j && ./build/EasyEQTests --gtest_brief=1` → **308 PASS / 3 SKIP / 0 FAIL**（45 スイート 311 テスト中、ハードウェアテスト 3 件のみ SKIP；`Wave2B2.*` 5/5、`AoipTests.*` 5/5 全通過）、`EasyEQAssistant.app`（ユニバーサルバイナリ＋ad-hoc 署名）ビルド成功。

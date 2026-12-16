@@ -75,7 +75,8 @@ DelayIrTab::DelayIrTab (UiContext& context)
     trackFollowToggle.onClick = [this]
     {
         trackFollowEnabled = trackFollowToggle.getToggleState();
-        trackTickCounter = 0;
+        trackElapsedSec = 0.0;
+        trackLastTimeSec = 0.0;
         tracker.reset();
         trackStatusLabel.setText (trackFollowEnabled ? strings::delayTrackWaiting : juce::String(),
                                   juce::dontSendNotification);
@@ -141,8 +142,8 @@ DelayIrTab::DelayIrTab (UiContext& context)
 
     styleTextEditor (manualDelayEditor);
     styleTextEditor (manualDistanceEditor);
-    manualDelayEditor.setInputRestrictions (10, "0123456789.-");
-    manualDistanceEditor.setInputRestrictions (10, "0123456789.-");
+    manualDelayEditor.setInputRestrictions (10, "0123456789.");
+    manualDistanceEditor.setInputRestrictions (10, "0123456789.");
     manualDelayEditor.onTextChange = [this] { refreshDistanceFromManualDelay(); };
     styleButton (manualApplyButton);
     manualApplyButton.setButtonText (strings::delayApplyManualButton);
@@ -171,14 +172,27 @@ DelayIrTab::DelayIrTab (UiContext& context)
     addAndMakeVisible (manualApplyButton);
     manualDistanceEditor.onTextChange = [this]
     {
-        // 距離→ms（気温で換算。仕様 3.3.2）
-        const auto metres = manualDistanceEditor.getText().getDoubleValue();
+        // 距離→ms（気温で換算。仕様 3.3.2）。内部参照＋ループバック有効時は往復遅延を加算して総遅延へ揃える
+        const auto text = manualDistanceEditor.getText().trim();
+        const auto metres = text.getDoubleValue();
+        const auto sampleRate = ctx.engine.getCurrentSampleRate();
 
-        if (metres > 0.0)
+        if (text.isNotEmpty() && std::isfinite (metres) && metres >= 0.0)
         {
-            const auto ms = eeq::acoustics::delayMillisecondsForDistance (metres, ctx.state.airTemperatureC.load());
+            double ms = metres > 0.0
+                            ? eeq::acoustics::delayMillisecondsForDistance (metres, ctx.state.airTemperatureC.load())
+                            : 0.0;
+            if (ms > 0.0 && ctx.engine.isRefInternal() && ctx.correction.isActive() && ctx.state.loopbackEnabled.load() && sampleRate > 0.0)
+                ms += eeq::acoustics::delayMsForSamples (ctx.correction.getRoundtripDelaySamples(), sampleRate);
+            ctx.state.manualDelayMs.store (ms);
             manualDelayEditor.setText (juce::String (ms, 2), juce::dontSendNotification);
         }
+        else if (text.isEmpty())
+        {
+            ctx.state.manualDelayMs.store (0.0);
+            manualDelayEditor.setText ({}, juce::dontSendNotification);
+        }
+        updateDelayReadout();
     };
     addAndMakeVisible (manualDelayEditor);
     addAndMakeVisible (manualDistanceEditor);
@@ -868,13 +882,21 @@ void DelayIrTab::runDelayMeasurement (bool forceApply)
 void DelayIrTab::trackDelayStep()
 {
     if (! trackFollowEnabled || ! ctx.engine.getMeasurement().isMeasuring())
+    {
+        trackLastTimeSec = 0.0;
+        return;
+    }
+
+    // 約 1 秒ごと（実時間ベース）に再推定する。1 回あたり 32768 点の相関なので UI への負担は小さい
+    const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    const auto dt = trackLastTimeSec > 0.0 ? juce::jlimit (0.001, 0.5, nowSec - trackLastTimeSec) : 0.033;
+    trackLastTimeSec = nowSec;
+    trackElapsedSec += dt;
+
+    if (trackElapsedSec < 1.0)
         return;
 
-    // 約 1 秒ごと（30Hz × 30）に再推定する。1 回あたり 32768 点の相関なので UI への負担は小さい
-    if (++trackTickCounter < 30)
-        return;
-
-    trackTickCounter = 0;
+    trackElapsedSec = 0.0;
     const auto estimate = ctx.engine.getMeasurement().estimateCurrentDelay (phatToggle.getToggleState());
     const auto sampleRate = ctx.engine.getCurrentSampleRate();
 
@@ -1102,9 +1124,9 @@ void DelayIrTab::applyDelay()
                                                        ctx.engine.getCurrentSampleRate());
     manualDelayEditor.setText (juce::String (ms, 2), juce::dontSendNotification);
 
-    // 内部参照のときは、システム補正で測った往復遅延を差し引いた
+    // 内部参照＋ループバック校正有効時は、システム補正で測った往復遅延を差し引いた
     // 「音が空間を伝わった時間」も表示する（仕様 3.3.2）
-    if (ctx.correction.isActive())
+    if (ctx.engine.isRefInternal() && ctx.correction.isActive() && ctx.state.loopbackEnabled.load())
     {
         const auto roundtripMs = eeq::acoustics::delayMsForSamples (ctx.correction.getRoundtripDelaySamples(),
                                                                     ctx.engine.getCurrentSampleRate());
@@ -1116,6 +1138,7 @@ void DelayIrTab::applyDelay()
         delayProposalLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     }
 
+    refreshDistanceFromManualDelay();
     repaint();
 }
 
@@ -1128,7 +1151,10 @@ void DelayIrTab::clearDelay()
 void DelayIrTab::applySweepDetectedDelay (double peakSamples)
 {
     // スイープ由来の IR ピークをそのまま位相補正の遅延として使う（W5-3 / #163）。
-    // 手動で合わせた遅延を上書きしないよう、未設定か「検出即適用」オンのときだけ適用する
+    // 注意: SweepSession は Ref 遅延線前の生信号をデコンボリューションしており、
+    // SystemCorrection::apply()（src/Core/SystemCorrection.h:137）が合計遅延から
+    // ループバック遅延を 1 回だけ差し引く設計のため、ここでループバック遅延を減算してはいけない
+    // （減算すると二重減算バグになる）。
     if (! std::isfinite (peakSamples) || peakSamples < 0.0)
         return;
 
@@ -1176,7 +1202,8 @@ void DelayIrTab::clearDisplayedData()
     trackFollowEnabled = false;
     trackFollowToggle.setToggleState (false, juce::dontSendNotification);
     autoDelayPending = false;
-    autoDelayTicks = 0;
+    autoDelayLastTimeSec = 0.0;
+    autoDelayElapsedSec = 0.0;
     wasMeasuringForAutoDelay = false;
     tempAtDelayApply = 999.0;
 
@@ -1191,12 +1218,27 @@ void DelayIrTab::clearDisplayedData()
 
 void DelayIrTab::refreshDistanceFromManualDelay()
 {
-    const auto ms = manualDelayEditor.getText().getDoubleValue();
-    ctx.state.manualDelayMs.store (ms);
+    const auto text = manualDelayEditor.getText().trim();
+    const auto ms = text.getDoubleValue();
+    ctx.state.manualDelayMs.store (std::isfinite (ms) && ms > 0.0 ? ms : 0.0);
 
-    if (ms > 0.0)
+    if (text.isEmpty() || ! std::isfinite (ms) || ms <= 0.0)
     {
-        const auto metres = eeq::acoustics::distanceMetresForDelay (ms, ctx.state.airTemperatureC.load());
+        manualDistanceEditor.setText (text.isEmpty() ? juce::String() : juce::String ("0.00"),
+                                      juce::dontSendNotification);
+    }
+    else
+    {
+        // 内部参照＋ループバック有効時は、合計遅延から往復遅延を差し引いた音響遅延を距離に換算する
+        // （updateDelayReadout() の 10% 妥当性チェックと基準を一致させ、誤警告を防ぐ）
+        double acousticMs = ms;
+        const auto sampleRate = ctx.engine.getCurrentSampleRate();
+        if (ctx.engine.isRefInternal() && ctx.correction.isActive() && ctx.state.loopbackEnabled.load() && sampleRate > 0.0)
+            acousticMs = std::max (0.0, ms - eeq::acoustics::delayMsForSamples (ctx.correction.getRoundtripDelaySamples(), sampleRate));
+
+        const auto metres = acousticMs > 0.0
+                                ? eeq::acoustics::distanceMetresForDelay (acousticMs, ctx.state.airTemperatureC.load())
+                                : 0.0;
         manualDistanceEditor.setText (juce::String (metres, 2), juce::dontSendNotification);
     }
 
@@ -1476,9 +1518,10 @@ void DelayIrTab::autoDelayStep()
 
     if (measuring && ! wasMeasuringForAutoDelay)
     {
-        // 測定を始めた: 遅延が未設定なら、鳴り始めてから約 3 秒（30Hz × 90）で検出する
+        // 測定を始めた: 遅延が未設定なら、鳴り始めてから約 3 秒（実時間）で検出する
         autoDelayPending = std::abs (ctx.state.appliedDelaySamples.load()) < 0.5 && ! isLoopbackActive();
-        autoDelayTicks = 0;
+        autoDelayElapsedSec = 0.0;
+        autoDelayLastTimeSec = 0.0;
     }
 
     wasMeasuringForAutoDelay = measuring;
@@ -1493,17 +1536,25 @@ void DelayIrTab::autoDelayStep()
         return;
     }
 
+    const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    const auto dt = autoDelayLastTimeSec > 0.0 ? juce::jlimit (0.001, 0.5, nowSec - autoDelayLastTimeSec) : 0.033;
+    autoDelayLastTimeSec = nowSec;
+
     // 内部参照なら励起が鳴っている間だけ数える（外部の Ref 入力なら常に）
     const auto refPlaying = ctx.engine.isExcitationAudible() || ctx.engine.getRefChannel() != eeq::audio::AudioEngine::internalRefChannel;
 
-    if (! refPlaying || ++autoDelayTicks < 90)
+    if (! refPlaying)
+        return;
+
+    autoDelayElapsedSec += dt;
+    if (autoDelayElapsedSec < 3.0)
         return;
 
     const auto estimate = ctx.engine.getMeasurement().estimateCurrentDelay (true);
 
     if (! estimate.valid)
     {
-        if (autoDelayTicks > 30 * 20) // 20 秒たっても検出できなければあきらめる（D キーで手動検出できる）
+        if (autoDelayElapsedSec > 20.0) // 20 秒たっても検出できなければあきらめる（D キーで手動検出できる）
             autoDelayPending = false;
         return;
     }

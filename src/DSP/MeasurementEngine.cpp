@@ -33,6 +33,7 @@ void MeasurementEngine::startMeasurement()
     // 大きなWelch平均配列の初期化は解析スレッドで行う。測定要求は即時に
     // 表示しつつ、リセット完了までは新しい平均を取り込まない。
     measurementGeneration.fetch_add (1, std::memory_order_acq_rel);
+    paused.store (false, std::memory_order_release);
     measurementReady.store (false, std::memory_order_relaxed);
     measuring.store (true, std::memory_order_relaxed);
     resetRequested.store (true, std::memory_order_release);
@@ -41,9 +42,24 @@ void MeasurementEngine::startMeasurement()
 void MeasurementEngine::stopMeasurement()
 {
     measurementGeneration.fetch_add (1, std::memory_order_acq_rel);
+    paused.store (false, std::memory_order_release);
     resetRequested.store (false, std::memory_order_release);
     measurementReady.store (false, std::memory_order_relaxed);
     measuring.store (false, std::memory_order_relaxed);
+}
+
+void MeasurementEngine::pauseMeasurement()
+{
+    if (measuring.load (std::memory_order_relaxed))
+        paused.store (true, std::memory_order_release);
+}
+
+void MeasurementEngine::resumeMeasurement()
+{
+    // 平均と保持フレームを捨てず、一時停止状態だけ解除して取り込みを再開する（#80）
+    paused.store (false, std::memory_order_release);
+    measuring.store (true, std::memory_order_relaxed);
+    measurementReady.store (true, std::memory_order_release);
 }
 
 void MeasurementEngine::setHeldResult (std::shared_ptr<const SpectrumFrame> frame)
@@ -373,6 +389,7 @@ void MeasurementEngine::run()
 
             int framesDone = 0;
             if (measuring.load (std::memory_order_relaxed)
+                && ! paused.load (std::memory_order_acquire)
                 && measurementReady.load (std::memory_order_acquire)
                 && got > skip)
             {

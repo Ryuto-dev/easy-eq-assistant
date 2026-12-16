@@ -67,8 +67,9 @@ private:
     float slowPeakDb = -100.0f;
     bool slowPeakInit = false;
     GainWarn gainWarning = GainWarn::none;
-    int gainWarnEnterTicks = 0;
-    int gainWarnExitTicks = 0;
+    double lastGainTickSec = 0.0;
+    double gainWarnEnterSec = 0.0;
+    double gainWarnExitSec = 0.0;
 };
 
 } // namespace eeq::ui

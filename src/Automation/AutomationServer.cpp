@@ -160,11 +160,12 @@ void AutomationServer::run()
 
 void AutomationServer::handleClient (juce::StreamingSocket& client)
 {
-    juce::String buffer;
+    std::string buffer;
     char chunk[4096];
 
-    // 改行が来ないまま巨大データを送られ続けてもメモリが増え続けないよう上限を設ける。
-    constexpr int maxBufferedLength = 1024 * 1024; // 1 MiB（UTF-16 単位）
+    // 改行が来ないまま巨大データを送られ続けてもメモリが増え続けないよう生 UTF-8 バイト数で上限を設ける（#178-3）。
+    // チャンク境界でマルチバイト UTF-8 が分断されても、改行までの生バイト列を蓄積してから一括デコードするため文字化けしない。
+    constexpr size_t maxBufferedBytes = 1024 * 1024; // 1 MiB
 
     while (! threadShouldExit() && running.load (std::memory_order_relaxed))
     {
@@ -177,9 +178,9 @@ void AutomationServer::handleClient (juce::StreamingSocket& client)
         if (n <= 0)
             return; // 相手が切った
 
-        buffer += juce::String::fromUTF8 (chunk, n);
+        buffer.append (chunk, (size_t) n);
 
-        if (buffer.length() > maxBufferedLength)
+        if (buffer.size() > maxBufferedBytes)
         {
             // 上限超過: エラーを返して切断する（改行が来ない巨大データ対策）
             auto* object = new juce::DynamicObject();
@@ -192,10 +193,14 @@ void AutomationServer::handleClient (juce::StreamingSocket& client)
         }
 
         // 改行で区切られた 1 行 = 1 リクエスト
-        while (buffer.containsChar ('\n'))
+        for (;;)
         {
-            const auto line = buffer.upToFirstOccurrenceOf ("\n", false, false).trim();
-            buffer = buffer.fromFirstOccurrenceOf ("\n", false, false);
+            const auto nl = buffer.find ('\n');
+            if (nl == std::string::npos)
+                break;
+
+            const auto line = juce::String::fromUTF8 (buffer.data(), (int) nl).trim();
+            buffer.erase (0, nl + 1);
 
             if (line.isEmpty())
                 continue;

@@ -1,7 +1,9 @@
 #include "AudioEngine.h"
 
-
 #include "../Core/Log.h"
+#include "../DSP/MultiChannelSplMonitor.h"
+#include "../DSP/MultiMeasurementManager.h"
+#include "Aes67Transport.h"
 
 #include <algorithm>
 #include <cmath>
@@ -66,8 +68,16 @@ AudioEngine::AudioEngine (juce::PropertiesFile* settingsToUse)
       measurementRing (1 << 18),
       measurement (measurementRing)
 {
+    for (int ch = 0; ch < maxOutputTrimChannels; ++ch)
+    {
+        outputChannelTrimDb[(size_t) ch].store (0.0f, std::memory_order_relaxed);
+        outputChannelTrimLinear[(size_t) ch].store (1.0f, std::memory_order_relaxed);
+    }
     formatManager.registerBasicFormats();
     measurement.setSplAnalyzer (&splAnalyzer);
+    // AoIP の送受信スクラッチはオーディオコールバックで確保しないようここで事前確保する
+    aoipTxScratch.assign ((size_t) maxAoipFrames * (size_t) maxAoipScratchChannels, 0.0f);
+    aoipRxScratch.assign ((size_t) maxAoipFrames * (size_t) maxAoipScratchChannels, 0.0f);
     deviceManager.addAudioCallback (this);
     // デバイスは開かない。マイク許可の確定後に MainComponent が openInitialDevice() を呼ぶ
 }
@@ -80,6 +90,10 @@ AudioEngine::~AudioEngine()
     listenedDeviceType = nullptr;
     builtInSpeakerKeepAlive.stop();
     deviceManager.removeAudioCallback (this);
+    // オーディオコールバックを外してから、Wave 2B-2 フックを解除し AoIP スレッドを止める
+    multiSplMonitorPtr.store (nullptr, std::memory_order_release);
+    multiMeasurementMgrPtr.store (nullptr, std::memory_order_release);
+    stopAoip();
     deviceManager.closeAudioDevice();
 }
 
@@ -450,7 +464,7 @@ bool AudioEngine::isExcitationAudible() const noexcept
     return state == NoiseState::fadeIn || state == NoiseState::running;
 }
 
-void AudioEngine::publishExcitationBuffer (std::vector<float> samples)
+void AudioEngine::publishExcitationBuffer (ExcitationBufferSlot& slot, std::vector<float> samples)
 {
     // 旧バッファの寿命（issue #33 / #54 / #94）:
     //  - 直近3世代（現行＋旧2世代）を常に保持する。オーディオスレッドがブロック先頭で
@@ -458,18 +472,18 @@ void AudioEngine::publishExcitationBuffer (std::vector<float> samples)
     //  - さらに、オーディオスレッドが「実際に鳴らしている」世代（adoptedBufferPtr）は、
     //    3世代より古くなっても解放しない。構成切替（issue #104）では鳴っている間は
     //    新しいバッファへ移らないため、その間に何度差し替えても古い世代を読み続けられる
-    if (ownedBuffers[2] != nullptr)
-        retiredBuffers.push_back (std::move (ownedBuffers[2]));
+    if (slot.ownedBuffers[2] != nullptr)
+        slot.retiredBuffers.push_back (std::move (slot.ownedBuffers[2]));
 
-    ownedBuffers[2] = std::move (ownedBuffers[1]);
-    ownedBuffers[1] = std::move (ownedBuffers[0]);
-    ownedBuffers[0] = std::make_shared<const std::vector<float>> (std::move (samples));
-    activeBufferPtr.store (ownedBuffers[0].get(), std::memory_order_release);
+    slot.ownedBuffers[2] = std::move (slot.ownedBuffers[1]);
+    slot.ownedBuffers[1] = std::move (slot.ownedBuffers[0]);
+    slot.ownedBuffers[0] = std::make_shared<const std::vector<float>> (std::move (samples));
+    slot.activeBufferPtr.store (slot.ownedBuffers[0].get(), std::memory_order_release);
 
-    const auto* adopted = adoptedBufferPtr.load (std::memory_order_acquire);
-    retiredBuffers.erase (std::remove_if (retiredBuffers.begin(), retiredBuffers.end(),
-                                          [adopted] (const auto& buffer) { return buffer.get() != adopted; }),
-                          retiredBuffers.end());
+    const auto* adopted = slot.adoptedBufferPtr.load (std::memory_order_acquire);
+    slot.retiredBuffers.erase (std::remove_if (slot.retiredBuffers.begin(), slot.retiredBuffers.end(),
+                                               [adopted] (const auto& buffer) { return buffer.get() != adopted; }),
+                               slot.retiredBuffers.end());
 }
 
 void AudioEngine::setSweep (std::vector<float> sweepSamples)
@@ -480,7 +494,7 @@ void AudioEngine::setSweep (std::vector<float> sweepSamples)
     eeq::log::write ("excitation: sweep set (" + juce::String (sweepSamples.size()) + " samples, "
                      + juce::String (logLength, 2) + " s)");
 
-    publishExcitationBuffer (std::move (sweepSamples));
+    publishExcitationBuffer (sweepBufferSlot, std::move (sweepSamples));
     excitationSource.store (ExcitationSource::sweep, std::memory_order_relaxed);
 }
 
@@ -582,7 +596,7 @@ void AudioEngine::publishWavExcitation (std::vector<float> samples, const juce::
 {
     const auto wasAudible = isExcitationAudible();
     eeq::log::write ("excitation: WAV loaded " + summary);
-    publishExcitationBuffer (std::move (samples));
+    publishExcitationBuffer (wavBufferSlot, std::move (samples));
     excitationSource.store (ExcitationSource::wavFile, std::memory_order_relaxed);
 
     // 鳴らしている最中に曲を選び直したら、そのまま新しい曲で鳴らし続ける（構成切替のフェードで切り替わる）
@@ -608,7 +622,7 @@ double AudioEngine::getExcitationProgress() const noexcept
         source == ExcitationSource::sweep || source == ExcitationSource::wavFile)
     {
         // ロックフリー読み（issue #33）。ポインタは publishExcitationBuffer が公開する
-        if (const auto* buffer = activeBufferPtr.load (std::memory_order_acquire);
+        if (const auto* buffer = activeBufferFor (source);
             buffer != nullptr && ! buffer->empty())
             return juce::jlimit (0.0, 1.0, (double) playbackPosition.load (std::memory_order_relaxed)
                                             / (double) buffer->size());
@@ -655,9 +669,9 @@ bool AudioEngine::consumeFallbackNotice (juce::String& messageOut)
 
 bool AudioEngine::consumeDeviceError (juce::String& messageOut)
 {
-    // M-1: デバイスが無い、または停止しているのに noiseState が fadeIn/running のまま
-    // 残ると、UI に「発振中」が残留する（実際には音は出ていない）。エラーの有無に
-    // 関わらず安全側（idle）へ倒す（audioDeviceError() からは直接書かない）。
+    // M-1（メッセージスレッド専用）: デバイスが無い、または停止しているのに noiseState が
+    // fadeIn/running のまま残ると、UI に「発振中」が残留する（実際には音は出ていない）。
+    // audioDeviceError() からは直接書かず、メッセージスレッド単一のこの関数から安全側（idle）へ倒す。
     if (auto* device = deviceManager.getCurrentAudioDevice())
     {
         if (! device->isPlaying())
@@ -702,6 +716,167 @@ void AudioEngine::saveSettings()
     // （temporaryOutputCeilingDb）は保存しない（テスト終了時に不正な値が残らないように）
     settings->setValue ("outputCeilingDb", (double) outputCeilingDb.load (std::memory_order_acquire));
     settings->saveIfNeeded();
+}
+
+//==============================================================================
+// AoIP / AES67（Wave 2C）と Wave 2B-2 連携
+
+bool AudioEngine::configureAoip (const AoipRoutingConfig& config, juce::String& errorOut)
+{
+    errorOut.clear();
+    stopAoip();
+
+    AoipRoutingConfig normalized = config;
+    normalized.tx.numChannels = juce::jlimit (1, maxAoipScratchChannels,
+                                               normalized.tx.numChannels > 0 ? normalized.tx.numChannels : 1);
+    normalized.rx.numChannels = juce::jlimit (1, maxAoipScratchChannels,
+                                               normalized.rx.numChannels > 0 ? normalized.rx.numChannels : 1);
+    normalized.rx.loopChannelIndex = juce::jmax (0, normalized.rx.loopChannelIndex);
+    normalized.rx.measChannelIndex = juce::jmax (0, normalized.rx.measChannelIndex);
+    if (normalized.tx.sampleRate <= 0)
+        normalized.tx.sampleRate = 48000;
+    if (normalized.rx.sampleRate <= 0)
+        normalized.rx.sampleRate = 48000;
+
+    if (aoipTransport == nullptr)
+        aoipTransport = std::make_unique<Aes67Transport>();
+
+    const auto lastTransportError = [this] () -> juce::String
+    {
+        const auto stats = aoipTransport != nullptr ? aoipTransport->getStats() : AoipStats {};
+        return stats.lastError;
+    };
+    const auto fail = [this, &errorOut] (const juce::String& fallbackMessage)
+    {
+        errorOut = fallbackMessage;
+        stopAoip();
+        return false;
+    };
+
+    if (normalized.tx.enabled)
+    {
+        if (! aoipTransport->startTx (normalized.tx))
+        {
+            const auto detail = lastTransportError();
+            return fail (detail.isNotEmpty() ? detail : juce::String (u8"AoIP TX を開始できませんでした"));
+        }
+    }
+
+    if (normalized.rx.enabled)
+    {
+        if (! aoipTransport->startRx (normalized.rx))
+        {
+            const auto detail = lastTransportError();
+            return fail (detail.isNotEmpty() ? detail : juce::String (u8"AoIP RX を開始できませんでした"));
+        }
+    }
+
+    if (normalized.sapDiscoveryEnabled)
+    {
+        const auto sapBind = normalized.rx.bindInterfaceIp.isNotEmpty() ? normalized.rx.bindInterfaceIp
+                                                                         : normalized.tx.bindInterfaceIp;
+        const auto sapAddress = normalized.tx.sapAddress.isNotEmpty() ? normalized.tx.sapAddress
+                                                                       : juce::String ("239.255.255.255");
+        const int sapPort = normalized.tx.sapPort > 0 ? normalized.tx.sapPort : 9875;
+
+        if (! aoipTransport->startSapDiscovery (sapBind, sapAddress, sapPort))
+        {
+            const auto detail = lastTransportError();
+            return fail (detail.isNotEmpty() ? detail : juce::String (u8"SAP 監視を開始できませんでした"));
+        }
+    }
+
+    aoipConfig = normalized;
+    aoipTxChannels.store (normalized.tx.numChannels, std::memory_order_release);
+    aoipRxChannels.store (normalized.rx.numChannels, std::memory_order_release);
+    aoipLoopChannel.store (normalized.rx.loopChannelIndex, std::memory_order_release);
+    aoipMeasChannel.store (normalized.rx.measChannelIndex, std::memory_order_release);
+    aoipUseForRef.store (normalized.rx.useForRef, std::memory_order_release);
+    aoipUseForMeas.store (normalized.rx.useForMeas, std::memory_order_release);
+    aoipTxActive.store (normalized.tx.enabled, std::memory_order_release);
+    aoipRxActive.store (normalized.rx.enabled, std::memory_order_release);
+
+    if (normalized.tx.enabled || normalized.rx.enabled || normalized.sapDiscoveryEnabled)
+        aoipActiveTransport.store (aoipTransport.get(), std::memory_order_release);
+
+    return true;
+}
+
+void AudioEngine::stopAoip()
+{
+    aoipActiveTransport.store (nullptr, std::memory_order_release);
+    aoipTxActive.store (false, std::memory_order_release);
+    aoipRxActive.store (false, std::memory_order_release);
+    aoipUseForRef.store (false, std::memory_order_release);
+    aoipUseForMeas.store (false, std::memory_order_release);
+    aoipTxChannels.store (0, std::memory_order_release);
+    aoipRxChannels.store (0, std::memory_order_release);
+
+    if (aoipTransport != nullptr)
+    {
+        aoipTransport->stopTx();
+        aoipTransport->stopRx();
+        aoipTransport->stopSapDiscovery();
+    }
+}
+
+AudioEngine::AoipRoutingConfig AudioEngine::getAoipConfig() const
+{
+    return aoipConfig;
+}
+
+AoipStats AudioEngine::getAoipStats() const
+{
+    if (aoipTransport != nullptr)
+        return aoipTransport->getStats();
+    return {};
+}
+
+std::vector<AoipStreamInfo> AudioEngine::getDiscoveredAoipStreams() const
+{
+    if (aoipTransport != nullptr)
+        return aoipTransport->getDiscoveredStreams();
+    return {};
+}
+
+bool AudioEngine::isAoipActive() const noexcept
+{
+    return aoipActiveTransport.load (std::memory_order_acquire) != nullptr;
+}
+
+juce::String AudioEngine::getAoipBackendName() const
+{
+    if (aoipTransport != nullptr)
+        return aoipTransport->backendName();
+    return juce::String ("AES67 (built-in RTP/SAP)");
+}
+
+void AudioEngine::setAoipTransportForTesting (std::unique_ptr<AoipTransport> customTransport)
+{
+    aoipActiveTransport.store (nullptr, std::memory_order_release);
+    aoipTxActive.store (false, std::memory_order_release);
+    aoipRxActive.store (false, std::memory_order_release);
+    aoipUseForRef.store (false, std::memory_order_release);
+    aoipUseForMeas.store (false, std::memory_order_release);
+
+    if (aoipTransport != nullptr)
+    {
+        aoipTransport->stopTx();
+        aoipTransport->stopRx();
+        aoipTransport->stopSapDiscovery();
+    }
+
+    aoipTransport = std::move (customTransport);
+}
+
+void AudioEngine::setMultiChannelSplMonitor (eeq::dsp::MultiChannelSplMonitor* monitor) noexcept
+{
+    multiSplMonitorPtr.store (monitor, std::memory_order_release);
+}
+
+void AudioEngine::setMultiMeasurementManager (eeq::dsp::MultiMeasurementManager* manager) noexcept
+{
+    multiMeasurementMgrPtr.store (manager, std::memory_order_release);
 }
 
 //==============================================================================
@@ -795,7 +970,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     {
         const auto requestedSource = excitationSource.load (std::memory_order_relaxed);
         const auto requestedMask = outputMask.load (std::memory_order_relaxed);
-        const auto* requestedBuffer = activeBufferPtr.load (std::memory_order_acquire);
+        const auto* requestedBuffer = activeBufferFor (requestedSource);
         const bool changed = requestedSource != appliedSource || requestedMask != appliedMask
                           || requestedBuffer != appliedBuffer;
 
@@ -804,7 +979,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             appliedSource = requestedSource;
             appliedMask = requestedMask;
             appliedBuffer = requestedBuffer;
-            adoptedBufferPtr.store (appliedBuffer, std::memory_order_release);
+            sweepBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::sweep ? appliedBuffer : nullptr,
+                                                    std::memory_order_release);
+            wavBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::wavFile ? appliedBuffer : nullptr,
+                                                  std::memory_order_release);
             switchPending = false;
 
             // 実際に鳴らすソースが確定した（フェード中の旧ソースと区別できるよう公開する。W6-3 / A-5）
@@ -964,6 +1142,30 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     const float* measIn = (measIndex >= 0 && measIndex < numInputChannels) ? inputChannelData[measIndex] : nullptr;
     const auto streamCount = juce::jmin (numSamples, (int) refStream.size());
 
+    // ---- AoIP (Wave 2C): ブロック先頭で状態を読み、RT 安全にスクラッチへ読み出す ----
+    auto* aoip = aoipActiveTransport.load (std::memory_order_acquire);
+    const bool aoipTxEnabled = aoip != nullptr && aoipTxActive.load (std::memory_order_acquire);
+    const bool aoipRxEnabled = aoip != nullptr && aoipRxActive.load (std::memory_order_acquire);
+    const int aoipTxCh = aoipTxEnabled
+        ? juce::jlimit (1, maxAoipScratchChannels, aoipTxChannels.load (std::memory_order_relaxed))
+        : 0;
+    const int aoipRxCh = aoipRxEnabled
+        ? juce::jlimit (1, maxAoipScratchChannels, aoipRxChannels.load (std::memory_order_relaxed))
+        : 0;
+    const int aoipLoopCh = aoipLoopChannel.load (std::memory_order_relaxed);
+    const int aoipMeasCh = aoipMeasChannel.load (std::memory_order_relaxed);
+    const bool aoipUseForRefNow = aoipUseForRef.load (std::memory_order_relaxed);
+    const bool aoipUseForMeasNow = aoipUseForMeas.load (std::memory_order_relaxed);
+    const int aoipTxFrames = aoipTxEnabled ? juce::jmin (numSamples, maxAoipFrames) : 0;
+    int aoipRxFrames = 0;
+
+    if (aoipRxEnabled && aoipRxCh > 0 && ! aoipRxScratch.empty())
+        aoipRxFrames = aoip->popRxInterleaved (aoipRxScratch.data(),
+                                               juce::jmin (numSamples, maxAoipFrames));
+
+    float aoipRefPeak = 0.0f, aoipMeasPeak = 0.0f;
+    double aoipRefSumSquares = 0.0, aoipMeasSumSquares = 0.0;
+
     float outPeak = 0.0f;
     double outSumSquares = 0.0;
 
@@ -1086,6 +1288,14 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 sourceSample = (float) out;
                 break;
             }
+
+            case ExcitationSource::mNoise:
+                sourceSample = mNoise.nextSample();
+                break;
+
+            case ExcitationSource::iecProgramNoise:
+                sourceSample = iecNoise.nextSample();
+                break;
         }
 
         // 出力のハード上限（仕様 3.7 の安全設計）。包絡・RMS正規化・レベルを掛けた最終値に適用する
@@ -1096,17 +1306,58 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         outPeak = juce::jmax (outPeak, std::abs (sample));
         outSumSquares += (double) sample * (double) sample;
 
-        // 系統ルーティング（仕様 3.3.4）: マスクが立っている出力chへ同じ励起信号を出す。
+        // 系統ルーティング（仕様 3.3.4）: マスクが立っている出力chへ同じ励起信号を出す（ch別トリム＋天井クランプ）。
         // 64ch 以上ではシフトを未定義動作にしない（S-8）
         for (int ch = 0; ch < numOutputChannels && ch < 64; ++ch)
             if (auto* out = outputChannelData[ch])
-                out[i] = ((routingMask & ((uint64_t) 1 << ch)) != 0) ? sample : 0.0f;
+            {
+                if ((routingMask & ((uint64_t) 1 << ch)) != 0)
+                {
+                    const float chTrim = outputChannelTrimLinear[(size_t) ch].load (std::memory_order_relaxed);
+                    const float chRaw = sample * chTrim;
+                    out[i] = std::isfinite (chRaw) ? juce::jlimit (-ceilingGain, ceilingGain, chRaw) : 0.0f;
+                }
+                else
+                {
+                    out[i] = 0.0f;
+                }
+            }
 
         // 測定ストリーム（仕様 2. の (1)）: Ref/Meas のペアをリングバッファへ書く
         if (i < streamCount)
         {
             refStream[(size_t) i] = refIsInternal ? sample : (refIn != nullptr ? refIn[i] : 0.0f);
             measStream[(size_t) i] = (measIn != nullptr ? measIn[i] : 0.0f);
+        }
+
+        // AoIP TX: 安全天井クランプ後の sample を送信スクラッチへ格納する
+        if (aoipTxEnabled && aoipTxCh > 0 && i < aoipTxFrames)
+        {
+            auto* dst = aoipTxScratch.data() + (size_t) i * (size_t) aoipTxCh;
+            for (int c = 0; c < aoipTxCh; ++c)
+                dst[c] = sample;
+        }
+
+        // AoIP RX: 受信サンプルで Ref / Meas ストリームを上書きする
+        if (aoipRxEnabled && i < aoipRxFrames && i < streamCount)
+        {
+            const auto* frame = aoipRxScratch.data() + (size_t) i * (size_t) aoipRxCh;
+
+            if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+            {
+                const float value = frame[aoipLoopCh];
+                refStream[(size_t) i] = value;
+                aoipRefPeak = juce::jmax (aoipRefPeak, std::abs (value));
+                aoipRefSumSquares += (double) value * (double) value;
+            }
+
+            if (aoipUseForMeasNow && aoipMeasCh >= 0 && aoipMeasCh < aoipRxCh)
+            {
+                const float value = frame[aoipMeasCh];
+                measStream[(size_t) i] = value;
+                aoipMeasPeak = juce::jmax (aoipMeasPeak, std::abs (value));
+                aoipMeasSumSquares += (double) value * (double) value;
+            }
         }
     }
 
@@ -1135,6 +1386,40 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             refMeter.clip.store (true, std::memory_order_relaxed);
         }
     }
+
+    // ---- AoIP (Wave 2C): TX リングへ push し、RX のメーターを更新する ----
+    if (aoip != nullptr)
+    {
+        if (aoipTxEnabled && aoipTxCh > 0 && aoipTxFrames > 0)
+            aoip->pushTxInterleaved (aoipTxScratch.data(), aoipTxFrames);
+
+        if (aoipRxEnabled && aoipRxFrames > 0)
+        {
+            const auto frames = (double) juce::jmax (1, aoipRxFrames);
+
+            if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+            {
+                refMeter.peakLinear.store (aoipRefPeak, std::memory_order_relaxed);
+                refMeter.rmsLinear.store ((float) std::sqrt (aoipRefSumSquares / frames),
+                                          std::memory_order_relaxed);
+            }
+
+            if (aoipUseForMeasNow && aoipMeasCh >= 0 && aoipMeasCh < aoipRxCh)
+            {
+                measMeter.peakLinear.store (aoipMeasPeak, std::memory_order_relaxed);
+                measMeter.rmsLinear.store ((float) std::sqrt (aoipMeasSumSquares / frames),
+                                           std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // ---- Wave 2B-2 ロックフリー連携フック ----
+    if (auto* splMon = multiSplMonitorPtr.load (std::memory_order_acquire))
+        splMon->processBlock (inputChannelData, numInputChannels, numSamples);
+
+    if (auto* multiMgr = multiMeasurementMgrPtr.load (std::memory_order_acquire))
+        multiMgr->routeAudioBlock (inputChannelData, numInputChannels,
+                                   streamCount > 0 ? refStream.data() : nullptr, streamCount);
 }
 
 void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
@@ -1171,8 +1456,18 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
         measStream.resize ((size_t) needed);
     }
 
+    // AoIP スクラッチもここで確実に確保しておく（コールバック内では確保しない）
+    const auto aoipScratchNeeded = (size_t) maxAoipFrames * (size_t) maxAoipScratchChannels;
+    if (aoipTxScratch.size() < aoipScratchNeeded)
+        aoipTxScratch.assign (aoipScratchNeeded, 0.0f);
+    if (aoipRxScratch.size() < aoipScratchNeeded)
+        aoipRxScratch.assign (aoipScratchNeeded, 0.0f);
+
     fadeInLength.store ((int) (fadeInSeconds * sampleRate), std::memory_order_relaxed);
     fadeOutLength.store ((int) (fadeOutSeconds * sampleRate), std::memory_order_relaxed);
+    noise.prepare (sampleRate);
+    mNoise.prepare (sampleRate);
+    iecNoise.prepare (sampleRate);
     fadeOutLengthOverride.store (0, std::memory_order_relaxed);
     currentFadeOutLength = 0;
     uiWatchdogTimeoutSamples.store (uiWatchdogTimeoutSamplesFor (
@@ -1231,8 +1526,11 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     // 再開はユーザーが改めて開始する（抜線・ストール中に押した停止が無視されない）
     appliedSource = excitationSource.load (std::memory_order_relaxed);
     appliedMask = outputMask.load (std::memory_order_relaxed);
-    appliedBuffer = activeBufferPtr.load (std::memory_order_acquire);
-    adoptedBufferPtr.store (appliedBuffer, std::memory_order_release);
+    appliedBuffer = activeBufferFor (appliedSource);
+    sweepBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::sweep ? appliedBuffer : nullptr,
+                                            std::memory_order_release);
+    wavBufferSlot.adoptedBufferPtr.store (appliedSource == ExcitationSource::wavFile ? appliedBuffer : nullptr,
+                                          std::memory_order_release);
     appliedSourceAtomic.store (appliedSource, std::memory_order_release); // UI 公開値を同期（W6-3 / A-5）
     switchPending = false;
     pendingResumeAfterSwitch = false;

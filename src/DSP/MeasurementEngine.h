@@ -28,7 +28,10 @@ public:
 
     void startMeasurement();
     void stopMeasurement();
+    void pauseMeasurement();
+    void resumeMeasurement();
     bool isMeasuring() const noexcept { return measuring.load (std::memory_order_relaxed); }
+    bool isPaused() const noexcept { return paused.load (std::memory_order_acquire); }
 
     // リングから読み出して処理し終えたサンプル数の累計（フレームの公開まで済んだもの）
     std::uint64_t getSamplesConsumed() const noexcept { return samplesConsumed.load (std::memory_order_acquire); }
@@ -39,8 +42,8 @@ public:
     void clearAllData();
 
     /** スイープ再生中など、狭帯域信号で遅延観測が汚染される間はドリフト観測を一時停止する */
-    void setDriftObservationPaused (bool paused) noexcept
-    { driftObservationPaused.store (paused, std::memory_order_relaxed); }
+    void setDriftObservationPaused (bool pauseDrift) noexcept
+    { driftObservationPaused.store (pauseDrift, std::memory_order_relaxed); }
 
     /** Ref の遅延補償（issue #106）: Meas との時間合わせのため、Ref をこのサンプル数だけ遅らせてから
         Welch 平均に入れる（Smaart の Delay Finder と同じ方式）。値が変わったら平均をリセットする。
@@ -123,6 +126,7 @@ private:
     SampleRingBuffer& ring;
     TransferFunctionAccumulator accumulator;
     std::atomic<bool> measuring { false };
+    std::atomic<bool> paused { false };
     std::atomic<bool> measurementReady { false };
     std::atomic<bool> resetRequested { false };
     std::atomic<bool> driftResetRequested { false };
