@@ -92,7 +92,9 @@ public:
         if (inputChannelData == nullptr || numInputChannels <= 0 || numSamples <= 0)
             return;
 
-        const std::lock_guard<std::mutex> sl (lock);
+        std::unique_lock<std::mutex> ul (lock, std::try_to_lock);
+        if (! ul.owns_lock())
+            return;
         for (auto& slot : slots)
         {
             if (! slot.config.enabled || slot.analyzer == nullptr)

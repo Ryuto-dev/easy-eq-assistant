@@ -7,15 +7,23 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "Core/JuceModules.h"
 
 #include "../DSP/MeasurementEngine.h"
 #include "../DSP/RtaSplAnalyzer.h"
 #include "AggregateDevicePair.h"
+#include "AoipTransport.h"
 #include "BuiltInSpeakerKeepAlive.h"
 #include "PinkNoiseGenerator.h"
 #include "ProgramNoiseGenerator.h"
+
+namespace eeq::dsp
+{
+class MultiChannelSplMonitor;
+class MultiMeasurementManager;
+}
 
 namespace eeq::audio
 {
@@ -513,6 +521,32 @@ public:
 
     dsp::MeasurementEngine& getMeasurement() noexcept { return measurement; }
 
+    // ---- AoIP / AES67 ネットワーク音声（Wave 2C）----
+
+    struct AoipRoutingConfig
+    {
+        AoipTxConfig tx;
+        AoipRxConfig rx;
+        bool sapDiscoveryEnabled = false;
+    };
+
+    /** AoIP の送受信設定を適用する。失敗時は errorOut に理由を入れて false を返す */
+    bool configureAoip (const AoipRoutingConfig& config, juce::String& errorOut);
+    /** 実行中の AoIP 送受信・SAP 監視を止める */
+    void stopAoip();
+    [[nodiscard]] AoipRoutingConfig getAoipConfig() const;
+    [[nodiscard]] AoipStats getAoipStats() const;
+    [[nodiscard]] std::vector<AoipStreamInfo> getDiscoveredAoipStreams() const;
+    [[nodiscard]] bool isAoipActive() const noexcept;
+    [[nodiscard]] juce::String getAoipBackendName() const;
+    /** テスト用にトランスポートを差し替える（nullptr で既定の Aes67Transport に戻る） */
+    void setAoipTransportForTesting (std::unique_ptr<AoipTransport> customTransport);
+
+    // ---- Wave 2B-2 ロックフリー連携フック ----
+
+    void setMultiChannelSplMonitor (eeq::dsp::MultiChannelSplMonitor* monitor) noexcept;
+    void setMultiMeasurementManager (eeq::dsp::MultiMeasurementManager* manager) noexcept;
+
 private:
     friend struct AudioEngineCallbackTestAccess;
 
@@ -695,6 +729,27 @@ private:
     dsp::SampleRingBuffer measurementRing;
     dsp::MeasurementEngine measurement;
     std::vector<float> refStream, measStream;
+
+    // ---- AoIP / AES67（Wave 2C）----
+    static constexpr int maxAoipFrames = 4096;
+    static constexpr int maxAoipScratchChannels = 8;
+
+    std::unique_ptr<AoipTransport> aoipTransport;
+    std::atomic<AoipTransport*> aoipActiveTransport { nullptr };
+    AoipRoutingConfig aoipConfig;
+    std::atomic<bool> aoipTxActive { false };
+    std::atomic<bool> aoipRxActive { false };
+    std::atomic<bool> aoipUseForRef { false };
+    std::atomic<bool> aoipUseForMeas { false };
+    std::atomic<int> aoipTxChannels { 0 };
+    std::atomic<int> aoipRxChannels { 0 };
+    std::atomic<int> aoipLoopChannel { 0 };
+    std::atomic<int> aoipMeasChannel { 1 };
+    std::vector<float> aoipTxScratch, aoipRxScratch;
+
+    // ---- Wave 2B-2 連携（オーディオスレッドから acquire 読みする）----
+    std::atomic<eeq::dsp::MultiChannelSplMonitor*> multiSplMonitorPtr { nullptr };
+    std::atomic<eeq::dsp::MultiMeasurementManager*> multiMeasurementMgrPtr { nullptr };
 
     static constexpr float defaultNoiseLevelDb = -20.0f;
     static constexpr float clipThresholdLinear = 0.98f; // 約 −0.2 dBFS（仕様 3.5 のクリップ検出）

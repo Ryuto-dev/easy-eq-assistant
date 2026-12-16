@@ -29,6 +29,15 @@ public:
     /** テーマ切替の要求 */
     std::function<void()> onThemeToggleRequested;
 
+    /** 出力トリム（OutputRoutingDialog）の表示要求 */
+    std::function<void()> onOutputRoutingRequested;
+
+    /** マルチ測定・マクロ（MultiMeasureMacroDialog）の表示要求 */
+    std::function<void()> onMultiMeasureMacroRequested;
+
+    /** AoIP ダイアログ（AoipDialogContent）の表示要求 */
+    std::function<void()> onAoipRequested;
+
     void paint (juce::Graphics&) override;
     void resized() override;
 
@@ -49,6 +58,16 @@ private:
     juce::Label inputDeviceTitle, outputDeviceTitle, rateTitle, bufferTitle, refTitle, measTitle, outTitle;
     juce::ComboBox inputDeviceCombo, outputDeviceCombo, rateCombo, bufferCombo, refCombo, measCombo, outCombo;
     juce::TextButton liveModeButton, themeButton, rescanButton;
+
+    // AoIP ボタン（channels 列 4 行目）
+    juce::Label aoipTitle;
+    juce::TextButton aoipButton;
+
+    // チャンネル列右端: 出力トリムボタン
+    juce::TextButton outputRoutingButton;
+
+    // レベル列右端: マルチ/マクロボタン
+    juce::TextButton multiMacroButton;
 
     LevelMeter refMeter, measMeter, outMeter;
 

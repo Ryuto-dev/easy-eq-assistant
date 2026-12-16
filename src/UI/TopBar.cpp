@@ -60,6 +60,40 @@ TopBar::TopBar (eeq::audio::AudioEngine& engineIn)
     };
     addAndMakeVisible (themeButton);
 
+    // AoIP ボタン（channels 列 4 行目: u8"ネットワーク"）
+    styleLabel (aoipTitle, 13.0f);
+    aoipTitle.setText (juce::String (u8"ネットワーク"), juce::dontSendNotification);
+    addAndMakeVisible (aoipTitle);
+
+    styleButton (aoipButton, {}, "ghost");
+    aoipButton.setButtonText (juce::String (u8"Dante / AES67: OFF"));
+    aoipButton.onClick = [this]
+    {
+        if (onAoipRequested != nullptr)
+            onAoipRequested();
+    };
+    addAndMakeVisible (aoipButton);
+
+    // チャンネル列右端: 出力トリムボタン
+    styleButton (outputRoutingButton, {}, "ghost");
+    outputRoutingButton.setButtonText (juce::String (u8"出力トリム"));
+    outputRoutingButton.onClick = [this]
+    {
+        if (onOutputRoutingRequested != nullptr)
+            onOutputRoutingRequested();
+    };
+    addAndMakeVisible (outputRoutingButton);
+
+    // レベル列右端: マルチ/マクロボタン
+    styleButton (multiMacroButton, {}, "ghost");
+    multiMacroButton.setButtonText (juce::String (u8"マルチ/マクロ"));
+    multiMacroButton.onClick = [this]
+    {
+        if (onMultiMeasureMacroRequested != nullptr)
+            onMultiMeasureMacroRequested();
+    };
+    addAndMakeVisible (multiMacroButton);
+
     styleButton (rescanButton, {}, "ghost");
     rescanButton.setButtonText (strings::rescanDevicesButton);
     rescanButton.onClick = [this]
@@ -115,6 +149,13 @@ void TopBar::timerTick()
             outCombo.setSelectedId (comboIdForChannel (eeq::audio::AudioEngine::noChannel, false), juce::dontSendNotification);
         }
     }
+
+    // AoIP ボタンの文言を同期（文言変化時のみ setButtonText）
+    const auto isAoipActive = engine.isAoipActive();
+    const auto newAoipText = isAoipActive ? juce::String (u8"Dante / AES67: 稼働中")
+                                          : juce::String (u8"Dante / AES67: OFF");
+    if (aoipButton.getButtonText() != newAoipText)
+        aoipButton.setButtonText (newAoipText);
 }
 
 void TopBar::paint (juce::Graphics& g)
@@ -170,12 +211,22 @@ void TopBar::resized()
     row (devices, bufferTitle, bufferCombo);
 
     channelsTitleArea = channels.removeFromTop (26);
+    // channelsTitleArea 右端に出力トリムボタン
+    outputRoutingButton.setBounds (channelsTitleArea.removeFromRight (88).withSizeKeepingCentre (88, 24));
     channels.removeFromTop (8);
     row (channels, refTitle, refCombo);
     row (channels, measTitle, measCombo);
     row (channels, outTitle, outCombo);
+    // channels 列の空き 4 行目に aoipTitle と aoipButton を配置
+    {
+        auto r = channels.removeFromTop (32);
+        aoipTitle.setBounds (r.removeFromLeft (96));
+        aoipButton.setBounds (r.withSizeKeepingCentre (r.getWidth(), 30));
+    }
 
     levelsTitleArea = levels.removeFromTop (26);
+    // levelsTitleArea 右端にマルチ/マクロボタン
+    multiMacroButton.setBounds (levelsTitleArea.removeFromRight (104).withSizeKeepingCentre (104, 24));
     levels.removeFromTop (12);
     for (auto* meter : { &refMeter, &measMeter, &outMeter })
     {
