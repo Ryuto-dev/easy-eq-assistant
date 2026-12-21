@@ -115,8 +115,29 @@ int SplWebViewerServer::start (int requestedPort, SnapshotProvider newProvider,
         return 0;
 
     boundPort.store (listener.getBoundPort(), std::memory_order_release);
+
+    {
+        const std::lock_guard<std::mutex> lk (runCompletedMutex);
+        runCompleted = false;
+    }
+
     running.store (true, std::memory_order_release);
-    startThread (juce::Thread::Priority::normal);
+
+    if (! startThread (juce::Thread::Priority::normal))
+    {
+        // スレッド起動に失敗したら stop() が run() 完了を待ち続けないよう戻す
+        running.store (false, std::memory_order_release);
+        listener.close();
+        boundPort.store (0, std::memory_order_release);
+
+        {
+            const std::lock_guard<std::mutex> lk (runCompletedMutex);
+            runCompleted = true;
+        }
+
+        return 0;
+    }
+
     return boundPort.load (std::memory_order_acquire);
 }
 
@@ -125,15 +146,42 @@ void SplWebViewerServer::stop()
     if (! running.exchange (false, std::memory_order_acq_rel))
         return;
 
+    signalThreadShouldExit();
     listener.close();
-    // タイムアウトで強制終了せず run() の完了まで待つ（listener.close() が accept を起こすので
-    // すぐ戻る。破棄時のメンバアクセスとのデータレースを防ぐ）
-    stopThread (-1);
+
+    // run() の完了を mutex + condition_variable で必ず待つ。JUCE の stopThread は
+    // sleep ポーリングで、listener.close() の一時接続で run() が先に抜けると待ちを
+    // 行わないため、TSan 上でスレッド終了と次処理の happens-before にならない
+    // （CI macos-debug-tsan で次テストのスタック再利用とレース判定された）。
+    {
+        std::unique_lock<std::mutex> lk (runCompletedMutex);
+        runCompletedCv.wait (lk, [this] { return runCompleted; });
+    }
+
+    if (isThreadRunning())
+        stopThread (-1); // スレッドハンドルを回収（run() は既に終了済みなので即座に戻る）
+
     boundPort.store (0, std::memory_order_release);
 }
 
 void SplWebViewerServer::run()
 {
+    // run() を抜けるどの経路でも（例外を含む）stop() へ完了を知らせる。
+    // stop() はこれを待ってからメンバを破棄する。
+    struct CompletionGuard
+    {
+        SplWebViewerServer& server;
+
+        ~CompletionGuard()
+        {
+            {
+                const std::lock_guard<std::mutex> lk (server.runCompletedMutex);
+                server.runCompleted = true;
+            }
+            server.runCompletedCv.notify_all();
+        }
+    } completionGuard { *this };
+
     while (! threadShouldExit() && running.load (std::memory_order_acquire))
     {
         std::unique_ptr<juce::StreamingSocket> client (listener.waitForNextConnection());

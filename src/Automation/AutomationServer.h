@@ -3,6 +3,7 @@
 #include "Core/JuceModules.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -68,6 +69,15 @@ private:
     // stop() / デストラクタで false にし、破棄済みオブジェクトへは絶対に触らない。
     // start() のたびに新しいトークンへ差し替え、前回のラムダが再開後も有効にならないようにする。
     std::shared_ptr<std::atomic<bool>> alive;
+
+    // run() の完了通知。run() を抜けるときのスコープガードが設定し、stop() が
+    // メンバを破棄する前に待つ。JUCE の stopThread は sleep ポーリング待ちで、
+    // listener.close() の一時接続で run() が先に抜けると待ち自体を行わないため、
+    // mutex + condition_variable で run() の完全終了を待って happens-before を
+    // 確実にする（CI macos-debug-tsan のデータレース対策）。
+    std::mutex runCompletedMutex;
+    std::condition_variable runCompletedCv;
+    bool runCompleted = true; // スレッド未起動時は「完了」扱い
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutomationServer)
 };
