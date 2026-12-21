@@ -317,7 +317,9 @@ public:
     };
 
     ProposalWorker() : juce::Thread ("EQ proposal worker") {}
-    ~ProposalWorker() override { stopThread (2000); }
+    // タイムアウトで強制終了すると、破棄中のメンバへ run() がアクセスしてデータレースになるため、
+    // run() の完了まで待つ（threadShouldExit() は run() 内の随所で確認している）。
+    ~ProposalWorker() override { stopThread (-1); }
 
     void submit (Request req)
     {
@@ -1013,7 +1015,7 @@ EQTab::EQTab (UiContext& context)
 EQTab::~EQTab()
 {
     if (proposalWorker != nullptr)
-        proposalWorker->stopThread (2000);
+        proposalWorker->stopThread (-1);
 }
 
 void EQTab::refreshTargetTraceCombo()

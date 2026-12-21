@@ -25,7 +25,23 @@ MeasurementEngine::MeasurementEngine (SampleRingBuffer& ringToUse)
 
 MeasurementEngine::~MeasurementEngine()
 {
-    stopThread (1000);
+    // 解析スレッドが run() を完全に抜けるまで待ってからメンバを破棄する。
+    // juce::Thread::stopThread(1000) は sleep ポーリング待ちのため、タイムアウトすると
+    // スレッドを強制終了しつつ戻り、解析スレッドが使っている mtw / accumulator を
+    // 破棄してデータレースになる（CI macos-debug-tsan で検出）。
+    // run() 末尾のスコープガードが mutex + condition_variable で完了を通知するので、
+    // タイムアウトなしで待つ。
+    if (isThreadRunning())
+    {
+        signalThreadShouldExit();
+
+        {
+            std::unique_lock<std::mutex> lk (runCompletedMutex);
+            runCompletedCv.wait (lk, [this] { return runCompleted; });
+        }
+
+        stopThread (-1); // スレッドハンドルを回収（run() は既に終了済みなので即座に戻る）
+    }
 }
 
 void MeasurementEngine::startMeasurement()
@@ -301,6 +317,22 @@ void MeasurementEngine::resetAllAverages()
 
 void MeasurementEngine::run()
 {
+    // run() を抜けるどの経路でも（例外を含む）デストラクタへ完了を知らせる。
+    // デストラクタはこれを待ってからメンバを破棄する。
+    struct CompletionGuard
+    {
+        MeasurementEngine& engine;
+
+        ~CompletionGuard()
+        {
+            {
+                const std::lock_guard<std::mutex> lk (engine.runCompletedMutex);
+                engine.runCompleted = true;
+            }
+            engine.runCompletedCv.notify_all();
+        }
+    } completionGuard { *this };
+
     int samplesToSkipForMeasurement = 0;
 
     while (! threadShouldExit())

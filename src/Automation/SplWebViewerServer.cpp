@@ -126,7 +126,9 @@ void SplWebViewerServer::stop()
         return;
 
     listener.close();
-    stopThread (2000);
+    // タイムアウトで強制終了せず run() の完了まで待つ（listener.close() が accept を起こすので
+    // すぐ戻る。破棄時のメンバアクセスとのデータレースを防ぐ）
+    stopThread (-1);
     boundPort.store (0, std::memory_order_release);
 }
 

@@ -9,6 +9,8 @@
 #include "TransferFunctionAccumulator.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <vector>
 
 namespace eeq::dsp
@@ -171,6 +173,14 @@ private:
     juce::SpinLock mtwLock;
     MultiTimeWindow mtw;
     std::atomic<bool> mtwEnabled { true };
+
+    // 解析スレッドの完了通知。run() を抜けるときのスコープガードが設定し、デストラクタが
+    // メンバを破棄する前に待つ。JUCE の stopThread は sleep ポーリングでタイムアウトすると
+    // 強制終了して戻ってしまうため、mutex + condition_variable で run() の完全終了を
+    // 待って happens-before を確実にする（CI macos-debug-tsan のデータレース対策）。
+    std::mutex runCompletedMutex;
+    std::condition_variable runCompletedCv;
+    bool runCompleted = false;
 };
 
 } // namespace eeq::dsp
