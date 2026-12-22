@@ -97,7 +97,10 @@ public:
         return result;
     }
 
-    /** ループバック測定に必要な平均回数。FIFO で保持数が 16 未満に設定されていてもその上限で判定する */
+    /** ループバック測定に必要な平均回数。
+        FIFO 容量が 16 未満のときはその上限で判定するが、コヒーレンス推定の統計的信頼性
+        （単一フレームでは γ²≡1、2〜3 平均では推定分散・自由度バイアス 1/N が過大）を
+        確保するため下限を 4（N >= 4）に固定している（#180）。FIFO capacity < 4 は開始前ガードで弾く */
     [[nodiscard]] static int loopbackRequiredAverages (int capacity) noexcept
     {
         return juce::jlimit (4, 16, capacity);

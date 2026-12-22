@@ -58,8 +58,29 @@ int AutomationServer::start (int requestedPort, Handler newHandler, juce::String
     alive = std::make_shared<std::atomic<bool>> (true);
 
     port.store (listener.getBoundPort(), std::memory_order_relaxed);
+
+    {
+        const std::lock_guard<std::mutex> lock (runCompletedMutex);
+        runCompleted = false;
+    }
+
     running.store (true, std::memory_order_relaxed);
-    startThread (juce::Thread::Priority::normal);
+
+    if (! startThread (juce::Thread::Priority::normal))
+    {
+        // スレッド起動に失敗したら stop() が run() 完了を待ち続けないよう戻す
+        running.store (false, std::memory_order_relaxed);
+        listener.close();
+        port.store (0, std::memory_order_relaxed);
+
+        {
+            const std::lock_guard<std::mutex> lock (runCompletedMutex);
+            runCompleted = true;
+        }
+
+        return 0;
+    }
+
     return port.load (std::memory_order_relaxed);
 }
 
@@ -72,8 +93,20 @@ void AutomationServer::stop()
     if (alive != nullptr)
         alive->store (false, std::memory_order_relaxed);
 
+    signalThreadShouldExit();
     listener.close();
-    stopThread (2000);
+
+    // run() の完了を mutex + condition_variable で必ず待つ。JUCE の stopThread は
+    // sleep ポーリングで、listener.close() の一時接続で run() が先に抜けると待ちを
+    // 行わないため、TSan 上でスレッド終了と次処理の happens-before にならない
+    // （CI macos-debug-tsan のデータレース対策）。
+    {
+        std::unique_lock<std::mutex> lk (runCompletedMutex);
+        runCompletedCv.wait (lk, [this] { return runCompleted; });
+    }
+
+    if (isThreadRunning())
+        stopThread (-1); // スレッドハンドルを回収（run() は既に終了済みなので即座に戻る）
 
     // 再 start() 時に古いポートが残らないようにリセットする。
     port.store (0, std::memory_order_relaxed);
@@ -144,6 +177,22 @@ bool AutomationServer::isReadOnlyCommand (const juce::String& command, const juc
 
 void AutomationServer::run()
 {
+    // run() を抜けるどの経路でも（例外を含む）stop() へ完了を知らせる。
+    // stop() はこれを待ってからメンバを破棄する。
+    struct CompletionGuard
+    {
+        AutomationServer& server;
+
+        ~CompletionGuard()
+        {
+            {
+                const std::lock_guard<std::mutex> lk (server.runCompletedMutex);
+                server.runCompleted = true;
+            }
+            server.runCompletedCv.notify_all();
+        }
+    } completionGuard { *this };
+
     while (! threadShouldExit() && running.load (std::memory_order_relaxed))
     {
         // 接続待ちを短く区切る（停止要求にすぐ応答するため）
@@ -160,11 +209,12 @@ void AutomationServer::run()
 
 void AutomationServer::handleClient (juce::StreamingSocket& client)
 {
-    juce::String buffer;
+    std::string buffer;
     char chunk[4096];
 
-    // 改行が来ないまま巨大データを送られ続けてもメモリが増え続けないよう上限を設ける。
-    constexpr int maxBufferedLength = 1024 * 1024; // 1 MiB（UTF-16 単位）
+    // 改行が来ないまま巨大データを送られ続けてもメモリが増え続けないよう生 UTF-8 バイト数で上限を設ける（#178-3）。
+    // チャンク境界でマルチバイト UTF-8 が分断されても、改行までの生バイト列を蓄積してから一括デコードするため文字化けしない。
+    constexpr size_t maxBufferedBytes = 1024 * 1024; // 1 MiB
 
     while (! threadShouldExit() && running.load (std::memory_order_relaxed))
     {
@@ -177,9 +227,9 @@ void AutomationServer::handleClient (juce::StreamingSocket& client)
         if (n <= 0)
             return; // 相手が切った
 
-        buffer += juce::String::fromUTF8 (chunk, n);
+        buffer.append (chunk, (size_t) n);
 
-        if (buffer.length() > maxBufferedLength)
+        if (buffer.size() > maxBufferedBytes)
         {
             // 上限超過: エラーを返して切断する（改行が来ない巨大データ対策）
             auto* object = new juce::DynamicObject();
@@ -192,10 +242,14 @@ void AutomationServer::handleClient (juce::StreamingSocket& client)
         }
 
         // 改行で区切られた 1 行 = 1 リクエスト
-        while (buffer.containsChar ('\n'))
+        for (;;)
         {
-            const auto line = buffer.upToFirstOccurrenceOf ("\n", false, false).trim();
-            buffer = buffer.fromFirstOccurrenceOf ("\n", false, false);
+            const auto nl = buffer.find ('\n');
+            if (nl == std::string::npos)
+                break;
+
+            const auto line = juce::String::fromUTF8 (buffer.data(), (int) nl).trim();
+            buffer.erase (0, nl + 1);
 
             if (line.isEmpty())
                 continue;

@@ -222,7 +222,8 @@ juce::String writeImpulseResponseWav (const eeq::dsp::ImpulseResponse& ir, const
     return {};
 }
 
-juce::String writeEQProposalCsv (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file)
+juce::String writeEQProposalCsv (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file,
+                                  const eeq::dsp::geq::Settings* geq)
 {
     TextFileWriter writer (file);
 
@@ -251,11 +252,28 @@ juce::String writeEQProposalCsv (const std::vector<eeq::dsp::peq::Band>& bands, 
                           + (band.enabled ? "1" : "0") + "\n");
     }
 
+    if (geq != nullptr && geq->hasActiveBands())
+    {
+        for (size_t i = 0; i < (size_t) eeq::dsp::geq::kBandCount; ++i)
+        {
+            const double g = geq->gainsDb[i];
+            if (std::abs (g) < 0.05)
+                continue;
+
+            const double q = eeq::dsp::geq::qForBand (geq->topology, g);
+            writer.writeLine ("geq_31band,"
+                              + doubleToStdString (eeq::dsp::geq::kFrequencies[i], 2) + ","
+                              + doubleToStdString (g, 3) + ","
+                              + doubleToStdString (q, 3) + ",1\n");
+        }
+    }
+
     return writer.finalize() ? juce::String()
                              : juce::String (u8"ファイルへの書き込みに失敗しました: ") + file.getFullPathName();
 }
 
-juce::String writeEQProposalText (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file)
+juce::String writeEQProposalText (const std::vector<eeq::dsp::peq::Band>& bands, const juce::File& file,
+                                   const eeq::dsp::geq::Settings* geq)
 {
     TextFileWriter writer (file);
 
@@ -289,8 +307,24 @@ juce::String writeEQProposalText (const std::vector<eeq::dsp::peq::Band>& bands,
         ++index;
     }
 
-    if (bands.empty())
+    const bool hasGeq = geq != nullptr && geq->hasActiveBands();
+    if (bands.empty() && ! hasGeq)
         writer.writeLine (juce::String (u8"（帯域なし）\n").toStdString());
+
+    if (hasGeq)
+    {
+        const char* topoName = geq->topology == eeq::dsp::geq::Topology::constantQ ? "Constant-Q" : "Proportional-Q";
+        writer.writeLine (juce::String (u8"\n--- ミキサー GEQ (31バンド / ").toStdString() + topoName + ") ---\n");
+        for (size_t i = 0; i < (size_t) eeq::dsp::geq::kBandCount; ++i)
+        {
+            const double g = geq->gainsDb[i];
+            if (std::abs (g) < 0.05)
+                continue;
+
+            writer.writeLine ("  " + std::string (eeq::dsp::geq::kLabels[i]) + " Hz: "
+                              + (g > 0.0 ? "+" : "") + juce::String (g, 1).toStdString() + " dB\n");
+        }
+    }
 
     return writer.finalize() ? juce::String()
                              : juce::String (u8"ファイルへの書き込みに失敗しました: ") + file.getFullPathName();

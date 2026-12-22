@@ -67,6 +67,37 @@ void recordEq (UiContext& ctx, const juce::String& systemName, const std::vector
     eeq::log::write ("apply sheet: " + juce::String ((int) bands.size()) + " EQ bands recorded for \"" + system.name + "\"");
 }
 
+void recordGeq (UiContext& ctx, const juce::String& systemName, const eeq::dsp::geq::Settings& geq,
+                const juce::String& sourceNote)
+{
+    auto& system = systemNamed (ctx, systemName);
+    system.geqSet = geq.hasActiveBands();
+    system.geqSettings = geq;
+    system.geqSettings.enabled = system.geqSet;
+    system.entered = false;
+    if (sourceNote.isNotEmpty())
+        system.tuningNote = sourceNote;
+    system.tuningUpdated = juce::Time::getCurrentTime();
+    eeq::log::write ("apply sheet: " + juce::String (geq.activeBandCount()) + " mixer GEQ bands recorded for \"" + system.name + "\"");
+}
+
+void recordEqAndGeq (UiContext& ctx, const juce::String& systemName, const std::vector<eeq::dsp::peq::Band>& bands,
+                     const eeq::dsp::geq::Settings& geq, const juce::String& sourceNote)
+{
+    auto& system = systemNamed (ctx, systemName);
+    system.eqSet = ! bands.empty();
+    system.eqBands = bands;
+    system.geqSet = geq.hasActiveBands();
+    system.geqSettings = geq;
+    system.geqSettings.enabled = system.geqSet;
+    system.entered = false;
+    if (sourceNote.isNotEmpty())
+        system.tuningNote = sourceNote;
+    system.tuningUpdated = juce::Time::getCurrentTime();
+    eeq::log::write ("apply sheet: " + juce::String ((int) bands.size()) + " PEQ + "
+                     + juce::String (geq.activeBandCount()) + " GEQ bands recorded for \"" + system.name + "\"");
+}
+
 juce::String bandTypeName (eeq::dsp::peq::Band::Type type)
 {
     using T = eeq::dsp::peq::Band::Type;
@@ -99,18 +130,42 @@ juce::String sheetAsText (UiContext& ctx)
                                     : juce::String (strings::applyUndecided)) << "\n";
         text << "  EQ: ";
 
-        if (! system.eqSet)
+        const bool hasPeq = system.eqSet && ! system.eqBands.empty();
+        const bool hasGeq = system.geqSet && system.geqSettings.hasActiveBands();
+
+        if (! system.eqSet && ! hasGeq)
             text << strings::applyUndecided << "\n";
-        else if (system.eqBands.empty())
+        else if (! hasPeq && ! hasGeq)
             text << strings::applyEqFlat << "\n";
         else
         {
             text << "\n";
-            int index = 1;
-            for (const auto& band : system.eqBands)
-                text << "    " << index++ << ". " << bandTypeName (band.type) << "  " << juce::String (juce::roundToInt (band.frequency))
-                     << " Hz  " << (band.gainDb >= 0 ? "+" : "") << juce::String (band.gainDb, 1) << " dB  Q "
-                     << juce::String (band.q, 2) << (band.enabled ? "" : "  (off)") << "\n";
+            if (hasPeq)
+            {
+                int index = 1;
+                for (const auto& band : system.eqBands)
+                    text << "    " << index++ << ". " << bandTypeName (band.type) << "  " << juce::String (juce::roundToInt (band.frequency))
+                         << " Hz  " << (band.gainDb >= 0 ? "+" : "") << juce::String (band.gainDb, 1) << " dB  Q "
+                         << juce::String (band.q, 2) << (band.enabled ? "" : "  (off)") << "\n";
+            }
+            if (hasGeq)
+            {
+                const char* topoName = system.geqSettings.topology == eeq::dsp::geq::Topology::constantQ
+                                           ? "Constant-Q" : "Proportional-Q";
+                text << juce::String (u8"    ミキサーGEQ (") << topoName << "): ";
+                bool first = true;
+                for (size_t i = 0; i < (size_t) eeq::dsp::geq::kBandCount; ++i)
+                {
+                    const double g = system.geqSettings.gainsDb[i];
+                    if (std::abs (g) < 0.05)
+                        continue;
+                    if (! first)
+                        text << ", ";
+                    first = false;
+                    text << eeq::dsp::geq::kLabels[i] << "Hz " << (g >= 0.0 ? "+" : "") << juce::String (g, 1) << "dB";
+                }
+                text << "\n";
+            }
         }
 
         if (system.tuningNote.isNotEmpty())
@@ -137,7 +192,7 @@ ApplySummaryPanel::ApplySummaryPanel (UiContext& context) : ctx (context)
     recordEqButton.setTooltip (strings::applyRecordEqTooltip);
     recordEqButton.onClick = [this]
     {
-        applyvalues::recordEq (ctx, ctx.state.currentSystemName, ctx.state.proposedBands);
+        applyvalues::recordEqAndGeq (ctx, ctx.state.currentSystemName, ctx.state.proposedBands, ctx.state.proposedGeq);
         update();
     };
     addChildComponent (recordEqButton);
@@ -148,13 +203,14 @@ void ApplySummaryPanel::update()
     const auto& systems = ctx.project.currentVenue().systems;
     const auto name = ctx.state.currentSystemName.isNotEmpty() ? ctx.state.currentSystemName : juce::String (strings::systemsAll);
 
-    juce::String sig = name + "|" + juce::String ((int) ctx.state.proposedBands.size());
+    juce::String sig = name + "|" + juce::String ((int) ctx.state.proposedBands.size())
+                     + "|" + juce::String (ctx.state.proposedGeq.activeBandCount());
     for (const auto& s : systems)
         if (s.name == name)
             sig << "|" << (int) s.delaySet << s.delayMs << (int) s.polaritySet << (int) s.invertPolarity << (int) s.eqSet
-                << (int) s.eqBands.size() << (int) s.entered;
+                << (int) s.eqBands.size() << (int) s.geqSet << s.geqSettings.activeBandCount() << (int) s.entered;
 
-    recordEqButton.setVisible (! ctx.state.proposedBands.empty());
+    recordEqButton.setVisible (! ctx.state.proposedBands.empty() || ctx.state.proposedGeq.hasActiveBands());
 
     if (sig != signature)
     {
@@ -213,10 +269,23 @@ void ApplySummaryPanel::paint (juce::Graphics& g)
                                                                             : juce::String (strings::applyPolarityNormal))
                                                   : undecided,
          system != nullptr && system->polaritySet);
-    row ("EQ", system != nullptr && system->eqSet ? (system->eqBands.empty() ? juce::String (strings::applyEqFlat)
-                                                                             : juce::String ((int) system->eqBands.size()) + strings::applyEqBandsSuffix)
-                                                  : undecided,
-         system != nullptr && system->eqSet);
+    juce::String eqSummaryText = undecided;
+    bool hasAnyEq = false;
+    if (system != nullptr && (system->eqSet || (system->geqSet && system->geqSettings.hasActiveBands())))
+    {
+        hasAnyEq = true;
+        const int peqCount = (int) system->eqBands.size();
+        const int geqCount = system->geqSet ? system->geqSettings.activeBandCount() : 0;
+        if (peqCount > 0 && geqCount > 0)
+            eqSummaryText = "PEQ " + juce::String (peqCount) + " + GEQ " + juce::String (geqCount);
+        else if (geqCount > 0)
+            eqSummaryText = "GEQ " + juce::String (geqCount) + strings::applyEqBandsSuffix;
+        else if (peqCount > 0)
+            eqSummaryText = juce::String (peqCount) + strings::applyEqBandsSuffix;
+        else
+            eqSummaryText = juce::String (strings::applyEqFlat);
+    }
+    row ("EQ", eqSummaryText, hasAnyEq);
     row (strings::applyEnteredShort, system != nullptr && system->entered ? juce::String (strings::applyEnteredDone)
                                                                           : juce::String (strings::applyEnteredNot),
          system != nullptr && system->entered);
@@ -294,10 +363,10 @@ public:
         styleButton (recordEqButton, {}, "accent");
         recordEqButton.setButtonText (strings::applyRecordEq);
         recordEqButton.setTooltip (strings::applyRecordEqTooltip);
-        recordEqButton.setEnabled (! ctx.state.proposedBands.empty());
+        recordEqButton.setEnabled (! ctx.state.proposedBands.empty() || ctx.state.proposedGeq.hasActiveBands());
         recordEqButton.onClick = [this]
         {
-            applyvalues::recordEq (ctx, sys().name, ctx.state.proposedBands);
+            applyvalues::recordEqAndGeq (ctx, sys().name, ctx.state.proposedBands, ctx.state.proposedGeq);
             notify();
         };
         addAndMakeVisible (recordEqButton);
@@ -352,8 +421,9 @@ public:
 
     int preferredHeight() const
     {
-        const auto bands = sys().eqSet ? juce::jmax (1, (int) sys().eqBands.size()) : 1;
-        return 166 + bands * 22; // 行高 22px に合わせて調整（13pt フォント対応）
+        const bool hasGeq = sys().geqSet && sys().geqSettings.hasActiveBands();
+        const auto bands = sys().eqSet ? juce::jmax (hasGeq ? 0 : 1, (int) sys().eqBands.size()) : (hasGeq ? 0 : 1);
+        return 166 + bands * 22 + (hasGeq ? 54 : 0); // 行高 22px に合わせて調整（13pt フォント対応）
     }
 
     void resized() override
@@ -451,40 +521,70 @@ public:
         g.drawText ("EQ", eqHeader, juce::Justification::centredLeft);
         eq.removeFromTop (6);
 
-        if (! system.eqSet)
+        const bool hasPeq = system.eqSet && ! system.eqBands.empty();
+        const bool hasGeq = system.geqSet && system.geqSettings.hasActiveBands();
+
+        if (! system.eqSet && ! hasGeq)
         {
             g.setColour (theme::get (theme::ColourId::warn));
             g.drawText (strings::applyEqUndecidedHint, eq.removeFromTop (20), juce::Justification::centredLeft);
             return;
         }
 
-        if (system.eqBands.empty())
+        if (! hasPeq && ! hasGeq)
         {
             g.setColour (theme::get (theme::ColourId::text));
             g.drawText (strings::applyEqFlat, eq.removeFromTop (20), juce::Justification::centredLeft);
             return;
         }
 
-        const int cols[] = { 28, 110, 90, 90, 70 };
-        auto headerRow = eq.removeFromTop (18);
-        g.setFont (juce::Font (juce::FontOptions (11.0f)));
-        const juce::String titles[] = { "#", strings::eqTypeLabel, strings::eqFreqLabel, strings::eqGainLabel, strings::eqQLabel };
-        for (int c = 0; c < 5; ++c)
-            g.drawText (titles[c], headerRow.removeFromLeft (cols[c]), juce::Justification::centredLeft);
-
-        g.setFont (juce::Font (juce::FontOptions (11.5f)));
-        int n = 1;
-        for (const auto& band : system.eqBands)
+        if (hasPeq)
         {
-            auto r = eq.removeFromTop (22);
-            g.setColour (band.enabled ? theme::get (theme::ColourId::text) : theme::get (theme::ColourId::textDim));
-            const juce::String cells[] = {
-                juce::String (n++), applyvalues::bandTypeName (band.type),
-                juce::String (band.frequency, band.frequency < 100 ? 1 : 0) + " Hz",
-                (band.gainDb >= 0 ? "+" : "") + juce::String (band.gainDb, 1) + " dB", juce::String (band.q, 2)
-            };
+            const int cols[] = { 28, 110, 90, 90, 70 };
+            auto headerRow = eq.removeFromTop (18);
+            g.setFont (juce::Font (juce::FontOptions (11.0f)));
+            const juce::String titles[] = { "#", strings::eqTypeLabel, strings::eqFreqLabel, strings::eqGainLabel, strings::eqQLabel };
             for (int c = 0; c < 5; ++c)
-                g.drawText (cells[c], r.removeFromLeft (cols[c]), juce::Justification::centredLeft);
+                g.drawText (titles[c], headerRow.removeFromLeft (cols[c]), juce::Justification::centredLeft);
+
+            g.setFont (juce::Font (juce::FontOptions (11.5f)));
+            int n = 1;
+            for (const auto& band : system.eqBands)
+            {
+                auto r = eq.removeFromTop (22);
+                g.setColour (band.enabled ? theme::get (theme::ColourId::text) : theme::get (theme::ColourId::textDim));
+                const juce::String cells[] = {
+                    juce::String (n++), applyvalues::bandTypeName (band.type),
+                    juce::String (band.frequency, band.frequency < 100 ? 1 : 0) + " Hz",
+                    (band.gainDb >= 0 ? "+" : "") + juce::String (band.gainDb, 1) + " dB", juce::String (band.q, 2)
+                };
+                for (int c = 0; c < 5; ++c)
+                    g.drawText (cells[c], r.removeFromLeft (cols[c]), juce::Justification::centredLeft);
+            }
+        }
+
+        if (hasGeq)
+        {
+            eq.removeFromTop (4);
+            const char* topoName = system.geqSettings.topology == eeq::dsp::geq::Topology::constantQ
+                                       ? "Constant-Q" : "Proportional-Q";
+            juce::String summary;
+            for (size_t i = 0; i < (size_t) eeq::dsp::geq::kBandCount; ++i)
+            {
+                const double gain = system.geqSettings.gainsDb[i];
+                if (std::abs (gain) < 0.05)
+                    continue;
+                if (summary.isNotEmpty())
+                    summary << "  ";
+                summary << eeq::dsp::geq::kLabels[i] << ":" << (gain >= 0.0 ? "+" : "") << juce::String (gain, 1) << "dB";
+            }
+            g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+            g.setColour (theme::get (theme::ColourId::accent2));
+            g.drawText (juce::String (u8"ミキサーGEQ (") + topoName + ", step " + juce::String (system.geqSettings.stepDb, 1) + " dB)",
+                        eq.removeFromTop (18), juce::Justification::centredLeft);
+            g.setFont (juce::Font (juce::FontOptions (11.0f)));
+            g.setColour (theme::get (theme::ColourId::text));
+            g.drawFittedText (summary, eq.removeFromTop (28), juce::Justification::centredLeft, 2);
         }
     }
 
@@ -615,7 +715,7 @@ ApplySheetPage::ApplySheetPage (UiContext& context) : ctx (context)
             "*.txt");
         juce::Component::SafePointer<ApplySheetPage> safeThis (this);
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                              [safeThis] (const juce::FileChooser& fc)
+                              [safeThis, chooser] (const juce::FileChooser& fc)
                               {
                                   const auto file = fc.getResult();
                                   if (safeThis != nullptr && file != juce::File())
@@ -646,10 +746,11 @@ ApplySheetPage::~ApplySheetPage() = default;
 juce::String ApplySheetPage::dataSignature() const
 {
     juce::String sig = juce::String ((int) ctx.project.getCurrentVenueIndex()) + "|" + ctx.state.currentSystemName + "|"
-                     + juce::String ((int) ctx.state.proposedBands.size());
+                     + juce::String ((int) ctx.state.proposedBands.size())
+                     + "|" + juce::String (ctx.state.proposedGeq.activeBandCount());
     for (const auto& s : ctx.project.currentVenue().systems)
         sig << "|" << s.name << (int) s.delaySet << juce::String (s.delayMs, 3) << (int) s.polaritySet << (int) s.invertPolarity
-            << (int) s.eqSet << (int) s.eqBands.size() << (int) s.entered << s.outputChannel;
+            << (int) s.eqSet << (int) s.eqBands.size() << (int) s.geqSet << s.geqSettings.activeBandCount() << (int) s.entered << s.outputChannel;
     return sig;
 }
 

@@ -9,10 +9,14 @@
 
 #include "Audio/AudioEngine.h"
 #include "Automation/AutomationServer.h"
+#include "Automation/SplWebViewerServer.h"
 #include "Core/Log.h"
 #include "Core/MicPermission.h"
 #include "Core/ProjectStore.h"
 #include "Core/SystemCorrection.h"
+#include "Core/TimerMacroRunner.h"
+#include "DSP/MultiChannelSplMonitor.h"
+#include "DSP/MultiMeasurementManager.h"
 #include "UI/ApplyValues.h"
 #include "UI/BottomBar.h"
 #include "UI/Buttons.h"
@@ -24,6 +28,9 @@
 #include "UI/LiveModeOverlay.h"
 #include "UI/MeasurementPanel.h"
 #include "UI/LogViewerTab.h"
+#include "UI/MultiMeasureMacroDialog.h"
+#include "UI/MultiSplWebDialog.h"
+#include "UI/OutputRoutingDialog.h"
 #include "UI/ReverbTab.h"
 #include "UI/RtaSplTab.h"
 #include "UI/SweepSession.h"
@@ -61,6 +68,9 @@ public:
     juce::StringArray getMenuBarNames() override;
     juce::PopupMenu getMenuForIndex (int topLevelMenuIndex, const juce::String& menuName) override;
     void menuItemSelected (int menuItemID, int topLevelMenuIndex) override;
+
+    /** タイマーマクロ用コールバック生成 */
+    eeq::core::TimerMacroRunner::Callbacks makeMacroCallbacks();
 
 private:
     void timerCallback() override;
@@ -147,6 +157,14 @@ private:
 
     eeq::ui::LiveModeOverlay liveOverlay;
     eeq::automation::AutomationServer automationServer;
+
+    // Wave 2B-2 / 2C 結線用メンバ
+    eeq::dsp::MultiChannelSplMonitor multiSplMonitor;
+    eeq::automation::SplWebViewerServer splWebViewer;
+    eeq::dsp::MultiMeasurementManager multiMeasurementManager;
+    eeq::core::TimerMacroRunner timerMacroRunner;
+    eeq::core::MacroDefinition timerMacroDef;
+    double lastMacroTickSec = 0.0;
 
     int currentPage = pageMeasure;
     uint32_t lastSeenGeneration = 0;

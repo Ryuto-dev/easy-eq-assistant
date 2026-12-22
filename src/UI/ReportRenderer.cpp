@@ -323,17 +323,29 @@ void ReportRenderer::drawSystemsAndEq (juce::Graphics& g, const eeq::core::repor
         cells.add (juce::String (sys.outputChannel + 1)); // 1-based
         cells.add (sys.delaySet ? (juce::String (sys.delayMs, 1) + juce::String (u8" ms")) : juce::String (u8"-"));
         cells.add (sys.polaritySet ? (sys.invertPolarity ? juce::String (u8"反転") : juce::String (u8"正常")) : juce::String (u8"-"));
-        cells.add (sys.eqSet ? (juce::String (sys.eqBands.size()) + juce::String (u8" バンド")) : juce::String (u8"-"));
+        {
+            const bool hasPeq = sys.eqSet && ! sys.eqBands.empty();
+            const bool hasGeq = sys.geqSet && sys.geqSettings.hasActiveBands();
+            juce::String eqCell = juce::String (u8"-");
+            if (hasPeq && hasGeq)
+                eqCell = "PEQ " + juce::String ((int) sys.eqBands.size())
+                       + " + GEQ " + juce::String (sys.geqSettings.activeBandCount());
+            else if (hasGeq)
+                eqCell = "GEQ " + juce::String (sys.geqSettings.activeBandCount());
+            else if (hasPeq)
+                eqCell = "PEQ " + juce::String ((int) sys.eqBands.size());
+            else if (sys.eqSet)
+                eqCell = juce::String (u8"フラット");
+            cells.add (eqCell);
+        }
         cells.add (sys.entered ? juce::String (u8"\u2713") : juce::String (u8""));
 
         drawTableRow (g, rowRect, cells, sysColWidths, i % 2 == 0);
 
         // Colour chip (2nd column)
-        auto chipRect = rowRect;
-        chipRect.removeFromLeft (sysColWidths[0]); // skip column 0
-        chipRect.removeFromLeft (5.0f);            // left padding
-        chipRect.removeFromLeft (sysColWidths[1]); // column 1 width
-        chipRect = chipRect.reduced (4.0f, 4.0f);
+        auto chipArea = rowRect;
+        chipArea.removeFromLeft (sysColWidths[0]); // skip column 0
+        auto chipRect = chipArea.removeFromLeft (sysColWidths[1]).reduced (4.0f, 4.0f);
         g.setColour (sys.colour);
         g.fillRoundedRectangle (chipRect, 3.0f);
     }
@@ -346,51 +358,102 @@ void ReportRenderer::drawSystemsAndEq (juce::Graphics& g, const eeq::core::repor
         for (size_t sysIdx = 0; sysIdx < doc_.systems.size(); ++sysIdx)
         {
             const auto& sys = doc_.systems[sysIdx];
-            if (!sys.eqSet || sys.eqBands.empty())
+            const bool hasPeq = sys.eqSet && ! sys.eqBands.empty();
+            const bool hasGeq = sys.geqSet && sys.geqSettings.hasActiveBands();
+            if (! hasPeq && ! hasGeq)
                 continue;
 
-            if (contentRect.getHeight() < 60.0f) break;
+            if (contentRect.getHeight() < 56.0f) break;
 
-            drawSectionTitle (g, contentRect.removeFromTop (16.0f), juce::String (u8"EQ: ") + sys.name);
-
-            const auto eqColWidths = std::vector<float> { 60.0f, 80.0f, 70.0f, 70.0f, 60.0f };
-            juce::StringArray eqHeaders;
-            eqHeaders.add (juce::String (u8"有効"));
-            eqHeaders.add (juce::String (u8"種別"));
-            eqHeaders.add (juce::String (u8"周波数"));
-            eqHeaders.add (juce::String (u8"ゲイン"));
-            eqHeaders.add (juce::String (u8"Q"));
-            drawTableHeader (g, contentRect.removeFromTop (18.0f), eqHeaders, eqColWidths);
-
-            for (size_t b = 0; b < sys.eqBands.size(); ++b)
+            if (hasPeq)
             {
-                if (contentRect.getHeight() < rowHeight) break;
+                drawSectionTitle (g, contentRect.removeFromTop (16.0f), juce::String (u8"EQ: ") + sys.name);
 
-                const auto& band = sys.eqBands[b];
-                const auto rowRect = contentRect.removeFromTop (rowHeight);
+                const auto eqColWidths = std::vector<float> { 60.0f, 80.0f, 70.0f, 70.0f, 60.0f };
+                juce::StringArray eqHeaders;
+                eqHeaders.add (juce::String (u8"有効"));
+                eqHeaders.add (juce::String (u8"種別"));
+                eqHeaders.add (juce::String (u8"周波数"));
+                eqHeaders.add (juce::String (u8"ゲイン"));
+                eqHeaders.add (juce::String (u8"Q"));
+                drawTableHeader (g, contentRect.removeFromTop (18.0f), eqHeaders, eqColWidths);
 
-                // Local lambda to convert Band::Type to string
-                auto bandTypeToString = [] (eeq::dsp::peq::Band::Type t) -> juce::String
+                for (size_t b = 0; b < sys.eqBands.size(); ++b)
                 {
-                    switch (t)
+                    if (contentRect.getHeight() < rowHeight) break;
+
+                    const auto& band = sys.eqBands[b];
+                    const auto rowRect = contentRect.removeFromTop (rowHeight);
+
+                    // Local lambda to convert Band::Type to string
+                    auto bandTypeToString = [] (eeq::dsp::peq::Band::Type t) -> juce::String
                     {
-                        case eeq::dsp::peq::Band::Type::bell:      return juce::String (u8"ベル");
-                        case eeq::dsp::peq::Band::Type::lowShelf:  return juce::String (u8"ロウシェルフ");
-                        case eeq::dsp::peq::Band::Type::highShelf: return juce::String (u8"ハイシェルフ");
-                        case eeq::dsp::peq::Band::Type::lowPass:   return juce::String (u8"ロウパス");
-                        case eeq::dsp::peq::Band::Type::highPass:  return juce::String (u8"ハイパス");
-                        default: return juce::String (u8"不明");
-                    }
-                };
+                        switch (t)
+                        {
+                            case eeq::dsp::peq::Band::Type::bell:      return juce::String (u8"ベル");
+                            case eeq::dsp::peq::Band::Type::lowShelf:  return juce::String (u8"ロウシェルフ");
+                            case eeq::dsp::peq::Band::Type::highShelf: return juce::String (u8"ハイシェルフ");
+                            case eeq::dsp::peq::Band::Type::lowPass:   return juce::String (u8"ロウパス");
+                            case eeq::dsp::peq::Band::Type::highPass:  return juce::String (u8"ハイパス");
+                            default: return juce::String (u8"不明");
+                        }
+                    };
 
-                juce::StringArray eqCells;
-                eqCells.add (band.enabled ? juce::String (u8"\u2713") : juce::String (u8""));
-                eqCells.add (bandTypeToString (band.type));
-                eqCells.add (juce::String (band.frequency, 1) + juce::String (u8" Hz"));
-                eqCells.add (juce::String (band.gainDb, 1) + juce::String (u8" dB"));
-                eqCells.add (juce::String (band.q, 2));
+                    juce::StringArray eqCells;
+                    eqCells.add (band.enabled ? juce::String (u8"\u2713") : juce::String (u8""));
+                    eqCells.add (bandTypeToString (band.type));
+                    eqCells.add (juce::String (band.frequency, 1) + juce::String (u8" Hz"));
+                    eqCells.add (juce::String (band.gainDb, 1) + juce::String (u8" dB"));
+                    eqCells.add (juce::String (band.q, 2));
 
-                drawTableRow (g, rowRect, eqCells, eqColWidths, b % 2 == 0);
+                    drawTableRow (g, rowRect, eqCells, eqColWidths, b % 2 == 0);
+                }
+            }
+
+            if (hasGeq && contentRect.getHeight() >= 64.0f)
+            {
+                const char* topoName = sys.geqSettings.topology == eeq::dsp::geq::Topology::constantQ
+                                           ? "Constant-Q" : "Proportional-Q";
+                drawSectionTitle (g, contentRect.removeFromTop (16.0f),
+                                  juce::String (u8"ミキサー GEQ (") + topoName + "): " + sys.name);
+
+                auto strip = contentRect.removeFromTop (30.0f).reduced (8.0f, 2.0f);
+                g.setColour (palette_.card);
+                g.fillRect (strip);
+                g.setColour (palette_.border);
+                g.drawRect (strip, 0.5f);
+                const float zeroY = strip.getCentreY();
+                g.drawHorizontalLine ((int) std::round (zeroY), strip.getX(), strip.getRight());
+
+                const float barSlot = strip.getWidth() / (float) eeq::dsp::geq::kBandCount;
+                for (int bi = 0; bi < eeq::dsp::geq::kBandCount; ++bi)
+                {
+                    const double gain = std::clamp (sys.geqSettings.gainsDb[(size_t) bi], -12.0, 12.0);
+                    if (std::abs (gain) < 0.05)
+                        continue;
+                    const float h = (float) (std::abs (gain) / 12.0) * (strip.getHeight() * 0.45f);
+                    const float x = strip.getX() + barSlot * ((float) bi + 0.15f);
+                    const float w = juce::jmax (2.0f, barSlot * 0.7f);
+                    const float y = gain >= 0.0 ? zeroY - h : zeroY;
+                    g.setColour (sys.colour.isTransparent() ? palette_.accent : sys.colour);
+                    g.fillRect (x, y, w, std::max (1.5f, h));
+                }
+
+                juce::String listText;
+                for (int bi = 0; bi < eeq::dsp::geq::kBandCount; ++bi)
+                {
+                    const double gain = sys.geqSettings.gainsDb[(size_t) bi];
+                    if (std::abs (gain) < 0.05)
+                        continue;
+                    if (listText.isNotEmpty())
+                        listText << "  ";
+                    listText << eeq::dsp::geq::kLabels[(size_t) bi] << ":" << (gain >= 0.0 ? "+" : "")
+                             << juce::String (gain, 1) << "dB";
+                }
+                g.setColour (palette_.text);
+                g.setFont (juce::Font (juce::FontOptions (7.5f)));
+                g.drawFittedText (listText, contentRect.removeFromTop (20.0f).reduced (8.0f, 0.0f).toNearestInt(),
+                                  juce::Justification::centredLeft, 2);
             }
 
             if (sys.tuningNote.isNotEmpty() && contentRect.getHeight() > 14.0f)
@@ -419,9 +482,18 @@ void ReportRenderer::drawTransferCurves (juce::Graphics& g, const eeq::core::rep
 
     auto contentRect = sp.boundsPt.reduced (10.0f, 18.0f);
 
-    // Determine if we need phase/coherence
-    const bool showPhase = cfg_.sections.size() > 0; // Check section config
-    const bool showCoherence = true; // default
+    // Determine if we need phase/coherence from SectionConfig
+    bool showPhase = false;
+    bool showCoherence = true;
+    for (const auto& sec : cfg_.sections)
+    {
+        if (sec.kind == eeq::core::report_v2::SectionKind::transferCurves)
+        {
+            showPhase = sec.includePhase;
+            showCoherence = sec.includeCoherence;
+            break;
+        }
+    }
 
     // Count graphs needed
     int numGraphs = 1; // magnitude always
@@ -480,9 +552,6 @@ void ReportRenderer::drawTransferCurves (juce::Graphics& g, const eeq::core::rep
         g.setColour (curve.colour.withAlpha (0.9f));
         g.strokePath (path, juce::PathStrokeType (1.5f));
     }
-
-    // Legend
-    drawSectionTitle (g, magRect.removeFromBottom (16.0f).withY (magRect.getBottom() - 16.0f), juce::String (u8""));
 
     contentRect.removeFromTop (8.0f); // spacing
 
@@ -619,6 +688,9 @@ void ReportRenderer::drawDelayAndAlignment (juce::Graphics& g, const eeq::core::
         }
     }
 
+    const double tempC = doc_.temperatureC != 0.0 ? doc_.temperatureC : 20.0;
+    const double speedMetresPerMs = (331.3 + 0.606 * tempC) / 1000.0;
+
     for (size_t i = 0; i < doc_.systems.size(); ++i)
     {
         if (contentRect.getHeight() < rowHeight) break;
@@ -629,7 +701,7 @@ void ReportRenderer::drawDelayAndAlignment (juce::Graphics& g, const eeq::core::
         juce::StringArray cells;
         cells.add (sys.name);
         cells.add (sys.delaySet ? juce::String (sys.delayMs, 1) : juce::String (u8"-"));
-        cells.add (sys.delaySet ? juce::String (sys.delayMs * 0.343, 2) : juce::String (u8"-")); // distance ≈ delayMs * 343 m/s / 1000
+        cells.add (sys.delaySet ? juce::String (sys.delayMs * speedMetresPerMs, 2) : juce::String (u8"-"));
         cells.add (sys.polaritySet ? (sys.invertPolarity ? juce::String (u8"反転") : juce::String (u8"正常")) : juce::String (u8"-"));
         cells.add (sys.delaySet && hasRef ? juce::String (sys.delayMs - refDelayMs, 1) : juce::String (u8"-"));
         cells.add (sys.tuningNote.isNotEmpty() ? sys.tuningNote : juce::String (u8""));
@@ -643,7 +715,10 @@ void ReportRenderer::drawDelayAndAlignment (juce::Graphics& g, const eeq::core::
         contentRect.removeFromTop (8.0f);
         g.setColour (palette_.textMuted);
         g.setFont (juce::Font (juce::FontOptions (8.5f)));
-        g.drawText (juce::String (u8"クロスオーバー周波数: ") + juce::String (doc_.subCrossoverHz / 1000.0, 1) + juce::String (u8" kHz"),
+        const auto xoText = doc_.subCrossoverHz < 1000.0
+                                ? juce::String (juce::roundToInt (doc_.subCrossoverHz)) + juce::String (u8" Hz")
+                                : juce::String (doc_.subCrossoverHz / 1000.0, 1) + juce::String (u8" kHz");
+        g.drawText (juce::String (u8"クロスオーバー周波数: ") + xoText,
                     contentRect.removeFromTop (16.0f).reduced (10.0f, 0.0f),
                     juce::Justification::centredLeft);
     }
@@ -672,7 +747,6 @@ void ReportRenderer::drawMultiPointHeatmap (juce::Graphics& g, const eeq::core::
 
     // Split area: heatmap on left, table on right
     const auto heatmapWidth = contentRect.getWidth() * 0.55f;
-    const auto tableWidth = contentRect.getWidth() * 0.45f - 10.0f;
 
     auto heatmapRect = contentRect.removeFromLeft (heatmapWidth);
     contentRect.removeFromLeft (10.0f); // gap
@@ -681,12 +755,12 @@ void ReportRenderer::drawMultiPointHeatmap (juce::Graphics& g, const eeq::core::
     // ---- Heatmap ----
     drawSectionTitle (g, heatmapRect.removeFromTop (16.0f), juce::String (u8"1 kHz 偏差ヒートマップ"));
 
-    // Collect samples for IDW (1 kHz deviation)
+    // Collect samples for IDW (1 kHz deviation: octaveBandsHz = {63, 125, 250, 500, 1000, 2000, 4000, 8000})
     std::vector<eeq::core::idw::Sample> samples;
     for (const auto& pt : doc_.points)
     {
-        if (!pt.hasPosition || pt.bandDeviationDb.size() <= 2) continue; // 1 kHz is index 2 (63, 125, 250, 500, 1k...)
-        const auto dev = pt.bandDeviationDb[2]; // 1 kHz
+        if (!pt.hasPosition || pt.bandDeviationDb.size() <= 4) continue; // 1 kHz is index 4
+        const auto dev = pt.bandDeviationDb[4];
         if (std::isfinite (dev))
             samples.push_back ({ pt.x, pt.y, dev });
     }
@@ -854,18 +928,20 @@ void ReportRenderer::drawReverbSummary (juce::Graphics& g, const eeq::core::repo
         juce::StringArray cells;
         cells.add (rec.micPoint.isNotEmpty() ? rec.micPoint : rec.id.substring (0, 8));
 
-        // T30 bands (assuming order matches standard bands)
-        for (int b = 0; b < 6; ++b)
+        // T30 bands: match exact centreHz { 125, 250, 500, 1000, 2000, 4000 }
+        static constexpr double targetCentresHz[] = { 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0 };
+        for (double targetHz : targetCentresHz)
         {
-            if (b < static_cast<int> (rec.result.bands.size()))
+            double t30 = -1.0;
+            for (const auto& band : rec.result.bands)
             {
-                const auto t30 = rec.result.bands[b].t30;
-                cells.add (std::isfinite (t30) ? juce::String (t30, 2) : juce::String (u8"-"));
+                if (std::abs (band.centreHz - targetHz) < 1.0)
+                {
+                    t30 = band.t30;
+                    break;
+                }
             }
-            else
-            {
-                cells.add (juce::String (u8"-"));
-            }
+            cells.add (std::isfinite (t30) && t30 > 0.0 ? juce::String (t30, 2) : juce::String (u8"-"));
         }
 
         // C80 は広帯域（centreHz <= 0.0 の帯域）の値。S/N 30 dB 未満では測れない（hasClarity 参照）
@@ -877,7 +953,9 @@ void ReportRenderer::drawReverbSummary (juce::Graphics& g, const eeq::core::repo
         cells.add (broadband != nullptr && broadband->hasClarity && std::isfinite (broadband->c80)
                        ? juce::String (broadband->c80, 1)
                        : juce::String (u8"-"));
-        cells.add (std::isfinite (rec.result.sti) ? juce::String (rec.result.sti, 2) : juce::String (u8"-"));
+        cells.add (std::isfinite (rec.result.sti) && rec.result.sti >= 0.0
+                       ? juce::String (rec.result.sti, 2)
+                       : juce::String (u8"-"));
 
         drawTableRow (g, rowRect, cells, revColWidths, i % 2 == 0);
     }
@@ -1145,8 +1223,6 @@ void ReportRenderer::drawLinearAxis (juce::Graphics& g, juce::Rectangle<float> a
     const auto range = maxVal - minVal;
     if (range <= 0.0) return;
 
-    g.setColour (palette_.border.withAlpha (0.3f));
-    g.setColour (palette_.textMuted);
     g.setFont (juce::Font (juce::FontOptions (7.0f)));
 
     for (int i = 0; i <= numTicks; ++i)
@@ -1155,7 +1231,9 @@ void ReportRenderer::drawLinearAxis (juce::Graphics& g, juce::Rectangle<float> a
         if (vertical)
         {
             const auto y = area.getY() + area.getHeight() * (1.0 - (v - minVal) / range);
+            g.setColour (palette_.border.withAlpha (0.3f));
             g.drawHorizontalLine (static_cast<int> (y), area.getX(), area.getRight());
+            g.setColour (palette_.textMuted);
             g.drawText (juce::String (v, 1),
                         juce::Rectangle<float> (area.getX() - 40.0f, y - 7.0f, 36.0f, 14.0f),
                         juce::Justification::centredRight);
@@ -1163,7 +1241,9 @@ void ReportRenderer::drawLinearAxis (juce::Graphics& g, juce::Rectangle<float> a
         else
         {
             const auto x = area.getX() + area.getWidth() * (v - minVal) / range;
+            g.setColour (palette_.border.withAlpha (0.3f));
             g.drawVerticalLine (static_cast<int> (x), area.getY(), area.getBottom());
+            g.setColour (palette_.textMuted);
             g.drawText (juce::String (v, 1),
                         juce::Rectangle<float> (x - 20.0f, area.getBottom() + 2.0f, 40.0f, 12.0f),
                         juce::Justification::centredTop);

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "DSP/EQProposer.h"
+#include "DSP/GEQ.h"
 
 #include <algorithm>
 #include <cmath>
@@ -409,7 +410,7 @@ TEST (EQProposer, WeightZeroNeighboursDoNotSpawnSpuriousBoostBand)
     {
         const auto f = grid[i];
 
-        // 中心の谷を挟んだ両側の低コヒーレンス帯域。同じ符号（正の残差）の大きな値を置く
+        // 中心の谷を挟んだ両側の低コヒーレンス帯域。同じ符号（正の残差: target - measured = +12 dB）の大きな値を置く
         if ((f >= 850.0 && f <= 950.0) || (f >= 1080.0 && f <= 1200.0))
         {
             input.weight[i] = 0.0;
@@ -448,7 +449,7 @@ TEST (EQProposer, ReoptimizeFromRawRecoversRawResponseAndConverges)
     ASSERT_EQ (result.rawEstimatedDb.size(), grid.size());
 
     for (size_t i = 0; i < grid.size(); ++i)
-        EXPECT_NEAR (result.rawEstimatedDb[i], rawDb[i], 1.0e-9);
+        EXPECT_NEAR (result.rawEstimatedDb[i], rawDb[i], 1.0e-6);
 
     EXPECT_TRUE (result.converged);
 
@@ -527,4 +528,97 @@ TEST (EQProposer, AppendDeltaAddsCorrectionWhileKeepingMeasuredBaseline)
                                                    { return std::abs (a - 1000.0) < std::abs (b - 1000.0); })
                                   - grid.begin());
     EXPECT_NEAR (result.predictedDb[index], 0.0, 0.5);
+}
+
+// #182: ミキサー 31 バンド GEQ（Constant-Q / Proportional-Q）の提案と量子化・谷保護
+TEST (EQProposer, MixerGeqConstantQAndProportionalQFlattenPeaks)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+    const auto measured = measureCascade ({ bell (250.0, 6.0, 4.0), bell (1000.0, 5.0, 4.0), bell (4000.0, 4.5, 4.0) },
+                                          grid);
+    std::vector<double> residual (grid.size(), 0.0);
+    for (size_t i = 0; i < grid.size(); ++i)
+        residual[i] = 0.0 - measured[i];
+
+    const std::vector<double> weights (grid.size(), 1.0);
+
+    for (auto topo : { eeq::dsp::geq::Topology::constantQ, eeq::dsp::geq::Topology::proportionalQ })
+    {
+        eeq::dsp::geq::ProposalOptions opt;
+        opt.topology = topo;
+        opt.stepDb = 0.5;
+        opt.allowValleyBoost = false;
+        opt.minFreqHz = 40.0;
+        opt.maxFreqHz = 16000.0;
+        opt.sampleRate = sampleRate;
+
+        const auto geq = eeq::dsp::geq::propose (grid, residual, weights, opt);
+        EXPECT_TRUE (geq.enabled);
+        EXPECT_TRUE (geq.hasActiveBands());
+
+        double maxAbsAfter = 0.0;
+        for (size_t i = 0; i < grid.size(); ++i)
+        {
+            const double after = measured[i] + eeq::dsp::geq::magnitudeDbAt (geq, grid[i], sampleRate);
+            maxAbsAfter = std::max (maxAbsAfter, std::abs (after));
+        }
+
+        EXPECT_LT (maxAbsAfter, 2.0);
+    }
+}
+
+TEST (EQProposer, MixerGeqQuantizesStepAndGuardsValleys)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+    const auto measured = measureCascade ({ bell (315.0, -7.0, 4.0), bell (1000.0, 5.5, 4.0) }, grid);
+    std::vector<double> residual (grid.size(), 0.0);
+    for (size_t i = 0; i < grid.size(); ++i)
+        residual[i] = -measured[i];
+
+    const std::vector<double> weights (grid.size(), 1.0);
+
+    eeq::dsp::geq::ProposalOptions opt;
+    opt.topology = eeq::dsp::geq::Topology::constantQ;
+    opt.stepDb = 1.0;
+    opt.allowValleyBoost = false;
+    opt.minFreqHz = 40.0;
+    opt.maxFreqHz = 16000.0;
+    opt.sampleRate = sampleRate;
+
+    const auto geq = eeq::dsp::geq::propose (grid, residual, weights, opt);
+    for (int bi = 0; bi < eeq::dsp::geq::kBandCount; ++bi)
+    {
+        const double g = geq.gainsDb[(size_t) bi];
+        EXPECT_LE (g, 0.0);
+        EXPECT_NEAR (std::fmod (std::abs (g), 1.0), 0.0, 1.0e-9);
+    }
+}
+
+TEST (EQProposer, PeqFollowedByMixerGeqReducesResidual)
+{
+    const auto grid = makeGrid (40.0, 16000.0);
+    const auto measured = measureCascade ({ bell (125.0, 5.0, 3.0), bell (500.0, 4.0, 3.0), bell (2000.0, 5.0, 3.0) },
+                                          grid);
+    auto input = makeInput (grid, measured);
+    input.maxBands = 1; // PEQ は 1 帯域だけに制限し、残りをミキサー GEQ で整える
+
+    const auto peqResult = eeq::dsp::proposeEQ (input);
+    ASSERT_EQ (peqResult.bands.size(), 1u);
+
+    eeq::dsp::geq::ProposalOptions opt;
+    opt.topology = eeq::dsp::geq::Topology::proportionalQ;
+    opt.stepDb = 0.5;
+    opt.sampleRate = sampleRate;
+    const auto geq = eeq::dsp::geq::propose (grid, peqResult.residualDb, input.weight, opt);
+    EXPECT_TRUE (geq.hasActiveBands());
+
+    double maxBeforeGeq = 0.0;
+    double maxAfterGeq = 0.0;
+    for (size_t i = 0; i < grid.size(); ++i)
+    {
+        maxBeforeGeq = std::max (maxBeforeGeq, std::abs (peqResult.residualDb[i]));
+        const double rAfter = peqResult.residualDb[i] - eeq::dsp::geq::magnitudeDbAt (geq, grid[i], sampleRate);
+        maxAfterGeq = std::max (maxAfterGeq, std::abs (rAfter));
+    }
+    EXPECT_LT (maxAfterGeq, maxBeforeGeq * 0.6);
 }

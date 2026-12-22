@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include "Audio/PinkNoiseGenerator.h"
 #include "Core/SplCalibrationStore.h"
 #include "DSP/RtaSplAnalyzer.h"
+#include "DSP/TransferFunctionAccumulator.h"
+#include "DSP/Waterfall.h"
 #include "UI/LiveModeOverlay.h"
 
 #include <cmath>
@@ -643,4 +646,139 @@ TEST (RtaSpl, HistoryPointXPlacesFiveMinuteSpanAcrossPlotWidth)
     // 60 分モード（ウォーターフォール OFF）
     EXPECT_FLOAT_EQ (LiveModeOverlay::historyPointX (x, w, 3600, 3600, 0), x);
     EXPECT_FLOAT_EQ (LiveModeOverlay::historyPointX (x, w, 3600, 3600, 3599), x + w);
+}
+
+TEST (RtaSpl, PinkNoiseHasMinus3DbPerOctaveAndFlatOneThirdOctaveAtMultipleSampleRates)
+{
+    for (const double fs : { 44100.0, 48000.0, 96000.0 })
+    {
+        eeq::audio::PinkNoiseGenerator gen;
+        gen.prepare (fs);
+
+        const int warmup = 16384;
+        for (int i = 0; i < warmup; ++i)
+            (void) gen.nextSample();
+
+        const int totalSamples = 262144;
+        std::vector<float> buf ((size_t) totalSamples);
+        for (int i = 0; i < totalSamples; ++i)
+            buf[(size_t) i] = gen.nextSample();
+
+        // 1. 1/3 oct RTA の平坦度（100 Hz〜10 kHz）
+        eeq::dsp::RtaSplAnalyzer rta;
+        rta.configure (fs, 3, 2.0);
+        rta.setWeighting (eeq::dsp::RtaSplAnalyzer::Weighting::zWeighted);
+        rta.process (buf.data(), totalSamples);
+
+        eeq::dsp::RtaSplAnalyzer::RtaFrame rtaFrame;
+        rta.copyRta (rtaFrame);
+        std::vector<double> bandLevels;
+        for (size_t b = 0; b < rtaFrame.centerFreq.size(); ++b)
+        {
+            if (rtaFrame.centerFreq[b] >= 100.0 && rtaFrame.centerFreq[b] <= 10000.0)
+                bandLevels.push_back ((double) rtaFrame.levelDb[b]);
+        }
+        ASSERT_GE (bandLevels.size(), 15u);
+        double meanBand = 0.0;
+        for (double v : bandLevels)
+            meanBand += v;
+        meanBand /= (double) bandLevels.size();
+        for (double v : bandLevels)
+            EXPECT_NEAR (v, meanBand, 1.5) << "fs=" << fs;
+
+        // 2. 線形ビン Welch PSD の傾き（-3.01 ± 0.6 dB/oct, 100 Hz〜10 kHz）
+        const int fftSize = 4096;
+        eeq::dsp::TransferFunctionAccumulator tf;
+        tf.configure (fftSize, fs, { eeq::dsp::AveragingConfig::Mode::cumulative, 512 },
+                      juce::dsp::WindowingFunction<float>::hann);
+        tf.feedSamples (buf.data(), buf.data(), totalSamples);
+
+        eeq::dsp::SpectrumFrame frame;
+        tf.copyResult (frame);
+        const double binHz = fs / (double) fftSize;
+        double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
+        int n = 0;
+        for (size_t k = 1; k < frame.refPowerDb.size(); ++k)
+        {
+            const double f = (double) k * binHz;
+            if (f < 100.0 || f > 10000.0)
+                continue;
+            const double x = std::log2 (f);
+            const double y = (double) frame.refPowerDb[k];
+            sumX += x;
+            sumY += y;
+            sumXX += x * x;
+            sumXY += x * y;
+            ++n;
+        }
+        ASSERT_GT (n, 50);
+        const double slope = ((double) n * sumXY - sumX * sumY) / ((double) n * sumXX - sumX * sumX);
+        EXPECT_NEAR (slope, -3.01, 0.6) << "fs=" << fs;
+    }
+}
+
+TEST (RtaSpl, SplComputesCMinusAPercentilesExposureAndCustomLeq)
+{
+    eeq::dsp::RtaSplAnalyzer rta;
+    rta.configure (sampleRate, 3, 0.5);
+    rta.setTimeConstant (eeq::dsp::RtaSplAnalyzer::TimeConstant::fast);
+
+    // 1. 63 Hz 正弦波: C-A 比は約 +25 dB
+    const auto bass = makeSine (63.0, 0.3, 1.5);
+    rta.process (bass.data(), (int) bass.size());
+    eeq::dsp::RtaSplAnalyzer::SplSnapshot snapBass;
+    rta.copySpl (snapBass);
+    EXPECT_TRUE (snapBass.hasSignal);
+    EXPECT_GT (snapBass.cMinusADb, 20.0);
+
+    // 2. 1 kHz 正弦波: C-A 比は約 0 dB
+    rta.resetSpl();
+    const auto mid = makeSine (1000.0, 0.3, 1.5);
+    rta.process (mid.data(), (int) mid.size());
+    eeq::dsp::RtaSplAnalyzer::SplSnapshot snapMid;
+    rta.copySpl (snapMid);
+    EXPECT_NEAR (snapMid.cMinusADb, 0.0, 1.5);
+
+    // 3. L10/L50/L90・曝露量・カスタム Leq・オクターブ別 Leq
+    rta.resetSpl();
+    rta.setCalibrationOffsetDb (94.0);
+    rta.setCustomLeqWindowSeconds (2.0);
+    const auto loud = makeSine (1000.0, std::pow (10.0, -4.0 / 20.0), 1.0);  // ~90 dB(A) SPL
+    const auto quiet = makeSine (1000.0, std::pow (10.0, -14.0 / 20.0), 1.0); // ~80 dB(A) SPL
+    rta.process (loud.data(), (int) loud.size());
+    rta.process (quiet.data(), (int) quiet.size());
+
+    eeq::dsp::RtaSplAnalyzer::SplSnapshot snap;
+    rta.copySpl (snap);
+    EXPECT_GE (snap.l10Db, snap.l50Db);
+    EXPECT_GE (snap.l50Db, snap.l90Db);
+    EXPECT_GT (snap.l10Db - snap.l90Db, 5.0);
+    EXPECT_GT (snap.oshaDosePercent, 0.0);
+    EXPECT_GT (snap.nioshDosePercent, snap.oshaDosePercent);
+    EXPECT_GT (snap.customLeqDb, 80.0);
+    EXPECT_GT (snap.octaveLeqDb[5], snap.octaveLeqDb[1] + 20.0); // 1 kHz vs 63 Hz
+}
+
+TEST (RtaSpl, WaterfallSupportsConfigurableSpanResolutionAndRange)
+{
+    eeq::dsp::Waterfall wf;
+    wf.configure (12, 30.0, -80.0, -20.0);
+    const std::vector<float> col (36, -50.0f);
+    for (int i = 0; i < 80; ++i)
+        wf.push (col, 0.5);
+
+    EXPECT_EQ (wf.getBandsPerOctave(), 12);
+    EXPECT_DOUBLE_EQ (wf.getLengthSeconds(), 30.0);
+    EXPECT_EQ (wf.numRows(), 60); // 30 s / 0.5 s
+
+    for (auto cmap : { eeq::dsp::Waterfall::ColourMap::classic,
+                       eeq::dsp::Waterfall::ColourMap::thermal,
+                       eeq::dsp::Waterfall::ColourMap::viridis })
+    {
+        const auto cLow = eeq::dsp::Waterfall::colourFor (0.1f, cmap);
+        const auto cHigh = eeq::dsp::Waterfall::colourFor (0.9f, cmap);
+        EXPECT_TRUE (cLow.isOpaque());
+        EXPECT_TRUE (cHigh.isOpaque());
+        EXPECT_NE (cLow, cHigh);
+    }
 }

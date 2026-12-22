@@ -87,6 +87,16 @@ public:
     void configure (int fftSizePoints, double sampleRate, const AveragingConfig& averaging,
                     juce::dsp::WindowingFunction<float>::WindowingMethod windowMethod);
 
+    /** 窓種別に応じた Welch オーバーラップ用ホップサイズ（Blackman-Harris / Flat-top は 75%、その他は 50%） */
+    [[nodiscard]] static constexpr int hopSizeFor (int fftSize,
+                                                   juce::dsp::WindowingFunction<float>::WindowingMethod method) noexcept
+    {
+        using W = juce::dsp::WindowingFunction<float>;
+        if (method == W::blackmanHarris || method == W::flatTop)
+            return fftSize / 4;
+        return fftSize / 2;
+    }
+
     void resetAverages();
 
     /** Ref/Meas のペアストリームを入力する。処理できたフレーム数を返す */

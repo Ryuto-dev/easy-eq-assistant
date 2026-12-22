@@ -8,6 +8,7 @@
 
 #include "Audio/AudioEngine.h"
 #include "Audio/PinkNoiseGenerator.h"
+#include "Audio/ProgramNoiseGenerator.h"
 #include "Core/SplCalibrationStore.h"
 #include "DSP/SweepGenerator.h"
 
@@ -806,6 +807,86 @@ TEST (Audio, DeviceErrorWithoutRunningDeviceClearsAudibleState)
     EXPECT_FALSE (engine.consumeDeviceError (message)); // エラー自体は無い
     EXPECT_FALSE (engine.isExcitationAudible());
     EXPECT_TRUE (engine.isExcitationIdle());
+}
+
+// #187 残件: THD テスト等が setSweep() を呼んでも、ロード済みの WAV バッファが上書き消失しないこと
+TEST (Audio, SetSweepPreservesPreviouslyLoadedWavBuffer)
+{
+    using Engine = eeq::audio::AudioEngine;
+    using Access = eeq::audio::AudioEngineCallbackTestAccess;
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    TwoOutputTestDevice device;
+    Engine engine (nullptr);
+    Access::prepare (engine, device);
+
+    std::vector<float> wavSamples (1024, 0.25f);
+    engine.publishWavExcitation (std::move (wavSamples), "test.wav");
+    ASSERT_EQ (engine.getExcitationSource(), Engine::ExcitationSource::wavFile);
+    ASSERT_EQ (engine.getExcitationLengthSamples(), 1024);
+
+    std::vector<float> sweepSamples (4096, 0.5f);
+    engine.setSweep (std::move (sweepSamples));
+    ASSERT_EQ (engine.getExcitationSource(), Engine::ExcitationSource::sweep);
+    ASSERT_EQ (engine.getExcitationLengthSamples(), 4096);
+
+    // WAV に戻しても元の 1024 サンプル・0.25f 振幅が保たれている
+    engine.setExcitationSource (Engine::ExcitationSource::wavFile);
+    EXPECT_EQ (engine.getExcitationLengthSamples(), 1024);
+
+    engine.setNoiseLevelDb (0.0f);
+    engine.setOutputRoutingMask (1);
+    engine.startExcitation();
+
+    std::vector<float> outA (TwoOutputTestDevice::blockSize), outB (TwoOutputTestDevice::blockSize);
+    float peak = 0.0f;
+    for (int i = 0; i < 64; ++i)
+    {
+        engine.kickUiWatchdog();
+        Access::render2 (engine, outA.data(), outB.data(), (int) outA.size());
+        for (float s : outA)
+            peak = std::max (peak, std::abs (s));
+    }
+    EXPECT_NEAR (peak, 0.25f, 0.03f);
+}
+
+TEST (Audio, ProgramNoiseAndMNoiseAreUnitRmsAndSafe)
+{
+    using Engine = eeq::audio::AudioEngine;
+    EXPECT_FLOAT_EQ (Engine::maxSafeNoiseLevelDbForCeiling (0.0f, Engine::ExcitationSource::mNoise), -18.0f);
+    EXPECT_FLOAT_EQ (Engine::rmsNormaliseFor (Engine::ExcitationSource::mNoise), 1.0f);
+    EXPECT_FLOAT_EQ (Engine::rmsNormaliseFor (Engine::ExcitationSource::iecProgramNoise), 1.0f);
+
+    for (const double fs : { 44100.0, 48000.0, 96000.0 })
+    {
+        const int count = std::max (1 << 18, (int) std::lround (fs * 8.0));
+        eeq::audio::IecProgramNoiseGenerator iec;
+        iec.prepare (fs);
+        std::vector<float> iecBuf ((size_t) count);
+        for (int i = 0; i < count; ++i)
+        {
+            const float s = iec.nextSample();
+            ASSERT_TRUE (std::isfinite (s));
+            iecBuf[(size_t) i] = s;
+        }
+        EXPECT_NEAR (rmsOf (iecBuf, 4096), 1.0, 0.12) << "fs=" << fs;
+
+        eeq::audio::MNoiseGenerator mn;
+        mn.prepare (fs);
+        std::vector<float> mnBuf ((size_t) count);
+        float peak = 0.0f;
+        for (int i = 0; i < count; ++i)
+        {
+            const float s = mn.nextSample();
+            ASSERT_TRUE (std::isfinite (s));
+            mnBuf[(size_t) i] = s;
+            peak = std::max (peak, std::abs (s));
+        }
+        const double mnRms = rmsOf (mnBuf, 4096);
+        EXPECT_NEAR (mnRms, 1.0, 0.12) << "fs=" << fs;
+        const double crestDb = 20.0 * std::log10 ((double) peak / std::max (mnRms, 1.0e-9));
+        EXPECT_GE (crestDb, 15.0) << "fs=" << fs;
+    }
 }
 
 } // namespace

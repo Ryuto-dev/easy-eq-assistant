@@ -1,18 +1,29 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 #include "Core/JuceModules.h"
 
 #include "../DSP/MeasurementEngine.h"
 #include "../DSP/RtaSplAnalyzer.h"
 #include "AggregateDevicePair.h"
+#include "AoipTransport.h"
 #include "BuiltInSpeakerKeepAlive.h"
 #include "PinkNoiseGenerator.h"
+#include "ProgramNoiseGenerator.h"
+
+namespace eeq::dsp
+{
+class MultiChannelSplMonitor;
+class MultiMeasurementManager;
+}
 
 namespace eeq::audio
 {
@@ -140,6 +151,97 @@ public:
         outputMask.store (dualChannel12Mask, std::memory_order_relaxed);
     }
 
+    // ---- 出力チャンネル別トリム・別名・プリセット（#77）----
+    static constexpr int maxOutputTrimChannels = 64;
+
+    void setOutputChannelTrimDb (int channel, float trimDb) noexcept
+    {
+        if (channel < 0 || channel >= maxOutputTrimChannels)
+            return;
+        const float safeDb = std::isfinite (trimDb) ? juce::jlimit (-24.0f, 6.0f, trimDb) : 0.0f;
+        outputChannelTrimDb[(size_t) channel].store (safeDb, std::memory_order_relaxed);
+        outputChannelTrimLinear[(size_t) channel].store (std::pow (10.0f, safeDb / 20.0f), std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] float getOutputChannelTrimDb (int channel) const noexcept
+    {
+        if (channel < 0 || channel >= maxOutputTrimChannels)
+            return 0.0f;
+        return outputChannelTrimDb[(size_t) channel].load (std::memory_order_relaxed);
+    }
+
+    void setOutputChannelName (int channel, const juce::String& name)
+    {
+        if (channel < 0 || channel >= maxOutputTrimChannels)
+            return;
+        const std::lock_guard<std::mutex> sl (outputPresetLock);
+        outputChannelCustomNames[(size_t) channel] = name;
+    }
+
+    [[nodiscard]] juce::String getOutputChannelName (int channel) const
+    {
+        if (channel < 0 || channel >= maxOutputTrimChannels)
+            return {};
+        const std::lock_guard<std::mutex> sl (outputPresetLock);
+        return outputChannelCustomNames[(size_t) channel];
+    }
+
+    struct OutputRoutingPreset
+    {
+        juce::String name;
+        std::uint64_t routingMask = 1;
+        std::array<float, maxOutputTrimChannels> trimDb {};
+        std::array<juce::String, maxOutputTrimChannels> channelNames {};
+
+        [[nodiscard]] juce::var toVar() const
+        {
+            auto* obj = new juce::DynamicObject();
+            obj->setProperty ("name", name);
+            obj->setProperty ("routingMask", juce::String (juce::int64 (routingMask)));
+            juce::Array<juce::var> trims;
+            juce::Array<juce::var> names;
+            for (int ch = 0; ch < maxOutputTrimChannels; ++ch)
+            {
+                trims.add (trimDb[(size_t) ch]);
+                names.add (channelNames[(size_t) ch]);
+            }
+            obj->setProperty ("trimDb", trims);
+            obj->setProperty ("channelNames", names);
+            return juce::var (obj);
+        }
+
+        static OutputRoutingPreset fromVar (const juce::var& v)
+        {
+            OutputRoutingPreset p;
+            if (auto* obj = v.getDynamicObject())
+            {
+                p.name = obj->getProperty ("name").toString();
+                const auto maskVar = obj->getProperty ("routingMask");
+                p.routingMask = maskVar.isString() ? (std::uint64_t) maskVar.toString().getLargeIntValue()
+                                                   : (std::uint64_t) (juce::int64) maskVar;
+                if (const auto* trims = obj->getProperty ("trimDb").getArray())
+                    for (int i = 0; i < juce::jmin (trims->size(), maxOutputTrimChannels); ++i)
+                        p.trimDb[(size_t) i] = juce::jlimit (-24.0f, 6.0f, (float) (double) (*trims)[i]);
+                if (const auto* names = obj->getProperty ("channelNames").getArray())
+                    for (int i = 0; i < juce::jmin (names->size(), maxOutputTrimChannels); ++i)
+                        p.channelNames[(size_t) i] = (*names)[i].toString();
+            }
+            return p;
+        }
+    };
+
+    void applyOutputRoutingPreset (const OutputRoutingPreset& preset)
+    {
+        {
+            const std::lock_guard<std::mutex> sl (outputPresetLock);
+            for (int ch = 0; ch < maxOutputTrimChannels; ++ch)
+                outputChannelCustomNames[(size_t) ch] = preset.channelNames[(size_t) ch];
+        }
+        for (int ch = 0; ch < maxOutputTrimChannels; ++ch)
+            setOutputChannelTrimDb (ch, preset.trimDb[(size_t) ch]);
+        setOutputRoutingMask (preset.routingMask);
+    }
+
     /** 出力ルーティングマスクを "ch1" / "ch1+2" のような短縮表記に整形する */
     [[nodiscard]] static juce::String formatOutputChannels (std::uint64_t mask)
     {
@@ -181,7 +283,9 @@ public:
         wavFile,   // WAVファイルの再生
         external,  // アプリは出力せず取り込みだけ（本番素材での測定）
         tone1k,    // SPL校正用: 1 kHz トーン（安定させたいとき。仕様 3.4）
-        bandNoise1k // SPL校正用: 1 kHz 中心の帯域制限ピンクノイズ（比較校正の既定。仕様 3.4）
+        bandNoise1k, // SPL校正用: 1 kHz 中心の帯域制限ピンクノイズ（比較校正の既定。仕様 3.4）
+        mNoise,      // AES75 準拠 M-noise 風信号（高域高クレスト。仕様 / Issue #181）
+        iecProgramNoise // IEC 60268-1 準拠プログラムノイズ（仕様 / Issue #181）
     };
 
     /** 励起信号の種類を選ぶ。音が出ている間に変えると、オーディオスレッドが短くフェードアウト →
@@ -232,7 +336,8 @@ public:
     /** スイープ/WAV の長さ（サンプル。無ければ 0） */
     int getExcitationLengthSamples() const noexcept
     {
-        const auto* buffer = activeBufferPtr.load (std::memory_order_acquire);
+        const auto source = excitationSource.load (std::memory_order_relaxed);
+        const auto* buffer = activeBufferFor (source);
         return buffer != nullptr ? (int) buffer->size() : 0;
     }
     /** スイープ/WAVが最後まで再生されたら true を1度だけ返す */
@@ -282,6 +387,26 @@ public:
         天井でクリップする（issue #52）。UI のレベル上限はこれで決める */
     static constexpr float excitationCrestDb = 14.3f;
 
+    /** 励起ソース別の目安クレストファクタ [dB] */
+    [[nodiscard]] static constexpr float excitationCrestDbFor (ExcitationSource source) noexcept
+    {
+        switch (source)
+        {
+            case ExcitationSource::mNoise:
+                return 18.0f;
+            case ExcitationSource::sweep:
+            case ExcitationSource::tone1k:
+                return 3.1f;
+            case ExcitationSource::pinkNoise:
+            case ExcitationSource::bandNoise1k:
+            case ExcitationSource::iecProgramNoise:
+            case ExcitationSource::wavFile:
+            case ExcitationSource::external:
+            default:
+                return excitationCrestDb;
+        }
+    }
+
     /** この天井でクリップしない最大 RMS レベル（クレストファクタぶんの余裕を残す）。
         C-2: 天井が低いときもピンクノイズ等のピークが天井を超えない上限を返す */
     [[nodiscard]] static float maxSafeNoiseLevelDbForCeiling (float ceilingDb) noexcept
@@ -289,9 +414,14 @@ public:
         return juce::jmax (-60.0f, ceilingDb - excitationCrestDb);
     }
 
+    [[nodiscard]] static float maxSafeNoiseLevelDbForCeiling (float ceilingDb, ExcitationSource source) noexcept
+    {
+        return juce::jmax (-60.0f, ceilingDb - excitationCrestDbFor (source));
+    }
+
     /** 励起ソースごとの RMS 正規化係数（issue #51）。
         「設定レベル = dBFS RMS（0 dBFS = 実効値 1.0）」に全ソースを揃えるための係数。
-        ピンクノイズ: 生成器が RMS 1.0。スイープ/1kHzトーン: ピーク1.0・実効0.7071 の
+        ピンクノイズ / M-noise / IEC プログラムノイズ: 生成器が RMS 1.0。スイープ/1kHzトーン: ピーク1.0・実効0.7071 の
         正弦系なので √2。WAV: ピーク正規化（= dBFS ピーク基準）。
         1kHz帯域ノイズ: フィルタ通過後の実測 RMS 0.314（tests/AudioTests.cpp が検証） */
     [[nodiscard]] static float rmsNormaliseFor (ExcitationSource source) noexcept
@@ -305,6 +435,8 @@ public:
                 return 3.18f;
             case ExcitationSource::wavFile:
             case ExcitationSource::pinkNoise:
+            case ExcitationSource::mNoise:
+            case ExcitationSource::iecProgramNoise:
             case ExcitationSource::external:
             default:
                 return 1.0f;
@@ -389,6 +521,32 @@ public:
 
     dsp::MeasurementEngine& getMeasurement() noexcept { return measurement; }
 
+    // ---- AoIP / AES67 ネットワーク音声（Wave 2C）----
+
+    struct AoipRoutingConfig
+    {
+        AoipTxConfig tx;
+        AoipRxConfig rx;
+        bool sapDiscoveryEnabled = false;
+    };
+
+    /** AoIP の送受信設定を適用する。失敗時は errorOut に理由を入れて false を返す */
+    bool configureAoip (const AoipRoutingConfig& config, juce::String& errorOut);
+    /** 実行中の AoIP 送受信・SAP 監視を止める */
+    void stopAoip();
+    [[nodiscard]] AoipRoutingConfig getAoipConfig() const;
+    [[nodiscard]] AoipStats getAoipStats() const;
+    [[nodiscard]] std::vector<AoipStreamInfo> getDiscoveredAoipStreams() const;
+    [[nodiscard]] bool isAoipActive() const noexcept;
+    [[nodiscard]] juce::String getAoipBackendName() const;
+    /** テスト用にトランスポートを差し替える（nullptr で既定の Aes67Transport に戻る） */
+    void setAoipTransportForTesting (std::unique_ptr<AoipTransport> customTransport);
+
+    // ---- Wave 2B-2 ロックフリー連携フック ----
+
+    void setMultiChannelSplMonitor (eeq::dsp::MultiChannelSplMonitor* monitor) noexcept;
+    void setMultiMeasurementManager (eeq::dsp::MultiMeasurementManager* manager) noexcept;
+
 private:
     friend struct AudioEngineCallbackTestAccess;
 
@@ -420,8 +578,25 @@ public:
     static constexpr double switchFadeSeconds = 0.03; // 構成切替時の短いフェードアウト（issue #104）
 
 private:
+    struct ExcitationBufferSlot
+    {
+        std::shared_ptr<const std::vector<float>> ownedBuffers[3]; // メッセージスレッドだけが触る
+        std::atomic<const std::vector<float>*> activeBufferPtr { nullptr };
+        std::atomic<const std::vector<float>*> adoptedBufferPtr { nullptr }; // オーディオスレッドが鳴らしている世代
+        std::vector<std::shared_ptr<const std::vector<float>>> retiredBuffers; // 3世代より古いが使用中のもの
+    };
+
     /** スイープ/WAVバッファを公開する（メッセージスレッド専用。3世代＋使用中の世代を保持） */
-    void publishExcitationBuffer (std::vector<float> samples);
+    void publishExcitationBuffer (ExcitationBufferSlot& slot, std::vector<float> samples);
+
+    const std::vector<float>* activeBufferFor (ExcitationSource source) const noexcept
+    {
+        if (source == ExcitationSource::sweep)
+            return sweepBufferSlot.activeBufferPtr.load (std::memory_order_acquire);
+        if (source == ExcitationSource::wavFile)
+            return wavBufferSlot.activeBufferPtr.load (std::memory_order_acquire);
+        return nullptr;
+    }
 
     juce::AudioDeviceManager deviceManager;
     juce::PropertiesFile* settings = nullptr;
@@ -461,18 +636,17 @@ private:
     static constexpr float noTemporaryCeilingDb = std::numeric_limits<float>::quiet_NaN();
     std::atomic<float> temporaryOutputCeilingDb { noTemporaryCeilingDb };
 
-    // スイープ/WAVのバッファ（issue #33: RT安全方針 / #54: 3世代ローテーション）。
-    // オーディオスレッドは atomic な生ポインタを acquire 読みするだけで、
-    // ロック・shared_ptrコピー・解放は一切しない。解放はメッセージスレッドだが、
-    // オーディオスレッドがまだ参照している可能性があるため直前の2世代を保持する
-    //（3世代ローテーション: 1ブロック内に2回差し替わっても旧バッファが生きる）
-    std::shared_ptr<const std::vector<float>> ownedBuffers[3]; // メッセージスレッドだけが触る
-    std::atomic<const std::vector<float>*> activeBufferPtr { nullptr };
-    std::atomic<const std::vector<float>*> adoptedBufferPtr { nullptr }; // オーディオスレッドが鳴らしている世代
-    std::vector<std::shared_ptr<const std::vector<float>>> retiredBuffers; // 3世代より古いが使用中のもの
+    // スイープと WAV のバッファは独立スロットで保持する（THD テストの setSweep() が
+    // ロード済み WAV バッファを上書きして壊さないため、および RT 安全な 3 世代ローテーション用）。
+    ExcitationBufferSlot sweepBufferSlot;
+    ExcitationBufferSlot wavBufferSlot;
     std::atomic<int> playbackPosition { 0 }; // オーディオスレッドだけが書く
     std::atomic<bool> excitationFinished { false };
     std::atomic<uint64_t> outputMask { 1 };
+    std::array<std::atomic<float>, maxOutputTrimChannels> outputChannelTrimDb {};
+    std::array<std::atomic<float>, maxOutputTrimChannels> outputChannelTrimLinear {};
+    mutable std::mutex outputPresetLock;
+    std::array<juce::String, maxOutputTrimChannels> outputChannelCustomNames {};
 
     std::atomic<double> currentSampleRate { 48000.0 };
     std::atomic<int> currentBufferSize { 512 };
@@ -540,6 +714,8 @@ private:
     int currentFadeOutLength = 0;
 
     PinkNoiseGenerator noise;
+    MNoiseGenerator mNoise;
+    IecProgramNoiseGenerator iecNoise;
     juce::AudioFormatManager formatManager;
     eeq::dsp::RtaSplAnalyzer splAnalyzer;
 
@@ -553,6 +729,27 @@ private:
     dsp::SampleRingBuffer measurementRing;
     dsp::MeasurementEngine measurement;
     std::vector<float> refStream, measStream;
+
+    // ---- AoIP / AES67（Wave 2C）----
+    static constexpr int maxAoipFrames = 4096;
+    static constexpr int maxAoipScratchChannels = 8;
+
+    std::unique_ptr<AoipTransport> aoipTransport;
+    std::atomic<AoipTransport*> aoipActiveTransport { nullptr };
+    AoipRoutingConfig aoipConfig;
+    std::atomic<bool> aoipTxActive { false };
+    std::atomic<bool> aoipRxActive { false };
+    std::atomic<bool> aoipUseForRef { false };
+    std::atomic<bool> aoipUseForMeas { false };
+    std::atomic<int> aoipTxChannels { 0 };
+    std::atomic<int> aoipRxChannels { 0 };
+    std::atomic<int> aoipLoopChannel { 0 };
+    std::atomic<int> aoipMeasChannel { 1 };
+    std::vector<float> aoipTxScratch, aoipRxScratch;
+
+    // ---- Wave 2B-2 連携（オーディオスレッドから acquire 読みする）----
+    std::atomic<eeq::dsp::MultiChannelSplMonitor*> multiSplMonitorPtr { nullptr };
+    std::atomic<eeq::dsp::MultiMeasurementManager*> multiMeasurementMgrPtr { nullptr };
 
     static constexpr float defaultNoiseLevelDb = -20.0f;
     static constexpr float clipThresholdLinear = 0.98f; // 約 −0.2 dBFS（仕様 3.5 のクリップ検出）

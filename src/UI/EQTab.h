@@ -20,6 +20,7 @@ class EQTab : public juce::Component,
 {
 public:
     explicit EQTab (UiContext& context);
+    ~EQTab() override;
 
     void timerTick();
     void clearDisplayedData();
@@ -57,11 +58,16 @@ private:
     UiContext& ctx;
 
     // 入力
+    juce::Viewport leftViewport;
+    juce::Component leftContent;
     juce::ComboBox targetCombo;
     juce::Label targetTitle, tiltTitle, rangeTitle, coherenceTitle, maxBandsTitle;
+    juce::Label eqModeLabel, geqOptionLabel;
+    juce::ComboBox eqModeCombo, geqTopologyCombo, geqStepCombo;
     juce::TextEditor tiltEditor, minFreqEditor, maxFreqEditor, coherenceEditor;
     juce::Slider maxBandsSlider;
-    juce::ToggleButton valleyBoostToggle;
+    juce::ToggleButton valleyBoostToggle, resonanceAwareToggle, audiencePredictToggle;
+    juce::TextEditor audienceCountEditor;
     juce::TextButton targetCsvButton, createButton, exportCsvButton, exportTextButton, recordButton;
     std::vector<juce::Rectangle<int>> cardRects; // セクションのカード（2026-11 リデザイン）
 
@@ -83,6 +89,8 @@ private:
     // 帯域一覧と手動調整
     juce::Viewport bandViewport; // 1100px 見切れ対策: ビューポートでスクロール
     juce::Component bandContent;
+    class GeqFaderBank;
+    std::unique_ptr<GeqFaderBank> geqFaderBank;
     juce::ListBox bandList { {}, this };
     juce::Label bandTitle, selectedLabel;
     juce::ComboBox bandTypeCombo;
@@ -101,6 +109,13 @@ private:
     std::vector<std::pair<double, double>> csvTargetPoints;
     // syncFromVenue() 復元中の再入で会場へ書き戻さないためのガード（issue #177-2）
     bool syncTargetInProgress = false;
+
+    // #178-1: EQ 提案計算をバックグラウンドで実行する joinable ワーカー
+    struct ProposalOutcome;
+    class ProposalWorker;
+    void applyProposalOutcome (const ProposalOutcome& outcome);
+    std::unique_ptr<ProposalWorker> proposalWorker;
+    std::uint64_t proposalGeneration = 0;
 };
 
 } // namespace eeq::ui

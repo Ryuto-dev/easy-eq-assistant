@@ -22,18 +22,22 @@ void LevelMeter::setLevels (float newPeakDb, float newRmsDb, bool clipLatched)
     rmsDb = newRmsDb;
     clipping = clipLatched;
 
+    const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    const auto dt = lastUpdateSec > 0.0 ? juce::jlimit (0.001, 0.5, nowSec - lastUpdateSec) : 0.033;
+    lastUpdateSec = nowSec;
+
     if (peakDb >= holdDb)
     {
         holdDb = peakDb;
-        holdTicks = holdTicksInitial;
+        holdRemainingSec = holdSecondsInitial;
     }
-    else if (holdTicks > 0)
+    else if (holdRemainingSec > 0.0)
     {
-        --holdTicks;
+        holdRemainingSec = std::max (0.0, holdRemainingSec - dt);
     }
     else
     {
-        holdDb = juce::jmax (peakDb, holdDb - holdDecayDbPerTick);
+        holdDb = juce::jmax (peakDb, holdDb - holdDecayDbPerSec * (float) dt);
     }
 
     // 変化がなければ描き直さない（無音時の無駄な再描画を避ける）

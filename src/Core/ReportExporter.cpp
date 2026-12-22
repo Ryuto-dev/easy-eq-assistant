@@ -37,11 +37,7 @@ static juce::String sanitizeFileName (const juce::String& input)
 /** タイムスタンプ文字列生成 (YYYYMMDD_HHMM) */
 static juce::String makeTimestampString (const juce::Time& t)
 {
-    return t.toString (true, true, false, false) // YYYY-MM-DD
-           .replace ("-", "")
-           + juce::String (u8"_")
-           + t.toString (false, false, true, true) // HH:MM
-           .replace (":", "");
+    return t.formatted ("%Y%m%d_%H%M");
 }
 
 /** 拡張子をフォーマットに合わせて返す */

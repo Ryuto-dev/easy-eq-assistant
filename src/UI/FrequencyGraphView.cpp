@@ -66,21 +66,6 @@ bool FrequencyGraphView::hasAnythingToDraw() const noexcept
     return false;
 }
 
-void FrequencyGraphView::setLiveFrame (const eeq::dsp::SpectrumFrame& frame, int smoothingOctDenom,
-                                       double delaySamples, bool rawPhase)
-{
-    current = frame;
-    currentFrameShared.reset();
-    cachedLivePoints.reset();
-    appliedDelaySamples = delaySamples;
-    showRawPhase = rawPhase;
-    liveCoherenceIsSnrProxy = frame.coherenceIsSnrProxy;
-    livePointsAreCached = false;
-    smoothingDenom = smoothingOctDenom;
-    dataDirty = true;
-    repaint();
-}
-
 void FrequencyGraphView::setLiveFrameCached (std::shared_ptr<const std::vector<eeq::dsp::GridPoint>> points,
                                              std::shared_ptr<const eeq::dsp::SpectrumFrame> frame,
                                              int smoothingOctDenom,

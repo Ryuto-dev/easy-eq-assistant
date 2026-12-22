@@ -415,8 +415,8 @@ TEST (DelayService, LoopbackRangingCompensatesHardwareRoundtrip)
                                                    fftSize, true, 1.0);
     ASSERT_TRUE (estimate.valid);
 
-    const auto residual = std::max (0.0, estimate.delaySamples - frame.refDelaySamples);
-    EXPECT_NEAR (frame.refDelaySamples + residual, roundtripSamples, 0.1);
+    // #179: std::max(0.0, ...) クランプは過小評価を隠すため、estimate.delaySamples を直接比較する
+    EXPECT_NEAR (estimate.delaySamples, roundtripSamples, 0.1);
 }
 
 // W5-1: 実部屋相当（拡散残響でコヒーレンスが低い）フレームは不合格のまま。

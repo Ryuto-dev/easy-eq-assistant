@@ -113,9 +113,9 @@ private:
     juce::ComboBox diffComboA, diffComboB;
     juce::Label diffLabel, hintLabel;
 
-    // グラフ表示のツールバー（issue #144 / #145）
+    // グラフ表示のツールバー（issue #144 / #145 / #179）
     juce::ComboBox viewModeCombo, scaleCombo, coherenceThresholdCombo;
-    juce::ToggleButton blankingToggle;
+    juce::ToggleButton blankingToggle, rawPhaseBypassToggle;
     juce::TextButton peakMarkerButton, clearMarkersButton;
 
     // スナップショット編集（issue #143）
@@ -149,8 +149,9 @@ private:
     int livePlotWidth = 0;
     double requestedDelaySamples = 0.0;
 
-    // M-4: 内部参照の発振開始直後のフェードイン中に Ref 無音警告を出さないための継続カウンタ
-    int refSilentTicks = 0;
+    // M-4: 内部参照の発振開始直後のフェードイン中に Ref 無音警告を出さないための実時間継続計測
+    double refSilentElapsedSec = 0.0;
+    double refSilentLastTimeSec = 0.0;
 
     // ---- 重ね描きの平滑化（ワーカー）。鍵が変わったときだけ再計算する（issue #130）----
     std::unique_ptr<OverlaySmoothingWorker> overlaySmoothingWorker;

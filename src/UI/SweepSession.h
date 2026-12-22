@@ -100,19 +100,27 @@ public:
 
             case Phase::playing:
                 if (! audible && engine.getExcitationProgress() < 0.98 && ! isSweep)
+                {
+                    stoppedSinceMs = 0.0;
                     phase = Phase::idle; // 途中で止めた / 別の信号にした
+                }
                 else if (! audible && engine.getExcitationProgress() < 0.98)
                 {
-                    // 途中で止めた（最後まで鳴らしていない）
-                    if (++stoppedTicks > 6)
+                    // 途中で止めた（最後まで鳴らしていない）: 実時間 0.2 s 以上で確定
+                    const auto nowMs = juce::Time::getMillisecondCounterHiRes();
+                    if (stoppedSinceMs <= 0.0)
+                        stoppedSinceMs = nowMs;
+                    else if ((nowMs - stoppedSinceMs) * 0.001 > 0.2)
                     {
                         phase = Phase::idle;
-                        stoppedTicks = 0;
+                        stoppedSinceMs = 0.0;
                         eeq::log::write ("sweep measurement: cancelled (stopped before the end)");
                     }
                 }
                 else
-                    stoppedTicks = 0;
+                {
+                    stoppedSinceMs = 0.0;
+                }
                 break;
 
             case Phase::tail:
@@ -173,20 +181,23 @@ public:
         heldPublished = false;
         phase = Phase::idle;
         sweepSamples = 0;
-        stoppedTicks = 0;
+        stoppedSinceMs = 0.0;
         failureText.clear();
         ++resultVersion;
         engine.getMeasurement().setHeldResult (nullptr);
         engine.getMeasurement().setDriftObservationPaused (false);
     }
 
-    double tailSeconds = 2.0; // 鳴り終わってから残響を待つ時間（大きいホールでも 2 秒あれば 60 dB 落ちる）
+    /** 残響を待つ時間（秒）を設定する（W7-3）。
+        captureCapacity 全体から 1.0 秒の直接音ピーク・プリトリガ・バッファ端マージンを引いた上限（最大 10 秒）へクランプする */
+    double tailSeconds = 2.0; // 残響待ち時間の初期値（UI/ReverbTab から 2〜10 秒へ変更可能）
 
     /** 残響を待つ時間（秒）を設定する（W7-3）。取り込み容量と上限（10 秒）に収まる範囲へクランプする */
     void setTailSeconds (double sec)
     {
         const auto rate = juce::jmax (1.0, engine.getCurrentSampleRate());
         const auto capacitySeconds = (double) eeq::dsp::MeasurementEngine::captureCapacity / rate;
+        // 1.0 s マージン: スイープ直接音ピーク・プリトリガ (0.3 s)・バッファ端の安全余裕
         const auto maxTail = juce::jlimit (1.0, 10.0, capacitySeconds - 1.0);
         tailSeconds = std::isfinite (sec) ? juce::jlimit (1.0, maxTail, sec) : 2.0;
     }
@@ -307,7 +318,8 @@ private:
 
     eeq::audio::AudioEngine& engine;
     Phase phase = Phase::idle;
-    int sweepSamples = 0, stoppedTicks = 0, resultVersion = 0;
+    int sweepSamples = 0, resultVersion = 0;
+    double stoppedSinceMs = 0.0;
     juce::uint32 tailUntilMs = 0;
     bool heldPublished = false;
     bool externalTestActive = false;

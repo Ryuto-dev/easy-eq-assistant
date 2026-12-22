@@ -353,6 +353,20 @@ RtaSplTab::RtaSplTab (UiContext& context)
     gainProceedLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
     rightContent.addAndMakeVisible (gainProceedLabel);
 
+    // 多ch SPL / WebViewer 導線ボタン（右カラム末尾）
+    styleButton (multiSplButton);
+    multiSplButton.setButtonText (juce::String (u8"多ch SPL / WebViewer..."));
+    multiSplButton.onClick = [this]
+    {
+        if (onMultiSplRequested != nullptr)
+            onMultiSplRequested();
+    };
+    rightContent.addAndMakeVisible (multiSplButton);
+
+    multiSplStatusLabel.setColour (juce::Label::textColourId, theme::get (theme::ColourId::textDim));
+    multiSplStatusLabel.setFont (juce::Font (juce::FontOptions (11.0f)));
+    rightContent.addAndMakeVisible (multiSplStatusLabel);
+
     bandsCombo.onChange = [this] { applyAnalyzerConfig(); };
     avgTimeCombo.onChange = [this] { applyAnalyzerConfig(); };
     weightingCombo.onChange = [this]
@@ -583,6 +597,14 @@ void RtaSplTab::timerTick()
 
     // 校正オフセット計算（重み付け切替後のリセット完了待ち）
     processCalibrationPending();
+
+    // 多ch SPL 状態ラベルの更新（変化時のみ）
+    if (getMultiSplStatusText != nullptr)
+    {
+        const auto newText = getMultiSplStatusText();
+        if (multiSplStatusLabel.getText() != newText)
+            multiSplStatusLabel.setText (newText, juce::dontSendNotification);
+    }
 
     repaint();
 }
@@ -1053,7 +1075,8 @@ void RtaSplTab::resized()
     const int splCardH = 152;
     const int calCardH = 248;
     const int gainCardH = 274;
-    const int contentH = juce::jmax (bounds.getHeight(), splCardH + calCardH + gainCardH + 28);
+    const int multiSplCardH = 68; // 多ch SPL / WebViewer 導線カードの高さ
+    const int contentH = juce::jmax (bounds.getHeight(), splCardH + calCardH + gainCardH + multiSplCardH + 40);
     rightContent.setSize (contentW, contentH);
 
     auto rightPanel = juce::Rectangle<int> (0, 0, contentW, contentH);
@@ -1138,6 +1161,20 @@ void RtaSplTab::resized()
     gainMessageLabel.setBounds (gainPanel.removeFromTop (24));
     gainMetersLabel.setBounds (gainPanel.removeFromTop (20));
     gainProceedLabel.setBounds (gainPanel);
+
+    rightPanel.removeFromTop (12);
+
+    // 多ch SPL / WebViewer 導線カード
+    auto multiSplCard = rightPanel.removeFromTop (multiSplCardH);
+    rightCardRects.push_back (multiSplCard);
+    auto multiSplPanel = multiSplCard.reduced (14, 10);
+
+    // ボタンとステータスラベルを横並びで配置
+    auto msRow = multiSplPanel.removeFromTop (34);
+    multiSplButton.setBounds (msRow.removeFromLeft (juce::jmin (200, msRow.getWidth())).withHeight (30));
+    msRow.removeFromLeft (10);
+    multiSplStatusLabel.setBounds (msRow);
+    multiSplStatusLabel.setMinimumHorizontalScale (0.7f);
 }
 
 } // namespace eeq::ui

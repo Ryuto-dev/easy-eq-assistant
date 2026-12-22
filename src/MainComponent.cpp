@@ -9,6 +9,7 @@
 #endif
 
 #include "Core/Log.h"
+#include "Core/FilePermissions.h"
 #include "Core/DelayService.h"
 #include "Core/RoomReport.h"
 #include "Core/ReportExporter.h"
@@ -16,6 +17,7 @@
 #include "DSP/ImpulseResponseBuilder.h"
 #include "DSP/SystemAlignment.h"
 #include "Core/MicPermission.h"
+#include "UI/AoipDialog.h"
 #include "UI/Strings.h"
 #include "UI/Theme.h"
 
@@ -39,7 +41,13 @@ MainComponent::MainComponent()
       venueTab (context),
       reverbTab (context, sweepSession),
       logTab (context),
-      liveOverlay (engine)
+      liveOverlay (engine),
+      multiSplMonitor(),
+      splWebViewer(),
+      multiMeasurementManager(),
+      timerMacroRunner(),
+      timerMacroDef(),
+      lastMacroTickSec (0.0)
 {
     context.sweep = &sweepSession;
     // スイープ IR の直接音ピークをそのまま遅延として自動適用へ結線する（W5-3 / #163）
@@ -260,6 +268,72 @@ MainComponent::MainComponent()
         eqTab.syncFromVenue();
     };
 
+    // ---- Wave 2B-2 / 2C 結線 ----
+
+    // Engine に MultiChannelSplMonitor と MultiMeasurementManager を登録
+    engine.setMultiChannelSplMonitor (&multiSplMonitor);
+    engine.setMultiMeasurementManager (&multiMeasurementManager);
+
+    // timerMacroDef の復元（PropertiesFile のキー "timerMacroDefinitionJson"）
+    {
+        auto* settings = appPropertiesStorage.properties.getUserSettings();
+        const auto savedJson = settings->getValue ("timerMacroDefinitionJson");
+        if (savedJson.isNotEmpty())
+        {
+            timerMacroDef = eeq::core::MacroDefinition::fromVar (juce::JSON::parse (savedJson));
+        }
+        // 安全のため起動時は必ず globalAllowExcitation = false にリセット
+        timerMacroDef.globalAllowExcitation = false;
+    }
+
+    // TopBar (SetupPage.getDevicePanel()) のコールバック結線
+    setupPage.getDevicePanel().onOutputRoutingRequested = [this]
+    {
+        eeq::ui::OutputRoutingDialogContent::show (this, engine, appPropertiesStorage.properties.getUserSettings());
+    };
+    setupPage.getDevicePanel().onMultiMeasureMacroRequested = [this]
+    {
+        eeq::ui::MultiMeasureMacroDialogContent::show (this, engine, multiMeasurementManager, timerMacroRunner, timerMacroDef,
+                                                       [this] { return makeMacroCallbacks(); },
+                                                       appPropertiesStorage.properties.getUserSettings());
+    };
+    setupPage.getDevicePanel().onAoipRequested = [this]
+    {
+        eeq::ui::AoipDialogContent::show (this, engine);
+    };
+
+    // RtaSplTab のコールバック結線
+    rtaSplTab.onMultiSplRequested = [this]
+    {
+        eeq::ui::MultiSplWebDialogContent::show (this, engine, multiSplMonitor, splWebViewer, appPropertiesStorage.properties.getUserSettings());
+    };
+    rtaSplTab.getMultiSplStatusText = [this] -> juce::String
+    {
+        juce::String text;
+        if (splWebViewer.isRunning())
+        {
+            text << juce::String (u8"WebViewer: ポート ") << splWebViewer.getPort();
+        }
+        else
+        {
+            text << juce::String (u8"WebViewer: 停止中");
+        }
+        // multiSplMonitor.snapshotAll() の警報チャンネル数
+        const auto statuses = multiSplMonitor.snapshotAll();
+        int alarmCount = 0;
+        for (const auto& s : statuses)
+        {
+            for (bool a : s.alarmActive)
+                if (a) ++alarmCount;
+        }
+        if (alarmCount > 0)
+        {
+            if (text.isNotEmpty()) text << juce::String (u8" | ");
+            text << juce::String (u8"警報: ") << alarmCount << juce::String (u8"ch");
+        }
+        return text;
+    };
+
     // ループバック補正（システム補正）を復元する（issue #21）。
     // fftSize/サンプルレートが現在と違う場合は matches() が適用を止めるので安全
     {
@@ -381,12 +455,12 @@ MainComponent::MainComponent()
             const auto requestedPort = settings->getIntValue ("automationPort", 47823);
 
             // トークンをログへ平文で出さない（S-3 / issue #155）。アプリ設定ディレクトリに
-            // automation.token を 0600 で作り、ログにはファイルパスだけを残す
+            // automation.token を所有者限定権限で作り、ログにはファイルパスだけを残す（#179）
             tokenFile.getParentDirectory().createDirectory();
             tokenFile.replaceWithText (token);
-#if JUCE_MAC || JUCE_LINUX || JUCE_BSD
-            ::chmod (tokenFile.getFullPathName().toRawUTF8(), 0600);
-#endif
+            juce::String permError;
+            if (! eeq::core::restrictFileToOwner (tokenFile, &permError))
+                eeq::log::write ("automation server: WARNING failed to restrict token file permissions: " + permError);
 
             const auto actualPort = automationServer.start (
                 requestedPort,
@@ -1472,6 +1546,19 @@ MainComponent::~MainComponent()
     modalEscapeTargets.clear();
     modalEscapeRoot = nullptr;
 
+    // Wave 2B-2 / 2C: タイマーマクロ・WebViewer・マルチ測定・マルチSPL の確実な停止
+    // （メンバー破棄前、かつ engine.fadeOutAndWait 周辺で呼ぶ）
+    if (timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::running
+        || timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::paused)
+    {
+        timerMacroRunner.abort (juce::String (u8"アプリ終了"), makeMacroCallbacks());
+    }
+    splWebViewer.stop();
+    multiMeasurementManager.stopAll();
+    engine.setMultiChannelSplMonitor (nullptr);
+    engine.setMultiMeasurementManager (nullptr);
+    engine.stopAoip();
+
     // 鳴らしたまま閉じてもポップ音を出さない（issue #105）: フェードアウトが終わるまで待ってから閉じる
     engine.fadeOutAndWait (400);
     limitTab.restoreForShutdown(); // テスト中の一時天井を保存前に戻す（M-3 / P0-4）
@@ -1530,6 +1617,11 @@ bool MainComponent::handleEscapeKey (const juce::KeyPress& key)
             limitTab.stopActiveTest();
             delayTab.cancelLoopback();
             bottomBar.resetOverLimitConfirmation();
+            if (timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::running
+                || timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::paused)
+            {
+                timerMacroRunner.abort (juce::String (u8"Esc 緊急停止"), makeMacroCallbacks());
+            }
             eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
             return true;
         }
@@ -1553,6 +1645,11 @@ bool MainComponent::handleEscapeKey (const juce::KeyPress& key)
                 limitTab.stopActiveTest();
                 delayTab.cancelLoopback();
                 bottomBar.resetOverLimitConfirmation();
+                if (timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::running
+                    || timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::paused)
+                {
+                    timerMacroRunner.abort (juce::String (u8"Esc 緊急停止"), makeMacroCallbacks());
+                }
                 eeq::log::write ("EMERGENCY STOP (Shift+Esc): output and measurement stopped");
                 return true;
             }
@@ -1564,6 +1661,11 @@ bool MainComponent::handleEscapeKey (const juce::KeyPress& key)
         limitTab.stopActiveTest();
         delayTab.cancelLoopback();
         bottomBar.resetOverLimitConfirmation();
+        if (timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::running
+            || timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::paused)
+        {
+            timerMacroRunner.abort (juce::String (u8"Esc 緊急停止"), makeMacroCallbacks());
+        }
         eeq::log::write ("EMERGENCY STOP (Esc): output and measurement stopped");
         return true;
     }
@@ -1576,7 +1678,7 @@ bool MainComponent::handleEscapeKey (const juce::KeyPress& key)
 
 juce::StringArray MainComponent::getMenuBarNames()
 {
-    return { juce::String (u8"表示") };
+    return { juce::String (u8"表示"), juce::String (u8"拡張ツール") };
 }
 
 juce::PopupMenu MainComponent::getMenuForIndex (int topLevelMenuIndex, const juce::String&)
@@ -1584,29 +1686,64 @@ juce::PopupMenu MainComponent::getMenuForIndex (int topLevelMenuIndex, const juc
     juce::PopupMenu menu;
 
     if (topLevelMenuIndex == 0)
+    {
         menu.addItem (1,
                       juce::String (u8"完全な生位相（ループバック・マイク補正もバイパス）"),
                       true,
                       uiState.showUncorrectedRawPhase.load());
+    }
+    else if (topLevelMenuIndex == 1)
+    {
+        menu.addItem (101, juce::String (u8"Dante / AES67 (AoIP)..."));
+        menu.addItem (102, juce::String (u8"出力トリム / ルーティング..."));
+        menu.addItem (103, juce::String (u8"多ch SPL / WebViewer..."));
+        menu.addSeparator();
+        menu.addItem (104, juce::String (u8"マルチポイント同時測定..."));
+        menu.addItem (105, juce::String (u8"タイマーマクロ..."));
+    }
 
     return menu;
 }
 
 void MainComponent::menuItemSelected (int menuItemID, int)
 {
-    if (menuItemID != 1)
-        return;
-
-    const auto next = ! uiState.showUncorrectedRawPhase.load();
-    uiState.showUncorrectedRawPhase.store (next);
-
-    if (auto* settings = appPropertiesStorage.properties.getUserSettings())
+    if (menuItemID == 1)
     {
-        settings->setValue ("showUncorrectedRawPhase", next);
-        settings->saveIfNeeded();
+        const auto next = ! uiState.showUncorrectedRawPhase.load();
+        uiState.showUncorrectedRawPhase.store (next);
+
+        if (auto* settings = appPropertiesStorage.properties.getUserSettings())
+        {
+            settings->setValue ("showUncorrectedRawPhase", next);
+            settings->saveIfNeeded();
+        }
+
+        menuItemsChanged();
+        return;
     }
 
-    menuItemsChanged();
+    auto* settings = appPropertiesStorage.properties.getUserSettings();
+
+    switch (menuItemID)
+    {
+        case 101:
+            eeq::ui::AoipDialogContent::show (this, engine);
+            break;
+        case 102:
+            eeq::ui::OutputRoutingDialogContent::show (this, engine, settings);
+            break;
+        case 103:
+            eeq::ui::MultiSplWebDialogContent::show (this, engine, multiSplMonitor, splWebViewer, settings);
+            break;
+        case 104:
+        case 105:
+            eeq::ui::MultiMeasureMacroDialogContent::show (this, engine, multiMeasurementManager, timerMacroRunner, timerMacroDef,
+                                                            [this] { return makeMacroCallbacks(); },
+                                                            settings);
+            break;
+        default:
+            break;
+    }
 }
 
 void MainComponent::paint (juce::Graphics& g)
@@ -1885,6 +2022,14 @@ void MainComponent::timerCallback()
     sweepSession.timerTick(); // スイープ測定の進行（どのページからでも）
     if (sweepSession.getResultVersion() != previousSweepVersion)
         project.currentSession().phaseMeasured = true;
+
+    // タイマーマクロランナーの進行（約30Hz ティックから経過秒を算出して advance）
+    const auto nowSec = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    const auto dt = nowSec - lastMacroTickSec;
+    lastMacroTickSec = nowSec;
+    if (timerMacroRunner.state() == eeq::core::TimerMacroRunner::State::running)
+        timerMacroRunner.advance (dt, makeMacroCallbacks());
+
     if (active (pageReverb)) reverbTab.timerTick();
     if (active (pageLog)) logTab.timerTick();
 
@@ -2241,4 +2386,63 @@ eeq::core::report_v2::LiveSplSummary MainComponent::buildLiveSplSummary()
         summary.hasData = true;
 
     return summary;
+}
+
+eeq::core::TimerMacroRunner::Callbacks MainComponent::makeMacroCallbacks()
+{
+    eeq::core::TimerMacroRunner::Callbacks cb;
+    cb.isDeviceHealthy = [this] { return ! engine.checkInputHealth (juce::Time::getMillisecondCounter()); };
+    cb.startMeasurement = [this] (const eeq::core::MacroStep& step)
+    {
+        if (step.mode == eeq::core::MacroStep::Mode::transferFunction)
+        {
+            engine.getMeasurement().setMtwEnabled (true);
+            engine.getMeasurement().startMeasurement();
+        }
+        else // rtaSpl
+        {
+            // RTA/SPL 測定の場合は測定設定・SPL 計測開始（または計測中維持）
+            // ここではメインの SPL 解析器は常時動作しているため、特に何もしない
+            // 必要に応じて RtaSplTab の設定を適用することもできる
+        }
+    };
+    cb.stopMeasurement = [this] { engine.getMeasurement().stopMeasurement(); };
+    cb.startExcitation = [this] (float levelDb) { engine.setNoiseLevelDb (levelDb); engine.startExcitation(); };
+    cb.stopExcitation = [this] { engine.stopExcitation(); };
+    cb.saveSnapshot = [this] (const eeq::core::MacroStep& step)
+    {
+        // SnapshotService::saveSnapshot を用いてスナップショット保存
+        auto latest = context.latestDisplayFrame();
+        if (latest != nullptr && latest->averages > 0)
+        {
+            std::array<juce::Colour, 6> palette = {
+                theme::get (theme::ColourId::snapshotPalette1),
+                theme::get (theme::ColourId::snapshotPalette2),
+                theme::get (theme::ColourId::snapshotPalette3),
+                theme::get (theme::ColourId::snapshotPalette4),
+                theme::get (theme::ColourId::snapshotPalette5),
+                theme::get (theme::ColourId::snapshotPalette6)
+            };
+
+            eeq::core::SnapshotService::Request req;
+            req.name = step.name.isEmpty() ? juce::String (u8"マクロ ") + juce::Time::getCurrentTime().formatted ("%H:%M:%S") : step.name;
+            req.micPoint = juce::String (u8"マクロ自動保存");
+            req.systemName = uiState.currentSystemName;
+            req.temperatureC = uiState.airTemperatureC.load();
+            req.delaySamples = uiState.appliedDelaySamples.load();
+            req.frame = *latest;
+            req.micCalibration = uiState.micCalibration.get();
+            req.loopbackEnabled = uiState.loopbackEnabled.load();
+            req.referenceMode = context.currentReferenceMode();
+            req.palette = palette;
+            req.snapshotVersion = &uiState.snapshotVersion;
+
+            const auto result = eeq::core::SnapshotService::saveSnapshot (project, context.correction, req);
+            if (! result.ok)
+            {
+                eeq::log::write ("macro snapshot save failed: " + result.error);
+            }
+        }
+    };
+    return cb;
 }

@@ -24,7 +24,9 @@ class RtaSplAnalyzer
 public:
     enum class Weighting { aWeighted, cWeighted, zWeighted };
     // Fast=125ms / Slow=1s（仕様 3.4）/ medium=0.5s（数値が読みやすい表示用。既定）
-    // avg2s〜avg30s は現場で定常音の平均を見るための長い時定数（W7-1 / A-13）
+    // avg2s〜avg30s は現場で定常音の平均を見るための長い時定数（W7-1 / A-13）。
+    // いずれも矩形移動平均ではなく 1 次指数平滑（alpha = 1 - exp(-1/(tau*fs))）であり、
+    // ステップ応答で時刻 t = tau に最終値の 1 - 1/e (約 63.2%) に到達する（#180）。
     enum class TimeConstant { fast, slow, medium, avg2s, avg3s, avg5s, avg10s, avg30s };
 
     // ---- 設定（UIスレッドから）----
@@ -32,6 +34,8 @@ public:
     void configure (double sampleRate, int bandsPerOctave, double rtaAveragingSeconds);
     void setWeighting (Weighting weighting);
     void setTimeConstant (TimeConstant timeConstant);
+    void setCustomLeqWindowSeconds (double seconds);
+    [[nodiscard]] double getCustomLeqWindowSeconds() const noexcept;
 
     /** 表示用（本番モードの「dB(A) Fast」表記など: issue #139） */
     Weighting getWeighting() const { const juce::ScopedLock sl (lock); return weighting; }
@@ -59,13 +63,28 @@ public:
     bool tryCopyRta (RtaFrame& out) const;
     void resetPeakHold();
 
+    static constexpr int kOctaveBandCount = 10;
+    static constexpr std::array<double, kOctaveBandCount> kOctaveFrequencies {
+        31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
+    };
+
     struct SplSnapshot
     {
         double currentDb = -300.0;   // Fast/Slow 切替の現在値
         double leq1minDb = -300.0;   // 直近1分の Leq
         double leq15minDb = -300.0;  // 直近15分の Leq
         double leqSessionDb = -300.0; // 開始からの積算 Leq
+        double customLeqDb = -300.0; // 指定期間（1秒〜24時間）の Leq（#74）
+        double customLeqWindowSec = 60.0;
         double peakDb = -300.0;      // 開始からのピーク Lpeak（Z特性。正弦波の RMS 基準なので |x|·√2 で換算）
+        double cMinusADb = 0.0;      // C特性 − A特性 比 [dB]（#74）
+        double l10Db = -300.0;       // 上位 10% レベル（#74）
+        double l50Db = -300.0;       // 中央値 50% レベル（#74）
+        double l90Db = -300.0;       // 暗騒音 90% レベル（#74）
+        double oshaDosePercent = 0.0;  // OSHA 基準 (90 dBA / 5 dB / 8h) 曝露量 [%]（#74）
+        double nioshDosePercent = 0.0; // NIOSH 基準 (85 dBA / 3 dB / 8h) 曝露量 [%]（#74）
+        std::array<double, kOctaveBandCount> octaveLeqDb {};  // ISO 10 帯域 Leq（#74）
+        std::array<double, kOctaveBandCount> octavePeakDb {}; // ISO 10 帯域 Peak（#74）
         double sessionSeconds = 0.0;
         bool hasSignal = false;      // まだ有効なフレームが来ていない
     };
@@ -194,18 +213,39 @@ private:
 
     // SPL（時間領域。エネルギーは重み付け後の二乗平均で、フルスケール正弦波 = 0.5）
     WeightingFilter weightingFilter;
+    WeightingFilter aWeightFilter;
+    WeightingFilter cWeightFilter;
     double fastAlpha = 0.0, slowAlpha = 0.0, mediumAlpha = 0.0; // サンプルごとの指数平滑係数
     double fastEnergy = 0.0;   // 指数平滑された二乗値
     double slowEnergy = 0.0;
     double mediumEnergy = 0.0;
+    double aSlowEnergy = 0.0, cSlowEnergy = 0.0;
     // 長い時定数（2 s〜30 s）用の平滑係数とエネルギー（W7-1）
     double avg2sAlpha = 0.0, avg3sAlpha = 0.0, avg5sAlpha = 0.0, avg10sAlpha = 0.0, avg30sAlpha = 0.0;
     double avg2sEnergy = 0.0, avg3sEnergy = 0.0, avg5sEnergy = 0.0, avg10sEnergy = 0.0, avg30sEnergy = 0.0;
     double pendingEnergy = 0.0; // まだスライスにしていない Σ y²
+    double pendingAEnergy = 0.0;
     int pendingSamples = 0;
     double sessionEnergyTime = 0.0; // Σ y²·dt（現在の重み付け。切替時はリセット: #119）
     struct EnergySlice { double time = 0.0; double energy = 0.0; double duration = 0.0; };
     std::deque<EnergySlice> slices; // Leq のスライディング窓用
+
+    // #74: L10/L50/L90・曝露量・1秒..24時間 Leq・オクターブ別 Leq/Peak
+    static constexpr int kHistBins = 480; // -140 .. +100 dBFS (0.5 dB 刻み)
+    std::array<int, kHistBins> histBins {};
+    int histTotalCount = 0;
+    double oshaDosePercent = 0.0;
+    double nioshDosePercent = 0.0;
+    std::atomic<double> customLeqWindowSec { 60.0 };
+    std::vector<float> dailyOneSecEnergy; // 最大 86400 秒（24h）
+    int dailyWrite = 0;
+    int dailyCount = 0;
+    double oneSecEnergySum = 0.0;
+    int oneSecSamples = 0;
+    std::array<double, kOctaveBandCount> octaveEnergySum {};
+    std::array<double, kOctaveBandCount> octavePeakEnergy {};
+    long long octaveFrameCount = 0;
+
     double sessionSeconds = 0.0;
     double peakSample = 0.0;
     bool hasSignal = false;

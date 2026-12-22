@@ -17,6 +17,7 @@ namespace eeq::ui
 // - 校正: 比較校正（騒音計と比較）と校正器、オフセットの保存
 // - ゲイン設定アシスト: 目標SPLと入力レベルから案内
 // - S/N: ノイズフロアとの差を帯域ごとに表示し、コヒーレンスと合わせてヒントを出す
+// - 多ch SPL / WebViewer への導線ボタン
 class RtaSplTab : public juce::Component
 {
 public:
@@ -31,6 +32,12 @@ public:
     [[nodiscard]] float floorLevelNow (size_t index) const;
     void paint (juce::Graphics&) override;
     void resized() override;
+
+    /** 多ch SPL / WebViewer ダイアログの表示要求 */
+    std::function<void()> onMultiSplRequested;
+
+    /** 多ch SPL 監視の状態テキスト取得（WebViewer ポート番号・警報チャンネル数等） */
+    std::function<juce::String()> getMultiSplStatusText;
 
 private:
     void applyAnalyzerConfig();
@@ -96,6 +103,10 @@ private:
     juce::Rectangle<int> rtaGraphArea;
     std::vector<juce::Rectangle<int>> cardRects;      // 左カード
     std::vector<juce::Rectangle<int>> rightCardRects; // 右カラム内のカード
+
+    // 多ch SPL / WebViewer 導線（右カラム末尾）
+    juce::TextButton multiSplButton;
+    juce::Label multiSplStatusLabel;
 
     // 校正オフセット計算用（重み付け切替後のリセット待ち）
     bool calibrationOffsetPending = false;

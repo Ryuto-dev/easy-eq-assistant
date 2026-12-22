@@ -23,6 +23,59 @@ constexpr const char* settingsStepKey = "limitTestStepDb";
 constexpr const char* settingsDurationKey = "limitTestDurationSec";
 constexpr const char* settingsAmpGainKey = "limitTestAmpGainDb";
 constexpr const char* settingsSpeakerKey = "limitTestSpeakerMaxW";
+constexpr const char* settingsSignalKey = "limitTestSignalId";
+constexpr const char* settingsModeKey = "limitTestModeId";
+
+std::vector<double> computeOneThirdOctBandDb (const eeq::dsp::SpectrumFrame& frame)
+{
+    static constexpr double centres[22] {
+        63.0,   80.0,   100.0,  125.0,  160.0,  200.0,  250.0,  315.0,
+        400.0,  500.0,  630.0,  800.0,  1000.0, 1250.0, 1600.0, 2000.0,
+        2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0
+    };
+    std::vector<double> out (22, 0.0);
+    if (frame.fftSize <= 0 || frame.sampleRate <= 0.0 || frame.magnitudeDb.empty())
+        return out;
+
+    const double halfEdge = std::pow (2.0, 1.0 / 6.0);
+    const double binHz = frame.sampleRate / (double) frame.fftSize;
+    const int maxBin = (int) frame.magnitudeDb.size() - 1;
+
+    for (size_t b = 0; b < 22; ++b)
+    {
+        const double fLo = centres[b] / halfEdge;
+        const double fHi = centres[b] * halfEdge;
+        const int kLo = std::clamp ((int) std::ceil (fLo / binHz), 1, maxBin);
+        const int kHi = std::clamp ((int) std::floor (fHi / binHz), kLo, maxBin);
+        double powerSum = 0.0;
+        int count = 0;
+        for (int k = kLo; k <= kHi; ++k)
+        {
+            powerSum += std::pow (10.0, (double) frame.magnitudeDb[(size_t) k] / 10.0);
+            ++count;
+        }
+        out[b] = count > 0 ? 10.0 * std::log10 (std::max (powerSum / (double) count, 1.0e-12)) : 0.0;
+    }
+    return out;
+}
+
+double computeMidBandCoherence (const eeq::dsp::SpectrumFrame& frame)
+{
+    if (frame.fftSize <= 0 || frame.sampleRate <= 0.0 || frame.coherence.empty())
+        return 1.0;
+
+    const double binHz = frame.sampleRate / (double) frame.fftSize;
+    const int kLo = std::clamp ((int) std::ceil (100.0 / binHz), 1, (int) frame.coherence.size() - 1);
+    const int kHi = std::clamp ((int) std::floor (4000.0 / binHz), kLo, (int) frame.coherence.size() - 1);
+    double sum = 0.0;
+    int count = 0;
+    for (int k = kLo; k <= kHi; ++k)
+    {
+        sum += (double) frame.coherence[(size_t) k];
+        ++count;
+    }
+    return count > 0 ? (sum / (double) count) : 1.0;
+}
 } // namespace
 
 void LimitTestTab::StepGraph::paint (juce::Graphics& g)
@@ -181,6 +234,41 @@ LimitTestTab::LimitTestTab (UiContext& context)
     makeField (ampGainLabel, ampGainEditor, strings::limitAmpGainLabel, "30", settingsAmpGainKey);
     makeField (speakerLabel, speakerEditor, strings::limitSpeakerRatingLabel, "600", settingsSpeakerKey);
 
+    signalLabel.setText (juce::String (u8"信号"), juce::dontSendNotification);
+    styleLabel (signalLabel);
+    addAndMakeVisible (signalLabel);
+
+    styleCombo (signalCombo);
+    signalCombo.addItem (juce::String (u8"ピンクノイズ"), 1);
+    signalCombo.addItem (juce::String (u8"M-noise (AES75)"), 2);
+    signalCombo.addItem (juce::String (u8"IEC プログラムノイズ"), 3);
+    signalCombo.setSelectedId (juce::jlimit (1, 3, ctx.settings.getIntValue (settingsSignalKey, 1)),
+                               juce::dontSendNotification);
+    signalCombo.onChange = [this]
+    {
+        ctx.settings.setValue (settingsSignalKey, signalCombo.getSelectedId());
+        ctx.settings.saveIfNeeded();
+    };
+    addAndMakeVisible (signalCombo);
+
+    modeLabel.setText (juce::String (u8"方式"), juce::dontSendNotification);
+    styleLabel (modeLabel);
+    addAndMakeVisible (modeLabel);
+
+    styleCombo (modeCombo);
+    modeCombo.addItem (juce::String (u8"通常ステップ"), 1);
+    modeCombo.addItem (juce::String (u8"AES75 最大音圧"), 2);
+    modeCombo.setSelectedId (juce::jlimit (1, 2, ctx.settings.getIntValue (settingsModeKey, 1)),
+                             juce::dontSendNotification);
+    modeCombo.onChange = [this]
+    {
+        ctx.settings.setValue (settingsModeKey, modeCombo.getSelectedId());
+        ctx.settings.saveIfNeeded();
+        if (modeCombo.getSelectedId() == 2 && signalCombo.getSelectedId() == 1)
+            signalCombo.setSelectedId (2, juce::sendNotification);
+    };
+    addAndMakeVisible (modeCombo);
+
     styleDangerButton (startButton);
     startButton.setButtonText (strings::limitStartButton);
     startButton.onClick = [this]
@@ -315,6 +403,22 @@ void LimitTestTab::restoreCeilingAfterTest()
     }
 }
 
+eeq::audio::AudioEngine::ExcitationSource LimitTestTab::selectedSignalSource() const noexcept
+{
+    switch (signalCombo.getSelectedId())
+    {
+        case 2:  return eeq::audio::AudioEngine::ExcitationSource::mNoise;
+        case 3:  return eeq::audio::AudioEngine::ExcitationSource::iecProgramNoise;
+        case 1:
+        default: return eeq::audio::AudioEngine::ExcitationSource::pinkNoise;
+    }
+}
+
+bool LimitTestTab::isAes75Mode() const noexcept
+{
+    return modeCombo.getSelectedId() == 2;
+}
+
 std::optional<double> LimitTestTab::tryReadSpl() const
 {
     eeq::dsp::RtaSplAnalyzer::SplSnapshot spl;
@@ -371,11 +475,13 @@ void LimitTestTab::startStepTest()
         return;
 
     const auto ceiling = *ceilingInput;
+    const auto selectedSource = selectedSignalSource();
+    const double crestDb = (double) eeq::audio::AudioEngine::excitationCrestDbFor (selectedSource);
 
     // 最初のステップの RMS がピークで天井を超えないよう、初期レベルも検証する（S-2）
     auto initialLevel = -40.0;
-    if (initialLevel > ceiling - eeq::audio::AudioEngine::excitationCrestDb)
-        initialLevel = ceiling - eeq::audio::AudioEngine::excitationCrestDb;
+    if (initialLevel > ceiling - crestDb)
+        initialLevel = ceiling - crestDb;
 
     if (initialLevel < -60.0)
     {
@@ -392,8 +498,20 @@ void LimitTestTab::startStepTest()
     stepLevels.clear();
     stepSpl.clear();
     stepLevel = initialLevel;
-    stepPhase = Phase::settling;
-    phaseDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (settleSeconds);
+    ambientSplPowerSum = 0.0;
+    ambientSplCount = 0;
+    ambientSplDb = -100.0;
+    hasAmbientSpl = false;
+    lowSnrWarned = false;
+    stepSplPowerSum = 0.0;
+    stepSplCount = 0;
+    aes75BaselineBandDb.clear();
+    aes75MaxDeviationDb = 0.0;
+    aes75MinMidCoherence = 1.0;
+    aes75StopReason.clear();
+
+    stepPhase = Phase::ambientCheck;
+    phaseDeadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (0.8);
     testStartTime = juce::Time::getCurrentTime();
 
     // #187-2: ステップテスト中の低域コヒーレンス監視用ローカルアキュムレータを初期化
@@ -404,13 +522,15 @@ void LimitTestTab::startStepTest()
     limitCoherenceRefBuf.assign (4096 * 4, 0.0f);
     limitCoherenceMeasBuf.assign (4096 * 4, 0.0f);
 
-    ctx.engine.setExcitationSource (eeq::audio::AudioEngine::ExcitationSource::pinkNoise);
+    ctx.engine.stopExcitation();
+    ctx.engine.setExcitationSource (selectedSource);
     ctx.engine.setNoiseLevelDb ((float) stepLevel);
-    ctx.engine.startExcitation();
     // #187-2: MeasurementEngine::startMeasurement() を呼ばない（heldFrame やライブ測定フレームを破壊しないため）
+    progressLabel.setText (juce::String (u8"暗騒音レベルを測定中…"), juce::dontSendNotification);
     startButton.setButtonText (strings::limitStopButton);
     updateControlState();
-    eeq::log::write (juce::String ("limit test: step test started, ceiling=") + juce::String (ceiling, 1));
+    eeq::log::write (juce::String ("limit test: step test started, ceiling=") + juce::String (ceiling, 1)
+                     + ", aes75=" + (isAes75Mode() ? "1" : "0"));
 }
 
 void LimitTestTab::stopTest (bool automatic)
@@ -520,6 +640,8 @@ void LimitTestTab::updateControlState()
     startButton.setEnabled (! thdActive && ! analysisActive);
     thermalButton.setEnabled (! thdActive && ! analysisActive && (! stepActive || thermalRunning));
     thdButton.setEnabled (thdActive || (! analysisActive && ! stepActive && ! thermalRunning));
+    signalCombo.setEnabled (! thdActive && ! stepActive && ! thermalRunning);
+    modeCombo.setEnabled (! thdActive && ! stepActive && ! thermalRunning);
 }
 
 void LimitTestTab::timerTick()
@@ -558,74 +680,166 @@ void LimitTestTab::timerTick()
             return;
         }
 
-        if (stepPhase == Phase::settling && now > phaseDeadline)
+        if (stepPhase == Phase::ambientCheck)
         {
+            if (const auto amb = tryReadSpl())
+            {
+                ambientSplPowerSum += std::pow (10.0, *amb / 10.0);
+                ++ambientSplCount;
+            }
+
+            if (now > phaseDeadline)
+            {
+                if (ambientSplCount > 0)
+                {
+                    ambientSplDb = 10.0 * std::log10 (std::max (ambientSplPowerSum / (double) ambientSplCount, 1.0e-12));
+                    hasAmbientSpl = true;
+                }
+
+                ctx.engine.setExcitationSource (selectedSignalSource());
+                ctx.engine.setNoiseLevelDb ((float) stepLevel);
+                ctx.engine.startExcitation();
+                stepPhase = Phase::settling;
+                phaseDeadline = now + juce::RelativeTime::seconds (settleSeconds);
+            }
+        }
+        else if (stepPhase == Phase::settling && now > phaseDeadline)
+        {
+            stepSplPowerSum = 0.0;
+            stepSplCount = 0;
             stepPhase = Phase::measuring;
             phaseDeadline = now + juce::RelativeTime::seconds (measureSeconds);
         }
-        else if (stepPhase == Phase::measuring && now > phaseDeadline)
+        else if (stepPhase == Phase::measuring)
         {
-            // #187-2: ローカルアキュムレータへ直近サンプルを供給してコヒーレンスを算出（Ref 遅延補償を反映）
-            const int blockSize = 4096 * 4;
-            const int refDelay = juce::jmax (0, ctx.engine.getMeasurement().getReferenceDelaySamples());
-            const int totalSamples = blockSize + refDelay;
-            const auto copied = ctx.engine.getMeasurement().copyRecentSamplesExact (totalSamples, limitCoherenceRefBuf, limitCoherenceMeasBuf);
-            if (copied && (int) limitCoherenceRefBuf.size() >= totalSamples && (int) limitCoherenceMeasBuf.size() >= totalSamples)
+            if (const auto sampleSpl = tryReadSpl())
             {
-                limitCoherenceAcc.resetAverages();
-                limitCoherenceAcc.feedSamples (limitCoherenceRefBuf.data(),
-                                               limitCoherenceMeasBuf.data() + refDelay,
-                                               blockSize);
-                limitCoherenceAcc.copyResult (localFrame);
-                haveLocalFrame = true;
+                stepSplPowerSum += std::pow (10.0, *sampleSpl / 10.0);
+                ++stepSplCount;
             }
 
-            const auto spl = tryReadSpl();
-            if (! spl)
-                return;
-
-            stepLevels.push_back (stepLevel);
-            stepSpl.push_back (*spl);
-            stepGraph.levels = stepLevels;
-            stepGraph.spl = stepSpl;
-
-            // 圧縮量 = 出力の上昇分 − SPLの上昇分（仕様 3.7）。基準は最初のステップ
-            const auto expected = stepLevel - stepLevels.front();
-            const auto actual = stepSpl.back() - stepSpl.front();
-            const auto compression = expected - actual;
-
-            progressLabel.setText (strings::limitStepProgress + ": " + juce::String (stepLevels.size())
-                                       + "   " + juce::String (stepLevel, 1) + " dBFS   SPL "
-                                       + juce::String (stepSpl.back(), 1) + "   "
-                                       + strings::limitCompressionLabel + " " + juce::String (compression, 2) + " dB",
-                                   juce::dontSendNotification);
-
-            // #187-2: ローカルフレームでコヒーレンス表示を更新
-            if (haveLocalFrame)
-                updateCoherenceNote (&localFrame);
-
-            // 圧縮が1 dB に達したら自動停止（仕様 3.7）
-            if (compression >= compressionLimitDb)
+            if (now > phaseDeadline)
             {
-                stopTest (true);
-                return;
+                // #187-2: ローカルアキュムレータへ直近サンプルを供給してコヒーレンスを算出（Ref 遅延補償を反映）
+                const int blockSize = 4096 * 4;
+                const int refDelay = juce::jmax (0, ctx.engine.getMeasurement().getReferenceDelaySamples());
+                const int totalSamples = blockSize + refDelay;
+                const auto copied = ctx.engine.getMeasurement().copyRecentSamplesExact (totalSamples, limitCoherenceRefBuf, limitCoherenceMeasBuf);
+                if (copied && (int) limitCoherenceRefBuf.size() >= totalSamples && (int) limitCoherenceMeasBuf.size() >= totalSamples)
+                {
+                    limitCoherenceAcc.resetAverages();
+                    limitCoherenceAcc.feedSamples (limitCoherenceRefBuf.data(),
+                                                   limitCoherenceMeasBuf.data() + refDelay,
+                                                   blockSize);
+                    limitCoherenceAcc.copyResult (localFrame);
+                    haveLocalFrame = true;
+                }
+
+                double averagedSpl = 0.0;
+                if (stepSplCount > 0)
+                {
+                    averagedSpl = 10.0 * std::log10 (std::max (stepSplPowerSum / (double) stepSplCount, 1.0e-12));
+                }
+                else
+                {
+                    const auto spl = tryReadSpl();
+                    if (! spl)
+                        return;
+                    averagedSpl = *spl;
+                }
+
+                if (stepLevels.empty() && hasAmbientSpl && (averagedSpl - ambientSplDb < 15.0))
+                    lowSnrWarned = true;
+
+                stepLevels.push_back (stepLevel);
+                stepSpl.push_back (averagedSpl);
+                stepGraph.levels = stepLevels;
+                stepGraph.spl = stepSpl;
+
+                // 圧縮量 = 出力の上昇分 − SPLの上昇分（仕様 3.7）。基準は最初のステップ
+                const auto expected = stepLevel - stepLevels.front();
+                const auto actual = stepSpl.back() - stepSpl.front();
+                const auto compression = expected - actual;
+
+                // AES75: 1/3 oct 帯域偏差・コヒーレンス評価
+                double bandDevMax = 0.0;
+                double midCoh = 1.0;
+                if (haveLocalFrame)
+                {
+                    const auto bandDb = computeOneThirdOctBandDb (localFrame);
+                    if (aes75BaselineBandDb.empty())
+                    {
+                        aes75BaselineBandDb = bandDb;
+                    }
+                    else if (bandDb.size() == aes75BaselineBandDb.size())
+                    {
+                        for (size_t b = 0; b < bandDb.size(); ++b)
+                            bandDevMax = std::max (bandDevMax, aes75BaselineBandDb[b] - bandDb[b]);
+                    }
+                    midCoh = computeMidBandCoherence (localFrame);
+                    aes75MaxDeviationDb = std::max (aes75MaxDeviationDb, bandDevMax);
+                    aes75MinMidCoherence = std::min (aes75MinMidCoherence, midCoh);
+                }
+
+                progressLabel.setText (strings::limitStepProgress + ": " + juce::String (stepLevels.size())
+                                           + "   " + juce::String (stepLevel, 1) + " dBFS   SPL "
+                                           + juce::String (stepSpl.back(), 1) + "   "
+                                           + strings::limitCompressionLabel + " " + juce::String (compression, 2) + " dB",
+                                       juce::dontSendNotification);
+
+                // #187-2: ローカルフレームでコヒーレンス表示を更新
+                if (haveLocalFrame)
+                    updateCoherenceNote (&localFrame);
+                if (lowSnrWarned)
+                {
+                    const juce::String snrMsg = juce::String (u8"⚠ 暗騒音との差が 15 dB 未満 (")
+                                              + juce::String (stepSpl.front() - ambientSplDb, 1) + " dB)";
+                    coherenceNoteLabel.setText (coherenceNoteLabel.getText().isNotEmpty()
+                                                    ? coherenceNoteLabel.getText() + "  /  " + snrMsg
+                                                    : snrMsg,
+                                                juce::dontSendNotification);
+                }
+
+                if (isAes75Mode())
+                {
+                    const bool cohDrop = haveLocalFrame && localFrame.hasReliableCoherence() && midCoh < 0.70;
+                    if (compression >= 2.0 || bandDevMax >= 2.0 || cohDrop)
+                    {
+                        if (compression >= 2.0)
+                            aes75StopReason = juce::String (u8"AES75: 広帯域圧縮 >= 2.0 dB");
+                        else if (bandDevMax >= 2.0)
+                            aes75StopReason = juce::String (u8"AES75: 1/3 oct 帯域圧縮 >= 2.0 dB");
+                        else
+                            aes75StopReason = juce::String (u8"AES75: 中帯域コヒーレンス < 0.70");
+                        stopTest (true);
+                        return;
+                    }
+                }
+                else
+                {
+                    // 圧縮が1 dB に達したら自動停止（仕様 3.7）
+                    if (compression >= compressionLimitDb)
+                    {
+                        stopTest (true);
+                        return;
+                    }
+                }
+
+                stepLevel += stepDb;
+
+                const double crestDb = (double) eeq::audio::AudioEngine::excitationCrestDbFor (selectedSignalSource());
+                if (stepLevel > ceiling - crestDb)
+                {
+                    stopTest (false);
+                    return;
+                }
+
+                ctx.engine.setNoiseLevelDb ((float) stepLevel);
+                stepPhase = Phase::settling;
+                phaseDeadline = now + juce::RelativeTime::seconds (settleSeconds);
+                updateSuggestion();
+                stepGraph.repaint();
             }
-
-            stepLevel += stepDb;
-
-            // RMS で上げるので、ピーク（RMS + クレスト約 14 dB）が天井を超える手前で止める（issue #103:
-            // 以前は RMS が ceiling に届くまで上げ、最後の数ステップはハードクリップしたノイズになっていた）
-            if (stepLevel > ceiling - eeq::audio::AudioEngine::excitationCrestDb)
-            {
-                stopTest (false);
-                return;
-            }
-
-            ctx.engine.setNoiseLevelDb ((float) stepLevel);
-            stepPhase = Phase::settling;
-            phaseDeadline = now + juce::RelativeTime::seconds (settleSeconds);
-            updateSuggestion();
-            stepGraph.repaint();
         }
     }
 
@@ -776,9 +990,10 @@ void LimitTestTab::timerTick()
 
 void LimitTestTab::updateSuggestion()
 {
-    // 圧縮が1 dB に達する手前のレベルをリミッターしきい値の目安にする（仕様 3.7）
+    // 圧縮が1 dB (AES75 モードは stopReason / 2 dB) に達する手前のレベルをリミッターしきい値の目安にする
     hasSuggestion = false;
     suggestedLimiterDbfs = 0.0;
+    const double thresholdDb = isAes75Mode() ? 2.0 : compressionLimitDb;
 
     for (size_t i = 1; i < stepLevels.size(); ++i)
     {
@@ -786,13 +1001,18 @@ void LimitTestTab::updateSuggestion()
         const auto actual = stepSpl[i] - stepSpl.front();
         const auto compression = expected - actual;
 
-        if (compression >= compressionLimitDb)
+        if (compression >= thresholdDb)
         {
-            // 手前のステップ（圧縮がまだ1 dB未満）を上限の目安にする
             suggestedLimiterDbfs = i >= 2 ? stepLevels[i - 1] : stepLevels[i];
             hasSuggestion = true;
             break;
         }
+    }
+
+    if (! hasSuggestion && aes75StopReason.isNotEmpty() && ! stepLevels.empty())
+    {
+        suggestedLimiterDbfs = stepLevels.size() >= 2 ? stepLevels[stepLevels.size() - 2] : stepLevels.back();
+        hasSuggestion = true;
     }
 
     if (! hasSuggestion)
@@ -821,9 +1041,17 @@ void LimitTestTab::updateSuggestion()
               + juce::String (thresholdVolts, 2) + juce::String (u8" Vrms / 最大 ") + juce::String (maxVolts, 1) + juce::String (u8" Vrms）");
     }
 
+    juce::String aesSuffix;
+    if (isAes75Mode() && ! stepSpl.empty())
+    {
+        const double maxLinSpl = stepSpl.size() >= 2 ? stepSpl[stepSpl.size() - 2] : stepSpl.back();
+        aesSuffix = "  [" + (aes75StopReason.isNotEmpty() ? aes75StopReason + " / " : juce::String())
+                  + juce::String (u8"最大線形音圧 ") + juce::String (maxLinSpl, 1) + " dB SPL]";
+    }
+
     suggestionLabel.setText (strings::limitSuggestion + ": " + juce::String (suggestedLimiterDbfs, 1) + " dBFS  /  "
                                  + juce::String (thresholdDbu, 1) + " dBu  /  " + juce::String (thresholdVolts, 2)
-                                 + " V  " + extra,
+                                 + " V  " + extra + aesSuffix,
                              juce::dontSendNotification);
 }
 
@@ -838,7 +1066,7 @@ void LimitTestTab::resized()
 
     title.setBounds (bounds.removeFromTop (20));
 
-    auto top = bounds.removeFromTop (110);
+    auto top = bounds.removeFromTop (140);
     safetyTitle.setBounds (top.removeFromTop (18));
     warnLabel.setBounds (top.removeFromTop (18));
 
@@ -854,6 +1082,15 @@ void LimitTestTab::resized()
     durationLabel.setBounds (safetyRow.removeFromLeft (130));
     durationEditor.setBounds (safetyRow.removeFromLeft (50));
 
+    top.removeFromTop (4);
+    auto modeRow = top.removeFromTop (26);
+    signalLabel.setBounds (modeRow.removeFromLeft (46));
+    signalCombo.setBounds (modeRow.removeFromLeft (190));
+    modeRow.removeFromLeft (12);
+    modeLabel.setBounds (modeRow.removeFromLeft (46));
+    modeCombo.setBounds (modeRow.removeFromLeft (160));
+
+    top.removeFromTop (4);
     auto buttonsRow = top;
     startButton.setBounds (buttonsRow.removeFromLeft (200));
     buttonsRow.removeFromLeft (8);
@@ -861,7 +1098,7 @@ void LimitTestTab::resized()
     buttonsRow.removeFromLeft (8);
     thermalButton.setBounds (buttonsRow.removeFromLeft (180));
 
-    auto graphRow = bounds.removeFromTop (200);
+    auto graphRow = bounds.removeFromTop (180);
     stepGraph.setBounds (graphRow.removeFromLeft (graphRow.getWidth() / 2));
     graphRow.removeFromLeft (8);
     thermalGraph.setBounds (graphRow);
