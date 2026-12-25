@@ -74,7 +74,6 @@ private:
 
     // ==== ヘルパー ====
     juce::String formatSplSnapshot (const std::optional<eeq::dsp::RtaSplAnalyzer::SplSnapshot>& snap) const;
-    void refreshUrlDisplay(); // 互換用（空実装）
 
     // ==== メンバ ====
     eeq::audio::AudioEngine& engine;

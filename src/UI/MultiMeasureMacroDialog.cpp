@@ -25,20 +25,25 @@ MultiMeasureMacroDialogContent::MultiMeasureMacroDialogContent (eeq::audio::Audi
     setSize (760, 620);
     setOpaque (true);
 
+    // 保存済みマクロ定義を読み込む（トグル初期値より先に反映する）。
+    // 値は JSON 文字列で保存されているので juce::JSON::parse で復元する。
+    if (settings != nullptr)
+    {
+        const auto savedJson = settings->getValue ("timerMacroDefinitionJson");
+        if (savedJson.isNotEmpty())
+            macroDef = eeq::core::MacroDefinition::fromVar (juce::JSON::parse (savedJson));
+    }
+
+    // 安全のため、ダイアログを開くたびに全体発音許可は必ず OFF から始める
+    //（二重オプトインの原則。保存値が true でも無確認で復元しない: T052 H-2）
+    macroDef.globalAllowExcitation = false;
+
     tabbedComponent = std::make_unique<juce::TabbedComponent> (juce::TabbedButtonBar::TabsAtTop);
     tabbedComponent->setOutline (0);
     addAndMakeVisible (tabbedComponent.get());
 
     buildTab1_MultiMeasure (*tabbedComponent);
     buildTab2_TimerMacro (*tabbedComponent);
-
-    // 保存済みマクロ定義を読み込み
-    if (settings != nullptr)
-    {
-        const juce::var saved = settings->getValue ("timerMacroDefinitionJson");
-        if (! saved.isVoid())
-            macroDef = eeq::core::MacroDefinition::fromVar (saved);
-    }
 
     rebuildEngineList();
     rebuildMacroStepsList();
@@ -439,9 +444,6 @@ void MultiMeasureMacroDialogContent::rebuildEngineList()
     const auto configs = manager.toVar();
     if (auto* arr = configs.getArray())
     {
-        int y = 0;
-        const int rowHeight = 30;
-
         for (const auto& item : *arr)
         {
             if (auto* obj = item.getDynamicObject())
@@ -991,7 +993,10 @@ void MultiMeasureMacroDialogContent::onSaveMacroSettings()
     {
         auto saved = macroDef;
         saved.globalAllowExcitation = false;
-        settings->setValue ("timerMacroDefinitionJson", saved.toVar());
+
+        // var オブジェクトをそのまま setValue すると toString() が "Object 0x..." を
+        // 保存してしまうため、必ず JSON 文字列へ変換してから永続化する
+        settings->setValue ("timerMacroDefinitionJson", juce::JSON::toString (saved.toVar()));
         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
             juce::String (u8"保存完了"), juce::String (u8"マクロ定義を保存しました。"));
     }
@@ -1007,11 +1012,6 @@ juce::String MultiMeasureMacroDialogContent::formatSplSnapshot (const std::optio
         return juce::String (u8"-");
 
     return juce::String (snap->currentDb, 1) + juce::String (u8" dB");
-}
-
-void MultiMeasureMacroDialogContent::refreshUrlDisplay()
-{
-    // 互換用（未使用）
 }
 
 // ============================================================================
