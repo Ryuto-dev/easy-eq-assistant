@@ -156,6 +156,13 @@ void TopBar::timerTick()
                                           : juce::String (u8"Dante / AES67: OFF");
     if (aoipButton.getButtonText() != newAoipText)
         aoipButton.setButtonText (newAoipText);
+
+    const int aoipUiState = (isAoipActive ? 1 : 0)
+                          | (engine.isAoipMasterActive() ? 2 : 0)
+                          | (engine.isAoipInputActive() ? 4 : 0)
+                          | (engine.isAoipOutputActive() ? 8 : 0);
+    if (aoipUiState != lastAoipUiState)
+        rebuildAll();
 }
 
 void TopBar::paint (juce::Graphics& g)
@@ -246,6 +253,9 @@ void TopBar::comboBoxChanged (juce::ComboBox* combo)
 
     if (combo == &inputDeviceCombo)
     {
+        if (engine.isAoipInputActive())
+            return;
+
         const auto error = engine.selectInputDevice (inputDeviceCombo.getText());
 
         if (error.isNotEmpty() && onError)
@@ -257,6 +267,9 @@ void TopBar::comboBoxChanged (juce::ComboBox* combo)
 
     if (combo == &outputDeviceCombo)
     {
+        if (engine.isAoipOutputActive())
+            return;
+
         const auto error = engine.selectOutputDevice (outputDeviceCombo.getText());
 
         if (error.isNotEmpty() && onError)
@@ -268,6 +281,9 @@ void TopBar::comboBoxChanged (juce::ComboBox* combo)
 
     if (combo == &rateCombo)
     {
+        if (engine.isAoipMasterActive())
+            return;
+
         const auto rates = engine.getAvailableSampleRates();
         const auto id = rateCombo.getSelectedId();
 
@@ -285,6 +301,9 @@ void TopBar::comboBoxChanged (juce::ComboBox* combo)
 
     if (combo == &bufferCombo)
     {
+        if (engine.isAoipMasterActive())
+            return;
+
         const auto sizes = engine.getAvailableBufferSizes();
         const auto id = bufferCombo.getSelectedId();
 
@@ -328,12 +347,52 @@ void TopBar::rebuildAll()
     lastGeneration = engine.getDeviceGeneration();
     lastListGeneration = engine.getDeviceListGeneration();
 
-    // デバイス（入力と出力は別々の一覧）
-    fillDeviceCombo (inputDeviceCombo, engine.getAvailableDeviceNames (true), engine.getSelectedInputDeviceName());
-    fillDeviceCombo (outputDeviceCombo, engine.getAvailableDeviceNames (false), engine.getSelectedOutputDeviceName());
+    const bool aoipActive = engine.isAoipActive();
+    const bool aoipMaster = engine.isAoipMasterActive();
+    const bool aoipIn = engine.isAoipInputActive();
+    const bool aoipOut = engine.isAoipOutputActive();
+    lastAoipUiState = (aoipActive ? 1 : 0)
+                    | (aoipMaster ? 2 : 0)
+                    | (aoipIn ? 4 : 0)
+                    | (aoipOut ? 8 : 0);
+
+    const auto aoipName = engine.getAoipDeviceDisplayName();
+    const auto aoipLockedTooltip = juce::String (u8"Dante / AES67 稼働中のため、デバイス変更はネットワーク設定から行います");
+
+    // デバイス（入力と出力は別々の一覧。Dante / AES67 稼働中は切替不可にして明示する）
+    if (aoipIn)
+    {
+        fillDeviceCombo (inputDeviceCombo, { aoipName }, aoipName);
+        inputDeviceCombo.setEnabled (false);
+        inputDeviceCombo.setTooltip (aoipLockedTooltip);
+    }
+    else
+    {
+        fillDeviceCombo (inputDeviceCombo, engine.getAvailableDeviceNames (true), engine.getSelectedInputDeviceName());
+        inputDeviceCombo.setEnabled (true);
+        inputDeviceCombo.setTooltip ({});
+    }
+
+    if (aoipOut)
+    {
+        fillDeviceCombo (outputDeviceCombo, { aoipName }, aoipName);
+        outputDeviceCombo.setEnabled (false);
+        outputDeviceCombo.setTooltip (aoipLockedTooltip);
+    }
+    else
+    {
+        fillDeviceCombo (outputDeviceCombo, engine.getAvailableDeviceNames (false), engine.getSelectedOutputDeviceName());
+        outputDeviceCombo.setEnabled (true);
+        outputDeviceCombo.setTooltip ({});
+    }
 
     rebuildRateCombo();
     rebuildBufferCombo();
+    rateCombo.setEnabled (! aoipMaster);
+    bufferCombo.setEnabled (! aoipMaster);
+    rescanButton.setEnabled (! aoipMaster);
+    rateCombo.setTooltip (aoipMaster ? aoipLockedTooltip : juce::String {});
+    bufferCombo.setTooltip (aoipMaster ? aoipLockedTooltip : juce::String {});
 
     juce::Array<int> indices;
     juce::StringArray channelNames;

@@ -122,8 +122,24 @@ public:
     int getMeasChannel() const noexcept { return measChannel.load (std::memory_order_relaxed); }
     /** ルーティングマスクの最下位ビット（互換用。系統選択は setOutputRoutingMask を使う） */
     int getOutputChannel() const noexcept { return outputChannel.load (std::memory_order_relaxed); }
-    void setRefChannel (int index) noexcept { refChannel.store (index, std::memory_order_relaxed); }
-    void setMeasChannel (int index) noexcept { measChannel.store (index, std::memory_order_relaxed); }
+    void setRefChannel (int index) noexcept
+    {
+        refChannel.store (index, std::memory_order_relaxed);
+        if (index >= 0
+            && ! aoipMasterActive.load (std::memory_order_acquire)
+            && aoipActiveTransport.load (std::memory_order_acquire) != nullptr
+            && aoipRxActive.load (std::memory_order_acquire))
+            aoipLoopChannel.store (index, std::memory_order_relaxed);
+    }
+    void setMeasChannel (int index) noexcept
+    {
+        measChannel.store (index, std::memory_order_relaxed);
+        if (index >= 0
+            && ! aoipMasterActive.load (std::memory_order_acquire)
+            && aoipActiveTransport.load (std::memory_order_acquire) != nullptr
+            && aoipRxActive.load (std::memory_order_acquire))
+            aoipMeasChannel.store (index, std::memory_order_relaxed);
+    }
     void setOutputChannel (int index) noexcept
     {
         // 64ch 以上・負値ではシフトを未定義動作にしない（issue #126 / S-8）。
@@ -543,6 +559,11 @@ public:
     [[nodiscard]] AoipStats getAoipStats() const;
     [[nodiscard]] std::vector<AoipStreamInfo> getDiscoveredAoipStreams() const;
     [[nodiscard]] bool isAoipActive() const noexcept;
+    [[nodiscard]] bool isAoipMasterActive() const noexcept
+    { return aoipMasterActive.load (std::memory_order_acquire); }
+    [[nodiscard]] bool isAoipInputActive() const noexcept;
+    [[nodiscard]] bool isAoipOutputActive() const noexcept;
+    [[nodiscard]] juce::String getAoipDeviceDisplayName() const;
     [[nodiscard]] juce::String getAoipBackendName() const;
     [[nodiscard]] DanteStatus getDanteStatus() const;
     [[nodiscard]] std::vector<net::NetworkInterfaceInfo> getAvailableNetworkInterfaces() const;

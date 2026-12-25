@@ -1378,3 +1378,133 @@ TEST (AoipTests, NetInterfaceEnumerationReturnsValidInterfaces)
         }
     }
 }
+
+TEST (AoipTests, AudioEngineReportsDanteDeviceAndChannelsWhenActive)
+{
+    const std::uint16_t basePort = findFreeUdpPortBlock4 (25200);
+    ASSERT_GT (basePort, 0u);
+
+    eeq::audio::AudioEngine engine { nullptr }; // NO physical device opened
+    const auto genBefore = engine.getDeviceGeneration();
+
+    eeq::audio::AudioEngine::AoipRoutingConfig config;
+    config.mode = eeq::audio::AoipMode::nativeDante;
+    config.independentClockMaster = true;
+    config.dante.deviceName = "TestDanteUI";
+    config.dante.bindInterfaceIp = "127.0.0.1";
+    config.dante.sampleRate = 48000;
+    config.dante.txChannels = 4;
+    config.dante.rxChannels = 2;
+    config.dante.customArcPort = basePort;
+    config.dante.enableMdns = false;
+    config.dante.enablePtp = false;
+    config.dante.enableConMon = false;
+
+    juce::String error;
+    ASSERT_TRUE (engine.configureAoip (config, error)) << error;
+    EXPECT_TRUE (engine.isAoipActive());
+    EXPECT_TRUE (engine.isAoipMasterActive());
+    EXPECT_TRUE (engine.isAoipInputActive());
+    EXPECT_TRUE (engine.isAoipOutputActive());
+    EXPECT_GT (engine.getDeviceGeneration(), genBefore);
+
+    EXPECT_EQ (engine.getSelectedInputDeviceName(), "Dante");
+    EXPECT_EQ (engine.getSelectedOutputDeviceName(), "Dante");
+    EXPECT_TRUE (engine.getStatusText().contains ("Dante"));
+
+    juce::Array<int> inIndices, outIndices;
+    juce::StringArray inNames, outNames;
+    engine.getOpenedInputChannels (inIndices, inNames);
+    engine.getOpenedOutputChannels (outIndices, outNames);
+
+    ASSERT_EQ (inIndices.size(), 2);
+    EXPECT_EQ (inIndices[0], 0);
+    EXPECT_EQ (inIndices[1], 1);
+    EXPECT_TRUE (inNames[0].contains ("Dante RX 1"));
+    EXPECT_TRUE (inNames[1].contains ("Dante RX 2"));
+
+    ASSERT_EQ (outIndices.size(), 4);
+    EXPECT_EQ (outIndices[3], 3);
+    EXPECT_TRUE (outNames[3].contains ("Dante TX 4"));
+
+    const auto genWhileActive = engine.getDeviceGeneration();
+    engine.stopAoip();
+    EXPECT_FALSE (engine.isAoipActive());
+    EXPECT_FALSE (engine.isAoipMasterActive());
+    EXPECT_GT (engine.getDeviceGeneration(), genWhileActive);
+
+    engine.getOpenedInputChannels (inIndices, inNames);
+    EXPECT_EQ (inIndices.size(), 0);
+}
+
+TEST (AoipTests, DanteTxTimestampsAdvanceStrictlyByFpp)
+{
+    const std::uint16_t txBase = findFreeUdpPortBlock4 (25400);
+    ASSERT_GT (txBase, 0u);
+
+    eeq::audio::DanteConfig txCfg;
+    txCfg.deviceName = "ts-test-tx";
+    txCfg.bindInterfaceIp = "127.0.0.1";
+    txCfg.sampleRate = 48000;
+    txCfg.txChannels = 2;
+    txCfg.rxChannels = 2;
+    txCfg.customArcPort = txBase;
+    txCfg.enableMdns = false;
+    txCfg.enablePtp = false;
+    txCfg.enableConMon = false;
+
+    eeq::audio::DanteTransport tx;
+    ASSERT_TRUE (tx.startDante (txCfg)) << tx.getDanteStatus().lastError;
+    const auto st = tx.getDanteStatus();
+
+    juce::DatagramSocket rxMediaSock;
+    ASSERT_TRUE (rxMediaSock.bindToPort (0, "127.0.0.1"));
+    const auto rxMediaPort = static_cast<std::uint16_t> (rxMediaSock.getBoundPort());
+
+    juce::DatagramSocket ctrlSock;
+    ASSERT_TRUE (ctrlSock.bindToPort (0, "127.0.0.1"));
+
+    constexpr std::uint16_t kFpp = 32;
+    const auto req = eeq::audio::dante::buildFlowRequest0100 (
+        1u, "ts-rx", "ts-flow", { 127, 0, 0, 1 }, rxMediaPort, 48000u, 24u, kFpp, { 1, 2 });
+    ASSERT_GT (ctrlSock.write ("127.0.0.1", st.flowsControlPort, req.data(), static_cast<int> (req.size())), 0);
+
+    std::array<std::uint8_t, 256> respBuf {};
+    ASSERT_EQ (ctrlSock.waitUntilReady (true, 500), 1);
+    const int respLen = ctrlSock.read (respBuf.data(), static_cast<int> (respBuf.size()), false);
+    ASSERT_GT (respLen, 10);
+    eeq::audio::dante::ReqRespPacket rr {};
+    ASSERT_TRUE (eeq::audio::dante::parseReqRespPacket (respBuf.data(), static_cast<std::size_t> (respLen), rr));
+    ASSERT_EQ (rr.opcode2, eeq::audio::dante::kCodeOk);
+    ASSERT_EQ (rr.contentLen, 6u);
+    eeq::audio::dante::FlowHandle handle {};
+    std::memcpy (handle.data(), rr.content, 6);
+
+    std::vector<std::uint64_t> timestamps;
+    timestamps.reserve (64);
+    std::array<std::uint8_t, 512> pktBuf {};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds (500);
+    while (timestamps.size() < 40 && std::chrono::steady_clock::now() < deadline)
+    {
+        if (rxMediaSock.waitUntilReady (true, 50) == 1)
+        {
+            const int n = rxMediaSock.read (pktBuf.data(), static_cast<int> (pktBuf.size()), false);
+            if (n > 9)
+            {
+                std::uint64_t ts = 0;
+                std::vector<float> samples;
+                if (eeq::audio::dante::decodeDanteAudioPacket (pktBuf.data(), static_cast<std::size_t> (n),
+                                                               48000u, 3, 2, ts, samples))
+                    timestamps.push_back (ts);
+            }
+        }
+    }
+
+    const auto stopPkt = eeq::audio::dante::buildFlowStop0101 (2u, handle);
+    ctrlSock.write ("127.0.0.1", st.flowsControlPort, stopPkt.data(), static_cast<int> (stopPkt.size()));
+    tx.stopDante();
+
+    ASSERT_GE (timestamps.size(), 20u);
+    for (std::size_t i = 1; i < timestamps.size(); ++i)
+        EXPECT_EQ (timestamps[i] - timestamps[i - 1], kFpp) << "packet index " << i;
+}

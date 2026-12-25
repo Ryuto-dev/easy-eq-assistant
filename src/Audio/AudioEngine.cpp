@@ -242,11 +242,17 @@ juce::String AudioEngine::selectFallbackDeviceName (const juce::StringArray& raw
 
 juce::String AudioEngine::getSelectedInputDeviceName() const
 {
+    if (isAoipInputActive())
+        return getAoipDeviceDisplayName();
+
     return logicalSetup().inputDeviceName;
 }
 
 juce::String AudioEngine::getSelectedOutputDeviceName() const
 {
+    if (isAoipOutputActive())
+        return getAoipDeviceDisplayName();
+
     return logicalSetup().outputDeviceName;
 }
 
@@ -372,6 +378,12 @@ juce::String AudioEngine::applyRateAndBuffer (double sampleRate, int bufferSize)
 
 juce::Array<double> AudioEngine::getAvailableSampleRates() const
 {
+    if (isAoipMasterActive())
+    {
+        const double activeRate = currentSampleRate.load (std::memory_order_relaxed);
+        return { activeRate > 0.0 ? activeRate : 48000.0 };
+    }
+
     if (auto* device = deviceManager.getCurrentAudioDevice())
         return device->getAvailableSampleRates();
 
@@ -380,6 +392,12 @@ juce::Array<double> AudioEngine::getAvailableSampleRates() const
 
 juce::Array<int> AudioEngine::getAvailableBufferSizes() const
 {
+    if (isAoipMasterActive())
+    {
+        const int activeSize = currentBufferSize.load (std::memory_order_relaxed);
+        return { activeSize > 0 ? activeSize : defaultAoipMasterBufferSize };
+    }
+
     if (auto* device = deviceManager.getCurrentAudioDevice())
         return device->getAvailableBufferSizes();
 
@@ -390,6 +408,18 @@ void AudioEngine::getOpenedInputChannels (juce::Array<int>& indicesOut, juce::St
 {
     indicesOut.clearQuick();
     namesOut.clearQuick();
+
+    if (isAoipInputActive())
+    {
+        const int rxCh = juce::jlimit (0, maxAoipScratchChannels, aoipRxChannels.load (std::memory_order_acquire));
+        const auto prefix = getAoipDeviceDisplayName() + " RX ";
+        for (int i = 0; i < rxCh; ++i)
+        {
+            indicesOut.add (i);
+            namesOut.add (channelDisplayName (i, prefix + juce::String (i + 1), true));
+        }
+        return;
+    }
 
     if (auto* device = deviceManager.getCurrentAudioDevice())
     {
@@ -414,6 +444,18 @@ void AudioEngine::getOpenedOutputChannels (juce::Array<int>& indicesOut, juce::S
     indicesOut.clearQuick();
     namesOut.clearQuick();
 
+    if (isAoipOutputActive())
+    {
+        const int txCh = juce::jlimit (0, maxAoipScratchChannels, aoipTxChannels.load (std::memory_order_acquire));
+        const auto prefix = getAoipDeviceDisplayName() + " TX ";
+        for (int i = 0; i < txCh; ++i)
+        {
+            indicesOut.add (i);
+            namesOut.add (channelDisplayName (i, prefix + juce::String (i + 1), false));
+        }
+        return;
+    }
+
     if (auto* device = deviceManager.getCurrentAudioDevice())
     {
         const auto active = device->getActiveOutputChannels();
@@ -434,14 +476,27 @@ void AudioEngine::getOpenedOutputChannels (juce::Array<int>& indicesOut, juce::S
 
 juce::String AudioEngine::getStatusText() const
 {
+    if (isAoipMasterActive())
+    {
+        const auto inputName = getSelectedInputDeviceName();
+        const auto outputName = getSelectedOutputDeviceName();
+        const auto rate = currentSampleRate.load (std::memory_order_relaxed);
+        const auto buf = currentBufferSize.load (std::memory_order_relaxed);
+        return juce::String (u8"入力: ") + (inputName.isNotEmpty() ? inputName : juce::String (u8"(なし)"))
+             + "   /   " + juce::String (u8"出力: ") + (outputName.isNotEmpty() ? outputName : juce::String (u8"(なし)"))
+             + "   /   " + juce::String (juce::roundToInt (rate > 0.0 ? rate : 48000.0)) + " Hz   /   "
+             + juce::String (buf > 0 ? buf : defaultAoipMasterBufferSize) + " samples";
+    }
+
     if (auto* device = deviceManager.getCurrentAudioDevice())
     {
-        const auto setup = logicalSetup();
-        const auto inputName = setup.inputDeviceName.isNotEmpty()
-                                 ? setup.inputDeviceName
+        const auto selectedIn = getSelectedInputDeviceName();
+        const auto selectedOut = getSelectedOutputDeviceName();
+        const auto inputName = selectedIn.isNotEmpty()
+                                 ? selectedIn
                                  : juce::String (u8"(既定)");
-        const auto outputName = setup.outputDeviceName.isNotEmpty()
-                                  ? setup.outputDeviceName
+        const auto outputName = selectedOut.isNotEmpty()
+                                  ? selectedOut
                                   : juce::String (u8"(既定)");
 
         auto text = juce::String (u8"入力: ") + inputName + "   /   " + juce::String (u8"出力: ") + outputName
@@ -1008,6 +1063,7 @@ bool AudioEngine::configureAoip (const AoipRoutingConfig& config, juce::String& 
         aoipMasterThread = std::thread (&AudioEngine::aoipMasterThreadLoop, this);
     }
 
+    deviceGeneration.fetch_add (1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1147,6 +1203,8 @@ void AudioEngine::stopAoip()
 
     if (wasMaster && ! shuttingDown.load (std::memory_order_acquire))
         deviceManager.addAudioCallback (this);
+
+    deviceGeneration.fetch_add (1, std::memory_order_relaxed);
 }
 
 AudioEngine::AoipRoutingConfig AudioEngine::getAoipConfig() const
@@ -1172,6 +1230,39 @@ std::vector<AoipStreamInfo> AudioEngine::getDiscoveredAoipStreams() const
 bool AudioEngine::isAoipActive() const noexcept
 {
     return aoipActiveTransport.load (std::memory_order_acquire) != nullptr;
+}
+
+bool AudioEngine::isAoipInputActive() const noexcept
+{
+    if (aoipActiveTransport.load (std::memory_order_acquire) == nullptr
+        || ! aoipRxActive.load (std::memory_order_acquire))
+        return false;
+
+    return aoipMasterActive.load (std::memory_order_acquire)
+        || aoipUseForRef.load (std::memory_order_acquire)
+        || aoipUseForMeas.load (std::memory_order_acquire);
+}
+
+bool AudioEngine::isAoipOutputActive() const noexcept
+{
+    if (aoipActiveTransport.load (std::memory_order_acquire) == nullptr
+        || ! aoipTxActive.load (std::memory_order_acquire))
+        return false;
+
+    return aoipMasterActive.load (std::memory_order_acquire)
+        || aoipMutePhysicalOutputs.load (std::memory_order_acquire);
+}
+
+juce::String AudioEngine::getAoipDeviceDisplayName() const
+{
+    const std::lock_guard<std::mutex> lock (aoipConfigMutex);
+    switch (aoipConfig.mode)
+    {
+        case AoipMode::nativeDanteWithAes67: return juce::String ("Dante / AES67");
+        case AoipMode::aes67Only:            return juce::String ("AES67");
+        case AoipMode::nativeDante:
+        default:                             return juce::String ("Dante");
+    }
 }
 
 juce::String AudioEngine::getAoipBackendName() const
@@ -1702,7 +1793,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             {
                 const auto* frame = aoipRxScratch.data() + (size_t) i * (size_t) aoipRxCh;
 
-                if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+                if (! refIsInternal && aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
                 {
                     const float value = frame[aoipLoopCh];
                     refStream[(size_t) i] = value;
@@ -1720,7 +1811,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             }
             else
             {
-                if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+                if (! refIsInternal && aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
                     refStream[(size_t) i] = 0.0f;
 
                 if (aoipUseForMeasNow && aoipMeasCh >= 0 && aoipMeasCh < aoipRxCh)
@@ -1768,7 +1859,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             if (aoipBlockPeak > diagInputPeak.load (std::memory_order_relaxed))
                 diagInputPeak.store (aoipBlockPeak, std::memory_order_relaxed);
 
-            if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+            if (! refIsInternal && aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
             {
                 refMeter.peakLinear.store (aoipRefPeak, std::memory_order_relaxed);
                 refMeter.rmsLinear.store (aoipRxFrames > 0 ? (float) std::sqrt (aoipRefSumSquares / frames) : 0.0f,

@@ -2596,6 +2596,7 @@ void DanteTransport::txMediaThreadLoop()
             std::uint16_t fpp = 0;
             bool needsKa = false;
             std::uint64_t readPos = 0;
+            std::uint64_t nextTxTs = 0;
             bool hasSentAudio = false;
             std::vector<std::optional<std::uint16_t>> chIndices;
             std::int64_t nextSendNs = 0;
@@ -2639,6 +2640,7 @@ void DanteTransport::txMediaThreadLoop()
                 dstPort = f.dstPort;
                 fpp = f.fpp;
                 readPos = f.nextReadPos;
+                nextTxTs = f.nextTxTsSamples;
                 hasSentAudio = f.hasSentAudio;
                 chIndices = f.localChannelIndices;
             }
@@ -2692,14 +2694,24 @@ void DanteTransport::txMediaThreadLoop()
                 txUnderruns_.fetch_add (1, std::memory_order_relaxed);
             }
 
-            const std::uint64_t ptpSamples = ptpClock_.nowInSampleRate (static_cast<std::uint32_t> (sampleRate_));
+            const auto srU32 = static_cast<std::uint32_t> (sampleRate_);
+            const std::uint64_t ptpSamples = ptpClock_.nowInSampleRate (srU32);
             const std::int64_t offsetSamples = (dante::kTxClockOffsetNs * static_cast<std::int64_t> (sampleRate_))
                                                / 1'000'000'000LL;
-            const std::uint64_t pktTs = static_cast<std::uint64_t> (
+            const std::uint64_t targetTs = static_cast<std::uint64_t> (
                 static_cast<std::int64_t> (ptpSamples) + offsetSamples);
 
+            // Dante receivers reconstruct sample alignment from the 9-byte packet timestamp.
+            // Keep packet timestamps strictly monotonic (+fpp per packet), only re-anchoring
+            // on flow start or large (>250 ms) PTP clock steps.
+            std::uint64_t pktTs = nextTxTs;
+            const std::int64_t maxDriftSamples = static_cast<std::int64_t> (sampleRate_ / 4);
+            if (pktTs == 0 || std::llabs (static_cast<std::int64_t> (targetTs - pktTs)) > maxDriftSamples)
+                pktTs = targetTs;
+            const std::uint64_t updatedTxTs = pktTs + fpp;
+
             dante::encodeDanteAudioPacket (pktTs,
-                                           static_cast<std::uint32_t> (sampleRate_),
+                                           srU32,
                                            kAudioBytesPerSample,
                                            numFlowCh,
                                            static_cast<int> (fpp),
@@ -2712,11 +2724,18 @@ void DanteTransport::txMediaThreadLoop()
                 txPacketsSent_.fetch_add (1, std::memory_order_relaxed);
             }
 
+            const std::uint64_t nextSendSample = static_cast<std::uint64_t> (
+                static_cast<std::int64_t> (updatedTxTs) - offsetSamples);
+            const std::int64_t waitToNextNs = ptpClock_.systemNsUntilSample (nextSendSample, srU32);
             const std::int64_t periodNs = (static_cast<std::int64_t> (fpp) * 1'000'000'000LL)
                                           / static_cast<std::int64_t> (sampleRate_);
-            std::int64_t nextTargetNs = nextSendNs + periodNs;
-            if (nextTargetNs < nowNs - periodNs * 4)
-                nextTargetNs = nowNs + periodNs;
+            const std::int64_t postSendNowNs = steadyNowNs();
+            std::int64_t nextTargetNs = postSendNowNs + std::clamp<std::int64_t> (waitToNextNs, 0, periodNs * 4);
+            if (waitToNextNs < -periodNs * 16)
+            {
+                // Severe scheduling stall (>16 packets behind): re-anchor smoothly on next packet
+                nextTargetNs = postSendNowNs + periodNs;
+            }
 
             {
                 const std::lock_guard<std::mutex> lock (stateMutex_);
@@ -2724,6 +2743,7 @@ void DanteTransport::txMediaThreadLoop()
                 if (f.active && f.sock == sock)
                 {
                     f.nextReadPos = readPos;
+                    f.nextTxTsSamples = updatedTxTs;
                     f.hasSentAudio = hasSentAudio;
                     f.nextSendTimeNs = nextTargetNs;
                 }

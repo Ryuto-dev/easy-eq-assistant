@@ -74,6 +74,7 @@ private:
     uint32_t lastGeneration = 0;
     uint32_t lastListGeneration = 0;
     std::uint64_t lastOutputMask = 0;
+    int lastAoipUiState = -1;
     juce::Rectangle<int> devicesTitleArea, channelsTitleArea, levelsTitleArea;
     std::vector<int> dividerX;
     bool updating = false; // コンボ再構築中のイベントを無視するためのフラグ
