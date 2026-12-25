@@ -14,6 +14,8 @@
 namespace eeq::audio
 {
 
+class PtpClock;
+
 // ---- ワイヤープロトコル静的ヘルパ（ソケット不要で単体テスト可能）----
 
 /** AoipTxConfig から AES67 の SDP を組み立てる。
@@ -163,6 +165,8 @@ public:
     ~Aes67Transport() override;
 
     juce::String backendName() const override;
+
+    void setExternalPtpClock (const PtpClock* clock) noexcept;
 
     bool startTx (const AoipTxConfig& config) override;
     void stopTx() override;

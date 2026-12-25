@@ -12,7 +12,7 @@ endif()
 
 project(EasyEQAssistant VERSION 0.3.0 LANGUAGES C CXX)
 
-option(EEQ_ENABLE_INFERNO "Enable optional teodly/inferno Dante bridge" OFF)
+option(EEQ_ENABLE_INFERNO "Enable optional teodly/inferno Dante bridge" ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -116,6 +116,16 @@ target_sources(EasyEQAssistant PRIVATE
     src/Audio/AoipTransport.h
     src/Audio/Aes67Transport.h
     src/Audio/Aes67Transport.cpp
+    src/Audio/NetInterfaceUtils.h
+    src/Audio/NetInterfaceUtils.cpp
+    src/Audio/PtpClock.h
+    src/Audio/PtpClock.cpp
+    src/Audio/DanteProtocol.h
+    src/Audio/DanteProtocol.cpp
+    src/Audio/DanteMdns.h
+    src/Audio/DanteMdns.cpp
+    src/Audio/DanteTransport.h
+    src/Audio/DanteTransport.cpp
     src/Audio/InfernoBridge.h
     src/Audio/InfernoBridge.cpp
     src/Audio/BuiltInSpeakerKeepAlive.cpp
@@ -261,7 +271,7 @@ if(APPLE)
         COMMAND codesign --force --sign - "$<TARGET_BUNDLE_DIR:EasyEQAssistant>"
         VERBATIM)
 elseif(WIN32)
-    target_link_libraries(EasyEQAssistant PRIVATE advapi32 ws2_32)
+    target_link_libraries(EasyEQAssistant PRIVATE advapi32 ws2_32 iphlpapi winmm)
 endif()
 
 # ---- ASIO（Windows・任意）----
@@ -328,6 +338,11 @@ if(EASYEQ_BUILD_TESTS)
         src/Audio/AudioEngine.cpp
         src/Audio/AggregateDevicePair.cpp
         src/Audio/Aes67Transport.cpp
+        src/Audio/NetInterfaceUtils.cpp
+        src/Audio/PtpClock.cpp
+        src/Audio/DanteProtocol.cpp
+        src/Audio/DanteMdns.cpp
+        src/Audio/DanteTransport.cpp
         src/Audio/InfernoBridge.cpp
         src/Audio/BuiltInSpeakerKeepAlive.cpp
         src/Core/Log.cpp
@@ -370,7 +385,7 @@ if(EASYEQ_BUILD_TESTS)
     if(APPLE)
         target_sources(EasyEQTests PRIVATE src/Core/ReportPdfMac.mm)
     elseif(WIN32)
-        target_link_libraries(EasyEQTests PRIVATE advapi32 ws2_32)
+        target_link_libraries(EasyEQTests PRIVATE advapi32 ws2_32 iphlpapi winmm)
     endif()
 
     include(GoogleTest)

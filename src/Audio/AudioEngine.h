@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "Core/JuceModules.h"
@@ -14,7 +15,7 @@
 #include "../DSP/MeasurementEngine.h"
 #include "../DSP/RtaSplAnalyzer.h"
 #include "AggregateDevicePair.h"
-#include "AoipTransport.h"
+#include "DanteTransport.h"
 #include "BuiltInSpeakerKeepAlive.h"
 #include "PinkNoiseGenerator.h"
 #include "ProgramNoiseGenerator.h"
@@ -521,13 +522,17 @@ public:
 
     dsp::MeasurementEngine& getMeasurement() noexcept { return measurement; }
 
-    // ---- AoIP / AES67 ネットワーク音声（Wave 2C）----
+    // ---- AoIP / Dante / AES67 ネットワーク音声（Wave 2C / Wave 3）----
 
     struct AoipRoutingConfig
     {
+        AoipMode mode = AoipMode::nativeDante;
+        DanteConfig dante;
         AoipTxConfig tx;
         AoipRxConfig rx;
         bool sapDiscoveryEnabled = false;
+        bool independentClockMaster = true;
+        bool mutePhysicalOutputs = true;
     };
 
     /** AoIP の送受信設定を適用する。失敗時は errorOut に理由を入れて false を返す */
@@ -539,7 +544,12 @@ public:
     [[nodiscard]] std::vector<AoipStreamInfo> getDiscoveredAoipStreams() const;
     [[nodiscard]] bool isAoipActive() const noexcept;
     [[nodiscard]] juce::String getAoipBackendName() const;
-    /** テスト用にトランスポートを差し替える（nullptr で既定の Aes67Transport に戻る） */
+    [[nodiscard]] DanteStatus getDanteStatus() const;
+    [[nodiscard]] std::vector<net::NetworkInterfaceInfo> getAvailableNetworkInterfaces() const;
+    bool subscribeDanteRxChannel (int localCh, const juce::String& remoteHost, const juce::String& remoteCh);
+    void unsubscribeDanteRxChannel (int localCh);
+    void refreshDanteDiscovery();
+    /** テスト用にトランスポートを差し替える（nullptr で既定トランスポートに戻る） */
     void setAoipTransportForTesting (std::unique_ptr<AoipTransport> customTransport);
 
     // ---- Wave 2B-2 ロックフリー連携フック ----
@@ -730,22 +740,44 @@ private:
     dsp::MeasurementEngine measurement;
     std::vector<float> refStream, measStream;
 
-    // ---- AoIP / AES67（Wave 2C）----
+    void aoipMasterThreadLoop();
+
+    // ---- AoIP / Dante / AES67（Wave 2C / Wave 3）----
     static constexpr int maxAoipFrames = 4096;
     static constexpr int maxAoipScratchChannels = 8;
+    static constexpr int defaultAoipMasterBufferSize = 256;
 
     std::unique_ptr<AoipTransport> aoipTransport;
+    DanteTransport* danteTransportPtr = nullptr; // aoipTransport が DanteTransport のときだけ非 null（非所有）
+    bool usingCustomAoipTransport = false;
     std::atomic<AoipTransport*> aoipActiveTransport { nullptr };
+    mutable std::mutex aoipConfigMutex;
     AoipRoutingConfig aoipConfig;
     std::atomic<bool> aoipTxActive { false };
     std::atomic<bool> aoipRxActive { false };
     std::atomic<bool> aoipUseForRef { false };
     std::atomic<bool> aoipUseForMeas { false };
+    std::atomic<bool> aoipMutePhysicalOutputs { true };
     std::atomic<int> aoipTxChannels { 0 };
     std::atomic<int> aoipRxChannels { 0 };
     std::atomic<int> aoipLoopChannel { 0 };
     std::atomic<int> aoipMeasChannel { 1 };
     std::vector<float> aoipTxScratch, aoipRxScratch;
+
+    // 独立 AoIP マスタークロックモード
+    std::atomic<bool> aoipMasterActive { false };
+    std::atomic<bool> aoipMasterStop { false };
+    std::atomic<bool> shuttingDown { false };
+    std::thread aoipMasterThread;
+    int aoipMasterSampleRate = 48000;
+    int aoipMasterBufferSize = defaultAoipMasterBufferSize;
+    int aoipMasterInChannels = 0;
+    int aoipMasterOutChannels = 0;
+    std::vector<std::vector<float>> aoipMasterInBuffers;
+    std::vector<std::vector<float>> aoipMasterOutBuffers;
+    std::vector<const float*> aoipMasterInPtrs;
+    std::vector<float*> aoipMasterOutPtrs;
+    std::vector<float> aoipMasterOutInterleaved;
 
     // ---- Wave 2B-2 連携（オーディオスレッドから acquire 読みする）----
     std::atomic<eeq::dsp::MultiChannelSplMonitor*> multiSplMonitorPtr { nullptr };

@@ -12,6 +12,13 @@ namespace eeq::audio
 // オーディオスレッドからは pushTxInterleaved / popRxInterleaved のみを呼ぶ。
 // どちらもロックフリー・アロケーションフリーでなければならない。
 
+enum class AoipMode
+{
+    nativeDante,          // ネイティブ Dante（teodly/inferno 互換プロトコル）
+    nativeDanteWithAes67, // ネイティブ Dante + AES67 互換モード（48 kHz）
+    aes67Only             // AES67 単体モード（48 kHz）
+};
+
 enum class AoipSampleFormat
 {
     pcm24Be, // L24 (24-bit big-endian signed PCM)
@@ -72,6 +79,7 @@ struct AoipRxConfig
 struct AoipStats
 {
     std::uint64_t txPacketsSent = 0;
+    std::uint64_t txUnderruns = 0;
     std::uint64_t rxPacketsReceived = 0;
     std::uint64_t rxPacketsLost = 0;
     std::uint64_t rxOutOfOrder = 0;
@@ -81,6 +89,10 @@ struct AoipStats
     bool txRunning = false;
     bool rxRunning = false;
     bool sapListening = false;
+    bool ptpLocked = false;
+    int ptpVersion = 0;
+    std::int32_t ptpFreqOffsetPpb = 0;
+    juce::String ptpMasterId;
     juce::String lastError;
 };
 

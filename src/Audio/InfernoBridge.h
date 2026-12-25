@@ -1,22 +1,18 @@
 #pragma once
 
-#include <mutex>
-
 #include "Core/JuceModules.h"
 #include "AoipTransport.h"
-#include "Aes67Transport.h"
+#include "DanteTransport.h"
 
 #ifndef EEQ_ENABLE_INFERNO
- #define EEQ_ENABLE_INFERNO 0
+ #define EEQ_ENABLE_INFERNO 1
 #endif
 
 namespace eeq::audio
 {
 
-// teodly/inferno ブリッジは任意有効化（CMake -DEEQ_ENABLE_INFERNO=ON）。
-// 無効ビルド（既定）では startTx / startRx / startSapDiscovery が false を返し、
-// getStats().lastError に導入案内を返す。有効ビルドでは内部の Aes67Transport へ
-// 委譲し、ローカル Inferno ブリッジ向けエンドポイントで動作する。
+/** teodly/inferno 互換ネイティブ Dante トランスポートへのアダプタ。
+    既定ビルドで常に有効（C++20 ネイティブ実装）。 */
 class InfernoBridgeTransport final : public AoipTransport
 {
 public:
@@ -45,15 +41,11 @@ public:
     std::vector<AoipStreamInfo> getDiscoveredStreams() const override;
     AoipStats getStats() const override;
 
+    DanteTransport& getDanteTransport() noexcept { return inner; }
+    const DanteTransport& getDanteTransport() const noexcept { return inner; }
+
 private:
-    void setError (const juce::String& message);
-
-#if EEQ_ENABLE_INFERNO
-    Aes67Transport inner;
-#endif
-
-    mutable std::mutex errorMutex;
-    juce::String lastError;
+    DanteTransport inner;
 
     JUCE_DECLARE_NON_COPYABLE (InfernoBridgeTransport)
 };

@@ -4,8 +4,11 @@
 #include "../DSP/MultiChannelSplMonitor.h"
 #include "../DSP/MultiMeasurementManager.h"
 #include "Aes67Transport.h"
+#include "DanteTransport.h"
+#include "NetInterfaceUtils.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace eeq::audio
@@ -61,6 +64,77 @@ struct SuppressListEventsGuard
         : flag (f), previous (f.exchange (true, std::memory_order_acq_rel)) {}
     ~SuppressListEventsGuard() { flag.store (previous, std::memory_order_release); }
 };
+
+class VirtualAoipDevice final : public juce::AudioIODevice
+{
+public:
+    VirtualAoipDevice (const juce::String& deviceName,
+                       double rate,
+                       int bufferSizeSamples,
+                       int numInputChannels,
+                       int numOutputChannels,
+                       int inLatencySamples = 0,
+                       int outLatencySamples = 0)
+        : juce::AudioIODevice (deviceName, "AoIP"),
+          sampleRate (rate > 0.0 ? rate : 48000.0),
+          bufferSize (juce::jmax (16, bufferSizeSamples)),
+          inputLatency (juce::jmax (0, inLatencySamples)),
+          outputLatency (juce::jmax (0, outLatencySamples))
+    {
+        for (int i = 0; i < numInputChannels; ++i)
+        {
+            inputChannelNames.add ("AoIP In " + juce::String (i + 1));
+            activeInputs.setBit (i);
+        }
+        for (int i = 0; i < numOutputChannels; ++i)
+        {
+            outputChannelNames.add ("AoIP Out " + juce::String (i + 1));
+            activeOutputs.setBit (i);
+        }
+    }
+
+    juce::StringArray getOutputChannelNames() override { return outputChannelNames; }
+    juce::StringArray getInputChannelNames() override { return inputChannelNames; }
+    juce::Array<double> getAvailableSampleRates() override { return { 48000.0, 96000.0 }; }
+    juce::Array<int> getAvailableBufferSizes() override { return { 64, 128, 256, 512, 1024 }; }
+    int getDefaultBufferSize() override { return bufferSize; }
+
+    juce::String open (const juce::BigInteger&, const juce::BigInteger&, double rate, int bufSize) override
+    {
+        if (rate > 0.0)
+            sampleRate = rate;
+        if (bufSize > 0)
+            bufferSize = bufSize;
+        openState = true;
+        return {};
+    }
+
+    void close() override { openState = false; playingState = false; }
+    bool isOpen() override { return openState; }
+    void start (juce::AudioIODeviceCallback*) override { playingState = true; }
+    void stop() override { playingState = false; }
+    bool isPlaying() override { return playingState; }
+    juce::String getLastError() override { return {}; }
+    int getCurrentBufferSizeSamples() override { return bufferSize; }
+    double getCurrentSampleRate() override { return sampleRate; }
+    int getCurrentBitDepth() override { return 24; }
+    juce::BigInteger getActiveOutputChannels() const override { return activeOutputs; }
+    juce::BigInteger getActiveInputChannels() const override { return activeInputs; }
+    int getOutputLatencyInSamples() override { return outputLatency; }
+    int getInputLatencyInSamples() override { return inputLatency; }
+
+private:
+    double sampleRate = 48000.0;
+    int bufferSize = 256;
+    juce::StringArray inputChannelNames;
+    juce::StringArray outputChannelNames;
+    juce::BigInteger activeInputs;
+    juce::BigInteger activeOutputs;
+    int inputLatency = 0;
+    int outputLatency = 0;
+    bool openState = true;
+    bool playingState = true;
+};
 } // namespace
 
 AudioEngine::AudioEngine (juce::PropertiesFile* settingsToUse)
@@ -84,6 +158,7 @@ AudioEngine::AudioEngine (juce::PropertiesFile* settingsToUse)
 
 AudioEngine::~AudioEngine()
 {
+    shuttingDown.store (true, std::memory_order_release);
     aliveFlag->store (false, std::memory_order_release);
     if (listenedDeviceType != nullptr && listenedDeviceType == deviceManager.getCurrentDeviceTypeObject())
         listenedDeviceType->removeListener (this);
@@ -719,7 +794,7 @@ void AudioEngine::saveSettings()
 }
 
 //==============================================================================
-// AoIP / AES67（Wave 2C）と Wave 2B-2 連携
+// AoIP / Dante / AES67（Wave 2C / Wave 3）と Wave 2B-2 連携
 
 bool AudioEngine::configureAoip (const AoipRoutingConfig& config, juce::String& errorOut)
 {
@@ -738,8 +813,38 @@ bool AudioEngine::configureAoip (const AoipRoutingConfig& config, juce::String& 
     if (normalized.rx.sampleRate <= 0)
         normalized.rx.sampleRate = 48000;
 
-    if (aoipTransport == nullptr)
+    if (normalized.mode == AoipMode::aes67Only || normalized.mode == AoipMode::nativeDanteWithAes67)
+    {
+        normalized.tx.sampleRate = 48000;
+        normalized.rx.sampleRate = 48000;
+    }
+
+    if (! usingCustomAoipTransport)
+    {
+        if (normalized.mode == AoipMode::aes67Only)
+        {
+            if (danteTransportPtr != nullptr || aoipTransport == nullptr)
+            {
+                danteTransportPtr = nullptr;
+                aoipTransport = std::make_unique<Aes67Transport>();
+            }
+        }
+        else
+        {
+            if (danteTransportPtr == nullptr)
+            {
+                auto dante = std::make_unique<DanteTransport>();
+                danteTransportPtr = dante.get();
+                aoipTransport = std::move (dante);
+            }
+        }
+    }
+    else if (aoipTransport == nullptr)
+    {
         aoipTransport = std::make_unique<Aes67Transport>();
+        danteTransportPtr = nullptr;
+        usingCustomAoipTransport = false;
+    }
 
     const auto lastTransportError = [this] () -> juce::String
     {
@@ -753,57 +858,271 @@ bool AudioEngine::configureAoip (const AoipRoutingConfig& config, juce::String& 
         return false;
     };
 
-    if (normalized.tx.enabled)
+    bool txActive = false;
+    bool rxActive = false;
+    int txChCount = normalized.tx.numChannels;
+    int rxChCount = normalized.rx.numChannels;
+    int masterSampleRate = normalized.tx.sampleRate;
+    int inLatencySamples = 0;
+    int outLatencySamples = 0;
+
+    if (! usingCustomAoipTransport && normalized.mode != AoipMode::aes67Only && danteTransportPtr != nullptr)
     {
-        if (! aoipTransport->startTx (normalized.tx))
+        DanteConfig danteCfg = normalized.dante;
+        danteCfg.sampleRate = (normalized.mode == AoipMode::nativeDanteWithAes67)
+                                  ? 48000
+                                  : (danteCfg.sampleRate == 96000 ? 96000 : 48000);
+        danteCfg.txChannels = juce::jlimit (1, maxAoipScratchChannels, danteCfg.txChannels);
+        danteCfg.rxChannels = juce::jlimit (1, maxAoipScratchChannels, danteCfg.rxChannels);
+        danteCfg.rxLatencyMs = juce::jlimit (1, 20, danteCfg.rxLatencyMs);
+        danteCfg.txLatencyMs = juce::jlimit (1, 20, danteCfg.txLatencyMs);
+        danteCfg.aes67InteropEnabled = (normalized.mode == AoipMode::nativeDanteWithAes67);
+        danteCfg.aes67Tx = normalized.tx;
+        danteCfg.aes67Rx = normalized.rx;
+        danteCfg.aes67SapDiscoveryEnabled = normalized.sapDiscoveryEnabled;
+
+        normalized.dante = danteCfg;
+        normalized.tx.numChannels = danteCfg.txChannels;
+        normalized.rx.numChannels = danteCfg.rxChannels;
+        normalized.tx.sampleRate = danteCfg.sampleRate;
+        normalized.rx.sampleRate = danteCfg.sampleRate;
+
+        if (! danteTransportPtr->startDante (danteCfg))
         {
-            const auto detail = lastTransportError();
-            return fail (detail.isNotEmpty() ? detail : juce::String (u8"AoIP TX を開始できませんでした"));
+            const auto detail = danteTransportPtr->getDanteStatus().lastError;
+            return fail (detail.isNotEmpty() ? detail : juce::String (u8"Dante を開始できませんでした"));
         }
+
+        txActive = true;
+        rxActive = true;
+        txChCount = danteCfg.txChannels;
+        rxChCount = danteCfg.rxChannels;
+        masterSampleRate = danteCfg.sampleRate;
+        inLatencySamples = (masterSampleRate * danteCfg.rxLatencyMs) / 1000;
+        outLatencySamples = (masterSampleRate * danteCfg.txLatencyMs) / 1000;
+    }
+    else
+    {
+        if (normalized.tx.enabled)
+        {
+            if (! aoipTransport->startTx (normalized.tx))
+            {
+                const auto detail = lastTransportError();
+                return fail (detail.isNotEmpty() ? detail : juce::String (u8"AoIP TX を開始できませんでした"));
+            }
+            txActive = true;
+        }
+
+        if (normalized.rx.enabled)
+        {
+            if (! aoipTransport->startRx (normalized.rx))
+            {
+                const auto detail = lastTransportError();
+                return fail (detail.isNotEmpty() ? detail : juce::String (u8"AoIP RX を開始できませんでした"));
+            }
+            rxActive = true;
+            inLatencySamples = (normalized.rx.sampleRate * juce::jmax (0, normalized.rx.jitterBufferMs)) / 1000;
+        }
+
+        if (normalized.sapDiscoveryEnabled)
+        {
+            const auto sapBind = normalized.rx.bindInterfaceIp.isNotEmpty() ? normalized.rx.bindInterfaceIp
+                                                                             : normalized.tx.bindInterfaceIp;
+            const auto sapAddress = normalized.tx.sapAddress.isNotEmpty() ? normalized.tx.sapAddress
+                                                                           : juce::String ("239.255.255.255");
+            const int sapPort = normalized.tx.sapPort > 0 ? normalized.tx.sapPort : 9875;
+
+            if (! aoipTransport->startSapDiscovery (sapBind, sapAddress, sapPort))
+            {
+                const auto detail = lastTransportError();
+                return fail (detail.isNotEmpty() ? detail : juce::String (u8"SAP 監視を開始できませんでした"));
+            }
+        }
+
+        masterSampleRate = txActive ? normalized.tx.sampleRate : normalized.rx.sampleRate;
     }
 
-    if (normalized.rx.enabled)
     {
-        if (! aoipTransport->startRx (normalized.rx))
-        {
-            const auto detail = lastTransportError();
-            return fail (detail.isNotEmpty() ? detail : juce::String (u8"AoIP RX を開始できませんでした"));
-        }
+        const std::lock_guard<std::mutex> lock (aoipConfigMutex);
+        aoipConfig = normalized;
     }
 
-    if (normalized.sapDiscoveryEnabled)
-    {
-        const auto sapBind = normalized.rx.bindInterfaceIp.isNotEmpty() ? normalized.rx.bindInterfaceIp
-                                                                         : normalized.tx.bindInterfaceIp;
-        const auto sapAddress = normalized.tx.sapAddress.isNotEmpty() ? normalized.tx.sapAddress
-                                                                       : juce::String ("239.255.255.255");
-        const int sapPort = normalized.tx.sapPort > 0 ? normalized.tx.sapPort : 9875;
-
-        if (! aoipTransport->startSapDiscovery (sapBind, sapAddress, sapPort))
-        {
-            const auto detail = lastTransportError();
-            return fail (detail.isNotEmpty() ? detail : juce::String (u8"SAP 監視を開始できませんでした"));
-        }
-    }
-
-    aoipConfig = normalized;
-    aoipTxChannels.store (normalized.tx.numChannels, std::memory_order_release);
-    aoipRxChannels.store (normalized.rx.numChannels, std::memory_order_release);
+    aoipTxChannels.store (txChCount, std::memory_order_release);
+    aoipRxChannels.store (rxChCount, std::memory_order_release);
     aoipLoopChannel.store (normalized.rx.loopChannelIndex, std::memory_order_release);
     aoipMeasChannel.store (normalized.rx.measChannelIndex, std::memory_order_release);
     aoipUseForRef.store (normalized.rx.useForRef, std::memory_order_release);
     aoipUseForMeas.store (normalized.rx.useForMeas, std::memory_order_release);
-    aoipTxActive.store (normalized.tx.enabled, std::memory_order_release);
-    aoipRxActive.store (normalized.rx.enabled, std::memory_order_release);
+    aoipMutePhysicalOutputs.store (normalized.mutePhysicalOutputs, std::memory_order_release);
+    aoipTxActive.store (txActive, std::memory_order_release);
+    aoipRxActive.store (rxActive, std::memory_order_release);
 
-    if (normalized.tx.enabled || normalized.rx.enabled || normalized.sapDiscoveryEnabled)
+    if (txActive || rxActive || normalized.sapDiscoveryEnabled)
         aoipActiveTransport.store (aoipTransport.get(), std::memory_order_release);
+
+    const bool startMaster = normalized.independentClockMaster
+                             && ! usingCustomAoipTransport
+                             && (txActive || rxActive);
+    if (startMaster)
+    {
+        deviceManager.removeAudioCallback (this);
+
+        aoipMasterSampleRate = masterSampleRate > 0 ? masterSampleRate : 48000;
+        aoipMasterBufferSize = defaultAoipMasterBufferSize;
+        aoipMasterInChannels = rxActive ? rxChCount : 0;
+        aoipMasterOutChannels = txActive ? txChCount : 0;
+
+        aoipMasterInBuffers.assign ((size_t) aoipMasterInChannels,
+                                    std::vector<float> ((size_t) aoipMasterBufferSize, 0.0f));
+        aoipMasterOutBuffers.assign ((size_t) aoipMasterOutChannels,
+                                     std::vector<float> ((size_t) aoipMasterBufferSize, 0.0f));
+        aoipMasterInPtrs.resize ((size_t) aoipMasterInChannels);
+        for (int c = 0; c < aoipMasterInChannels; ++c)
+            aoipMasterInPtrs[(size_t) c] = aoipMasterInBuffers[(size_t) c].data();
+        aoipMasterOutPtrs.resize ((size_t) aoipMasterOutChannels);
+        for (int c = 0; c < aoipMasterOutChannels; ++c)
+            aoipMasterOutPtrs[(size_t) c] = aoipMasterOutBuffers[(size_t) c].data();
+        aoipMasterOutInterleaved.assign ((size_t) aoipMasterBufferSize * (size_t) juce::jmax (1, aoipMasterOutChannels), 0.0f);
+
+        VirtualAoipDevice virtualAoipDevice (getAoipBackendName(),
+                                             (double) aoipMasterSampleRate,
+                                             aoipMasterBufferSize,
+                                             aoipMasterInChannels,
+                                             aoipMasterOutChannels,
+                                             inLatencySamples,
+                                             outLatencySamples);
+        audioDeviceAboutToStart (&virtualAoipDevice);
+
+        if (aoipMasterInChannels > 0)
+        {
+            if (normalized.rx.useForRef)
+                refChannel.store (juce::jlimit (0, aoipMasterInChannels - 1, normalized.rx.loopChannelIndex),
+                                  std::memory_order_release);
+            if (normalized.rx.useForMeas)
+                measChannel.store (juce::jlimit (0, aoipMasterInChannels - 1, normalized.rx.measChannelIndex),
+                                   std::memory_order_release);
+        }
+
+        aoipMasterStop.store (false, std::memory_order_release);
+        aoipMasterActive.store (true, std::memory_order_release);
+        aoipMasterThread = std::thread (&AudioEngine::aoipMasterThreadLoop, this);
+    }
 
     return true;
 }
 
+void AudioEngine::aoipMasterThreadLoop()
+{
+    net::setRealtimeAudioThreadPriority();
+    net::HighResTimerGuard timerGuard;
+
+    const int blockSize = juce::jmax (16, aoipMasterBufferSize);
+    const int sr = aoipMasterSampleRate > 0 ? aoipMasterSampleRate : 48000;
+    const auto srU32 = static_cast<std::uint32_t> (juce::jmax (8000, sr));
+    const auto blockNs = static_cast<std::int64_t> (std::llround (static_cast<double> (blockSize) * 1.0e9 / static_cast<double> (sr)));
+    const int inCh = aoipMasterInChannels;
+    const int outCh = aoipMasterOutChannels;
+    const PtpClock* ptp = (danteTransportPtr != nullptr) ? &danteTransportPtr->getPtpClock() : nullptr;
+
+    std::uint64_t nextSample = (ptp != nullptr)
+                                   ? (ptp->nowInSampleRate (srU32) + static_cast<std::uint64_t> (blockSize))
+                                   : 0;
+    auto nextWake = std::chrono::steady_clock::now() + std::chrono::nanoseconds (blockNs);
+
+    while (! aoipMasterStop.load (std::memory_order_acquire))
+    {
+        if (ptp != nullptr)
+        {
+            while (! aoipMasterStop.load (std::memory_order_acquire))
+            {
+                std::int64_t waitNs = ptp->systemNsUntilSample (nextSample, srU32);
+                if (waitNs < -blockNs * 4 || waitNs > blockNs * 4)
+                {
+                    nextSample = ptp->nowInSampleRate (srU32) + static_cast<std::uint64_t> (blockSize);
+                    waitNs = blockNs;
+                }
+                if (waitNs <= 0)
+                    break;
+                const auto chunkNs = std::min<std::int64_t> (waitNs, 5000000);
+                net::sleepPreciseUntil (std::chrono::steady_clock::now() + std::chrono::nanoseconds (chunkNs));
+            }
+            nextSample += static_cast<std::uint64_t> (blockSize);
+        }
+        else
+        {
+            while (! aoipMasterStop.load (std::memory_order_acquire))
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const auto remainingNs = std::chrono::duration_cast<std::chrono::nanoseconds> (nextWake - now).count();
+                if (remainingNs < -blockNs * 4)
+                {
+                    nextWake = now + std::chrono::nanoseconds (blockNs);
+                    break;
+                }
+                if (remainingNs <= 0)
+                    break;
+                const auto chunkNs = std::min<std::int64_t> (remainingNs, 5000000);
+                net::sleepPreciseUntil (now + std::chrono::nanoseconds (chunkNs));
+            }
+            nextWake += std::chrono::nanoseconds (blockNs);
+        }
+
+        if (aoipMasterStop.load (std::memory_order_acquire))
+            break;
+
+        for (int c = 0; c < inCh; ++c)
+            std::fill (aoipMasterInBuffers[(size_t) c].begin(), aoipMasterInBuffers[(size_t) c].end(), 0.0f);
+        for (int c = 0; c < outCh; ++c)
+            std::fill (aoipMasterOutBuffers[(size_t) c].begin(), aoipMasterOutBuffers[(size_t) c].end(), 0.0f);
+
+        auto* aoip = aoipActiveTransport.load (std::memory_order_acquire);
+        if (aoip != nullptr && inCh > 0 && aoipRxActive.load (std::memory_order_acquire))
+        {
+            const int rxCh = juce::jlimit (1, maxAoipScratchChannels, aoipRxChannels.load (std::memory_order_relaxed));
+            const int maxFrames = juce::jmin (blockSize, maxAoipFrames);
+            const int popped = aoip->popRxInterleaved (aoipRxScratch.data(), maxFrames);
+            const int copyCh = juce::jmin (inCh, rxCh);
+            for (int i = 0; i < popped; ++i)
+            {
+                const float* frame = aoipRxScratch.data() + (size_t) i * (size_t) rxCh;
+                for (int c = 0; c < copyCh; ++c)
+                    aoipMasterInBuffers[(size_t) c][(size_t) i] = frame[c];
+            }
+        }
+
+        audioDeviceIOCallbackWithContext (inCh > 0 ? aoipMasterInPtrs.data() : nullptr,
+                                          inCh,
+                                          outCh > 0 ? aoipMasterOutPtrs.data() : nullptr,
+                                          outCh,
+                                          blockSize,
+                                          {});
+
+        if (aoip != nullptr && outCh > 0 && aoipTxActive.load (std::memory_order_acquire))
+        {
+            const int txCh = juce::jlimit (1, maxAoipScratchChannels, aoipTxChannels.load (std::memory_order_relaxed));
+            const int copyCh = juce::jmin (outCh, txCh);
+            std::fill (aoipMasterOutInterleaved.begin(),
+                       aoipMasterOutInterleaved.begin() + (size_t) blockSize * (size_t) txCh,
+                       0.0f);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                float* frame = aoipMasterOutInterleaved.data() + (size_t) i * (size_t) txCh;
+                for (int c = 0; c < copyCh; ++c)
+                    frame[c] = aoipMasterOutBuffers[(size_t) c][(size_t) i];
+            }
+            aoip->pushTxInterleaved (aoipMasterOutInterleaved.data(), blockSize);
+        }
+    }
+}
+
 void AudioEngine::stopAoip()
 {
+    const bool wasMaster = aoipMasterActive.load (std::memory_order_acquire);
+    aoipMasterStop.store (true, std::memory_order_release);
+    if (aoipMasterThread.joinable())
+        aoipMasterThread.join();
+    aoipMasterActive.store (false, std::memory_order_release);
+
     aoipActiveTransport.store (nullptr, std::memory_order_release);
     aoipTxActive.store (false, std::memory_order_release);
     aoipRxActive.store (false, std::memory_order_release);
@@ -812,16 +1131,27 @@ void AudioEngine::stopAoip()
     aoipTxChannels.store (0, std::memory_order_release);
     aoipRxChannels.store (0, std::memory_order_release);
 
-    if (aoipTransport != nullptr)
+    if (wasMaster)
+        audioDeviceStopped();
+
+    if (danteTransportPtr != nullptr)
+    {
+        danteTransportPtr->stopDante();
+    }
+    else if (aoipTransport != nullptr)
     {
         aoipTransport->stopTx();
         aoipTransport->stopRx();
         aoipTransport->stopSapDiscovery();
     }
+
+    if (wasMaster && ! shuttingDown.load (std::memory_order_acquire))
+        deviceManager.addAudioCallback (this);
 }
 
 AudioEngine::AoipRoutingConfig AudioEngine::getAoipConfig() const
 {
+    const std::lock_guard<std::mutex> lock (aoipConfigMutex);
     return aoipConfig;
 }
 
@@ -851,21 +1181,42 @@ juce::String AudioEngine::getAoipBackendName() const
     return juce::String ("AES67 (built-in RTP/SAP)");
 }
 
+DanteStatus AudioEngine::getDanteStatus() const
+{
+    if (danteTransportPtr != nullptr)
+        return danteTransportPtr->getDanteStatus();
+    return {};
+}
+
+std::vector<net::NetworkInterfaceInfo> AudioEngine::getAvailableNetworkInterfaces() const
+{
+    return net::enumerateIpv4Interfaces();
+}
+
+bool AudioEngine::subscribeDanteRxChannel (int localCh, const juce::String& remoteHost, const juce::String& remoteCh)
+{
+    if (danteTransportPtr != nullptr)
+        return danteTransportPtr->subscribeRxChannel (localCh, remoteHost, remoteCh);
+    return false;
+}
+
+void AudioEngine::unsubscribeDanteRxChannel (int localCh)
+{
+    if (danteTransportPtr != nullptr)
+        danteTransportPtr->unsubscribeRxChannel (localCh);
+}
+
+void AudioEngine::refreshDanteDiscovery()
+{
+    if (danteTransportPtr != nullptr)
+        danteTransportPtr->refreshDiscovery();
+}
+
 void AudioEngine::setAoipTransportForTesting (std::unique_ptr<AoipTransport> customTransport)
 {
-    aoipActiveTransport.store (nullptr, std::memory_order_release);
-    aoipTxActive.store (false, std::memory_order_release);
-    aoipRxActive.store (false, std::memory_order_release);
-    aoipUseForRef.store (false, std::memory_order_release);
-    aoipUseForMeas.store (false, std::memory_order_release);
-
-    if (aoipTransport != nullptr)
-    {
-        aoipTransport->stopTx();
-        aoipTransport->stopRx();
-        aoipTransport->stopSapDiscovery();
-    }
-
+    stopAoip();
+    danteTransportPtr = nullptr;
+    usingCustomAoipTransport = (customTransport != nullptr);
     aoipTransport = std::move (customTransport);
 }
 
@@ -1142,10 +1493,11 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     const float* measIn = (measIndex >= 0 && measIndex < numInputChannels) ? inputChannelData[measIndex] : nullptr;
     const auto streamCount = juce::jmin (numSamples, (int) refStream.size());
 
-    // ---- AoIP (Wave 2C): ブロック先頭で状態を読み、RT 安全にスクラッチへ読み出す ----
+    // ---- AoIP (Wave 2C / Wave 3): ブロック先頭で状態を読み、RT 安全にスクラッチへ読み出す ----
+    const bool isAoipMaster = aoipMasterActive.load (std::memory_order_relaxed);
     auto* aoip = aoipActiveTransport.load (std::memory_order_acquire);
-    const bool aoipTxEnabled = aoip != nullptr && aoipTxActive.load (std::memory_order_acquire);
-    const bool aoipRxEnabled = aoip != nullptr && aoipRxActive.load (std::memory_order_acquire);
+    const bool aoipTxEnabled = ! isAoipMaster && aoip != nullptr && aoipTxActive.load (std::memory_order_acquire);
+    const bool aoipRxEnabled = ! isAoipMaster && aoip != nullptr && aoipRxActive.load (std::memory_order_acquire);
     const int aoipTxCh = aoipTxEnabled
         ? juce::jlimit (1, maxAoipScratchChannels, aoipTxChannels.load (std::memory_order_relaxed))
         : 0;
@@ -1156,6 +1508,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     const int aoipMeasCh = aoipMeasChannel.load (std::memory_order_relaxed);
     const bool aoipUseForRefNow = aoipUseForRef.load (std::memory_order_relaxed);
     const bool aoipUseForMeasNow = aoipUseForMeas.load (std::memory_order_relaxed);
+    const bool aoipMutePhys = aoipMutePhysicalOutputs.load (std::memory_order_relaxed);
     const int aoipTxFrames = aoipTxEnabled ? juce::jmin (numSamples, maxAoipFrames) : 0;
     int aoipRxFrames = 0;
 
@@ -1311,7 +1664,11 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         for (int ch = 0; ch < numOutputChannels && ch < 64; ++ch)
             if (auto* out = outputChannelData[ch])
             {
-                if ((routingMask & ((uint64_t) 1 << ch)) != 0)
+                if (! isAoipMaster && aoipTxEnabled && aoipMutePhys)
+                {
+                    out[i] = 0.0f;
+                }
+                else if ((routingMask & ((uint64_t) 1 << ch)) != 0)
                 {
                     const float chTrim = outputChannelTrimLinear[(size_t) ch].load (std::memory_order_relaxed);
                     const float chRaw = sample * chTrim;
@@ -1338,25 +1695,36 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 dst[c] = sample;
         }
 
-        // AoIP RX: 受信サンプルで Ref / Meas ストリームを上書きする
-        if (aoipRxEnabled && i < aoipRxFrames && i < streamCount)
+        // AoIP RX: 受信サンプルで Ref / Meas ストリームを上書きする（アンダーラン時は物理入力へ漏らさず 0）
+        if (aoipRxEnabled && i < streamCount)
         {
-            const auto* frame = aoipRxScratch.data() + (size_t) i * (size_t) aoipRxCh;
-
-            if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+            if (i < aoipRxFrames)
             {
-                const float value = frame[aoipLoopCh];
-                refStream[(size_t) i] = value;
-                aoipRefPeak = juce::jmax (aoipRefPeak, std::abs (value));
-                aoipRefSumSquares += (double) value * (double) value;
+                const auto* frame = aoipRxScratch.data() + (size_t) i * (size_t) aoipRxCh;
+
+                if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+                {
+                    const float value = frame[aoipLoopCh];
+                    refStream[(size_t) i] = value;
+                    aoipRefPeak = juce::jmax (aoipRefPeak, std::abs (value));
+                    aoipRefSumSquares += (double) value * (double) value;
+                }
+
+                if (aoipUseForMeasNow && aoipMeasCh >= 0 && aoipMeasCh < aoipRxCh)
+                {
+                    const float value = frame[aoipMeasCh];
+                    measStream[(size_t) i] = value;
+                    aoipMeasPeak = juce::jmax (aoipMeasPeak, std::abs (value));
+                    aoipMeasSumSquares += (double) value * (double) value;
+                }
             }
-
-            if (aoipUseForMeasNow && aoipMeasCh >= 0 && aoipMeasCh < aoipRxCh)
+            else
             {
-                const float value = frame[aoipMeasCh];
-                measStream[(size_t) i] = value;
-                aoipMeasPeak = juce::jmax (aoipMeasPeak, std::abs (value));
-                aoipMeasSumSquares += (double) value * (double) value;
+                if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
+                    refStream[(size_t) i] = 0.0f;
+
+                if (aoipUseForMeasNow && aoipMeasCh >= 0 && aoipMeasCh < aoipRxCh)
+                    measStream[(size_t) i] = 0.0f;
             }
         }
     }
@@ -1387,28 +1755,41 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         }
     }
 
-    // ---- AoIP (Wave 2C): TX リングへ push し、RX のメーターを更新する ----
-    if (aoip != nullptr)
+    // ---- AoIP (Wave 2C / Wave 3): TX リングへ push し、RX のメーター・健全性・クリップを更新する ----
+    if (! isAoipMaster && aoip != nullptr)
     {
         if (aoipTxEnabled && aoipTxCh > 0 && aoipTxFrames > 0)
             aoip->pushTxInterleaved (aoipTxScratch.data(), aoipTxFrames);
 
-        if (aoipRxEnabled && aoipRxFrames > 0)
+        if (aoipRxEnabled)
         {
             const auto frames = (double) juce::jmax (1, aoipRxFrames);
+            const float aoipBlockPeak = juce::jmax (aoipRefPeak, aoipMeasPeak);
+            if (aoipBlockPeak > diagInputPeak.load (std::memory_order_relaxed))
+                diagInputPeak.store (aoipBlockPeak, std::memory_order_relaxed);
 
             if (aoipUseForRefNow && aoipLoopCh >= 0 && aoipLoopCh < aoipRxCh)
             {
                 refMeter.peakLinear.store (aoipRefPeak, std::memory_order_relaxed);
-                refMeter.rmsLinear.store ((float) std::sqrt (aoipRefSumSquares / frames),
+                refMeter.rmsLinear.store (aoipRxFrames > 0 ? (float) std::sqrt (aoipRefSumSquares / frames) : 0.0f,
                                           std::memory_order_relaxed);
+                if (aoipRefPeak >= clipThresholdLinear)
+                {
+                    refMeter.clipEvents.fetch_add (1, std::memory_order_relaxed);
+                    refMeter.clip.store (true, std::memory_order_relaxed);
+                }
             }
 
             if (aoipUseForMeasNow && aoipMeasCh >= 0 && aoipMeasCh < aoipRxCh)
             {
                 measMeter.peakLinear.store (aoipMeasPeak, std::memory_order_relaxed);
-                measMeter.rmsLinear.store ((float) std::sqrt (aoipMeasSumSquares / frames),
+                measMeter.rmsLinear.store (aoipRxFrames > 0 ? (float) std::sqrt (aoipMeasSumSquares / frames) : 0.0f,
                                            std::memory_order_relaxed);
+                if (aoipMeasPeak >= clipThresholdLinear)
+                {
+                    measMeter.clipEvents.fetch_add (1, std::memory_order_relaxed);
+                    measMeter.clip.store (true, std::memory_order_relaxed);
+                }
             }
         }
     }

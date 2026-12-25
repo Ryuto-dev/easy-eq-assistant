@@ -299,7 +299,7 @@ MainComponent::MainComponent()
     };
     setupPage.getDevicePanel().onAoipRequested = [this]
     {
-        eeq::ui::AoipDialogContent::show (this, engine);
+        eeq::ui::AoipDialogContent::show (this, engine, appPropertiesStorage.properties.getUserSettings());
     };
 
     // RtaSplTab のコールバック結線
@@ -1727,7 +1727,7 @@ void MainComponent::menuItemSelected (int menuItemID, int)
     switch (menuItemID)
     {
         case 101:
-            eeq::ui::AoipDialogContent::show (this, engine);
+            eeq::ui::AoipDialogContent::show (this, engine, settings);
             break;
         case 102:
             eeq::ui::OutputRoutingDialogContent::show (this, engine, settings);

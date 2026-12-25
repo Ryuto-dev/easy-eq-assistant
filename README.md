@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml"><img src="https://github.com/Ryuto-dev/easy-eq-assistant/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="https://github.com/Ryuto-dev/easy-eq-assistant/wiki"><img src="https://img.shields.io/badge/Docs-Wiki-blue.svg" alt="Wiki"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPLv3-blue.svg" alt="License: AGPL v3"></a>
   <img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%2010%2F11-lightgrey" alt="macOS 12+ and Windows 10/11">
   <img src="https://img.shields.io/badge/C%2B%2B-20-blue" alt="C++20">
@@ -11,10 +12,10 @@
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs welcome"></a>
 </p>
 
-> **English Summary:** Easy EQ Assistant is an open-source dual-channel acoustic measurement and PA tuning desktop application built with C++20 and JUCE 8 (macOS 12+ Universal Binary & Windows). It provides real-time transfer function (H1 / coherence / phase / Multi-Time-Window), delay & impulse response analysis, RTA/SPL monitoring, PEQ proposal & existing-EQ compensation, reverb/STI analysis, live show mode, and PDF/PNG/HTML report export. Licensed under **GNU AGPLv3** (aligned with JUCE 8 open-source licensing).
+> **English Summary:** Easy EQ Assistant is an open-source dual-channel acoustic measurement and PA tuning desktop application built with C++20 and JUCE 8 (macOS 12+ Universal Binary & Windows). It provides real-time transfer function (H1 / coherence / phase / Multi-Time-Window), delay & impulse response analysis, RTA/SPL monitoring, PEQ proposal & existing-EQ compensation, reverb/STI analysis, live show mode, Native Dante (`teodly/inferno`-compatible, 48/96 kHz) & AES67 AoIP support with userspace PTPv1/v2 synchronization and independent AoIP master clock operation, and PDF/PNG/HTML report export. Licensed under **GNU AGPLv3** (aligned with JUCE 8 open-source licensing).
 
 PA・音響調整用のデュアルチャンネル伝達関数測定・チューニングソフト（C++20 + JUCE 8）です。
-詳細な仕様は [Easy EQ Assistant 仕様書.md](Easy%20EQ%20Assistant%20%E4%BB%95%E6%A7%98%E6%9B%B8.md)、開発経緯は [docs/PROGRESS.md](docs/PROGRESS.md) を参照してください。
+画面ごとの使い方・接続ガイドは [GitHub Wiki](https://github.com/Ryuto-dev/easy-eq-assistant/wiki)、詳細な仕様は [Easy EQ Assistant 仕様書.md](Easy%20EQ%20Assistant%20%E4%BB%95%E6%A7%98%E6%9B%B8.md)、開発経緯は [docs/PROGRESS.md](docs/PROGRESS.md) を参照してください。
 
 ---
 
@@ -27,6 +28,7 @@ PA・音響調整用のデュアルチャンネル伝達関数測定・チュー
 - **RTA / SPL・限界試験**: 1/3 oct RTA、A/C/Z 重み SPL メーター、GainFinder、ステップ/熱圧縮上限測定
 - **本番モード（Live Mode）**: SPL 履歴・ウォーターフォール表示・ログ記録
 - **ネイティブレポート出力**: ブラウザ不要の PDF / PNG / HTML レポート生成（A4 ライブプレビュー付き）
+- **Dante / AES67 ネットワークオーディオ（AoIP）**: ネイティブ Dante 互換（`teodly/inferno` 準拠、48 / 96 kHz、ARC/CMC/FlowsControl/ConMon/mDNS）、AES67 互換モード（48 kHz、PTPv2 + SAP/SDP）、ユーザースペース PTPv1/v2 スレーブ、独立 AoIP クロック駆動（ローカルオーディオ I/F 不要）、同一 PC 上の Dante Controller / DVS 共存（Alt ポート自動フォールバック）。Yamaha DM3 などの Dante 卓と IN/OUT 完結で接続可能（詳細は [Wiki: AoIP](https://github.com/Ryuto-dev/easy-eq-assistant/wiki/AoIP)）。
 
 ---
 
@@ -105,6 +107,7 @@ ctest --test-dir build --output-on-failure
   - マイク許可はデバイスオープン前に `AVAudioApplication`（macOS 14+）で要求します（`src/Core/MicPermission.mm`）。ロック画面中は TCC ダイアログを出せず約 1 秒で自動拒否される点に注意してください。
   - Apple フレームワーク（IOKit / AVFoundation 等）を include する際は **JUCE モジュールより必ず先に**読み込んでください（`MacTypes` の `Point` と `juce::Point` の衝突回避のため、`JuceHeader.h` は使わず `src/Core/JuceModules.h` を使用します）。
 - **ASIO 対応（Windows・任意）**: Steinberg の ASIO SDK を `libs/asio_sdk/` に展開すると自動で有効になります（Steinberg のライセンス規約によりリポジトリへはコミットしないでください）。未配置の場合は WASAPI で動作します。
+- **AoIP（Dante / AES67）ビルド・動作メモ**: `EEQ_ENABLE_INFERNO` は既定で `ON`（ネイティブ Dante + AES67 を標準搭載）。Windows では `ws2_32` / `iphlpapi` / `winmm` をリンクします。macOS では PTP の特権ポート（UDP 319/320）に非 root でバインドできない場合に自動でフリーラン動作へフォールバックし、ダイアログの診断パネルに案内を表示します。
 
 ---
 
@@ -121,3 +124,4 @@ Copyright (C) 2026 Ryuto Asanuma (Ryuto-dev)
 
 本プロジェクトは **GNU Affero General Public License v3.0 (AGPL-3.0)** のもとで公開されています（詳細は [LICENSE](LICENSE) を参照）。
 本ソフトウェアは [JUCE 8](https://juce.com/) のオープンソース版（AGPLv3）および GoogleTest 等を利用しています。
+ネイティブ Dante ワイヤープロトコル互換実装にあたり、[teodly/inferno](https://github.com/teodly/inferno)（GPL-3.0+/AGPL-3.0+）をプロトコル仕様の参照としています。
