@@ -103,47 +103,25 @@ void MultiSplWebDialogContent::resized()
     lowerArea.removeFromTop (4);
 
     auto row = lowerArea.removeFromTop (ctrlH);
-    {
-        portLabel.setText (juce::String (u8"ポート"), juce::dontSendNotification);
-        portLabel.setBounds (row.removeFromLeft (labelW));
-        styleLabel (portLabel, 12.0f, false);
-        addAndMakeVisible (portLabel);
-        portEdit.setBounds (row.removeFromLeft (100).reduced (0, 2));
-    }
+    portLabel.setBounds (row.removeFromLeft (labelW));
+    portEdit.setBounds (row.removeFromLeft (100).reduced (0, 2));
 
     row = lowerArea.removeFromTop (ctrlH + vGap);
-    {
-        bindLabel.setText (juce::String (u8"バインド"), juce::dontSendNotification);
-        bindLabel.setBounds (row.removeFromLeft (labelW));
-        styleLabel (bindLabel, 12.0f, false);
-        addAndMakeVisible (bindLabel);
-        bindAddrCombo.setBounds (row.removeFromLeft (160).reduced (0, 2));
-    }
+    bindLabel.setBounds (row.removeFromLeft (labelW));
+    bindAddrCombo.setBounds (row.removeFromLeft (160).reduced (0, 2));
 
     row = lowerArea.removeFromTop (ctrlH + vGap);
-    {
-        tokenLabel.setText (juce::String (u8"アクセストークン"), juce::dontSendNotification);
-        tokenLabel.setBounds (row.removeFromLeft (labelW));
-        styleLabel (tokenLabel, 12.0f, false);
-        addAndMakeVisible (tokenLabel);
-        tokenEdit.setBounds (row.removeFromLeft (260).reduced (0, 2));
-        regenerateTokenButton.setBounds (row.removeFromLeft (100 + gap).reduced (0, 2));
-    }
+    tokenLabel.setBounds (row.removeFromLeft (labelW));
+    tokenEdit.setBounds (row.removeFromLeft (260).reduced (0, 2));
+    regenerateTokenButton.setBounds (row.removeFromLeft (100 + gap).reduced (0, 2));
 
     row = lowerArea.removeFromTop (ctrlH + vGap);
-    {
-        startStopButton.setBounds (row.removeFromLeft (120).reduced (0, 2));
-    }
+    startStopButton.setBounds (row.removeFromLeft (120).reduced (0, 2));
 
     row = lowerArea.removeFromTop (ctrlH + vGap);
-    {
-        urlTitleLabel.setText (juce::String (u8"URL"), juce::dontSendNotification);
-        urlTitleLabel.setBounds (row.removeFromLeft (labelW));
-        styleLabel (urlTitleLabel, 12.0f, false);
-        addAndMakeVisible (urlTitleLabel);
-        urlLabel.setBounds (row.removeFromLeft (400).reduced (0, 2));
-        copyUrlButton.setBounds (row.removeFromLeft (100 + gap).reduced (0, 2));
-    }
+    urlTitleLabel.setBounds (row.removeFromLeft (labelW));
+    urlLabel.setBounds (row.removeFromLeft (400).reduced (0, 2));
+    copyUrlButton.setBounds (row.removeFromLeft (100 + gap).reduced (0, 2));
 }
 
 // ============================================================================
@@ -152,30 +130,30 @@ void MultiSplWebDialogContent::resized()
 
 void MultiSplWebDialogContent::buildUpperSection (juce::Component& parent)
 {
-    // ヘッダー行
-    auto headerArea = juce::Rectangle<int> (0, 0, 740, 28);
-    const float colWidths[8] = { 60.0f, 50.0f, 80.0f, 120.0f, 60.0f, 70.0f, 80.0f, 80.0f };
-    const char8_t* headers[8] = { u8"有効", u8"入力ch", u8"ラベル", u8"校正(dB)", u8"重み", u8"時定数", u8"警報(dB)", u8"状態" };
+    // ヘッダー行（設定ウィジェットの 7 列に対応。計測値は各行の 2 行目に
+    // 「Current / Leq1m / Leq15m / Peak＋OK/ALARM」としてラベル付きで表示する）
+    const float colWidths[7] = { 50.0f, 60.0f, 150.0f, 80.0f, 60.0f, 80.0f, 90.0f };
+    const char8_t* headers[7] = { u8"有効", u8"入力ch", u8"ラベル", u8"校正(dB)", u8"重み", u8"時定数", u8"警報(dB)" };
 
     headerContainer = std::make_unique<juce::Component>();
-    headerContainer->setBounds (headerArea);
+    headerContainer->setBounds (0, 0, 740, 28);
     headerLabels.clear();
     {
         auto r = headerContainer->getLocalBounds();
-        for (int c = 0; c < 8; ++c)
+        for (int c = 0; c < 7; ++c)
         {
             auto* l = headerLabels.add (new juce::Label());
             l->setText (juce::String (headers[c]), juce::dontSendNotification);
-            l->setBounds (r.removeFromLeft (juce::roundToInt (colWidths[c])));
+            l->setBounds (r.removeFromLeft (juce::roundToInt (colWidths[c])).reduced (2, 0));
             styleLabelWithColour (*l, theme::ColourId::textDim, 11.0f, true);
             headerContainer->addAndMakeVisible (l);
         }
     }
     parent.addAndMakeVisible (headerContainer.get());
 
-    // チャンネル行コンテナ（Viewport 内）
+    // チャンネル行コンテナ（Viewport 内。1 行 = 設定行＋計測値行の 2 段組 50px × 8 行）
     channelContainer = std::make_unique<juce::Component>();
-    channelContainer->setBounds (0, 30, 740, 8 * 34);
+    channelContainer->setSize (740, eeq::dsp::MultiChannelSplMonitor::maxChannels * 50);
 
     for (int i = 0; i < eeq::dsp::MultiChannelSplMonitor::maxChannels; ++i)
         buildChannelRow (*channelContainer, i);
@@ -186,7 +164,7 @@ void MultiSplWebDialogContent::buildUpperSection (juce::Component& parent)
     channelViewport = std::make_unique<juce::Viewport>();
     channelViewport->setViewedComponent (channelContainer.get(), false);
     channelViewport->setScrollBarsShown (true, false);
-    channelViewport->setBounds (0, 30, 740, 8 * 34);
+    channelViewport->setBounds (0, 28, 740, 318); // 初期値。resized() で再計算される
     parent.addAndMakeVisible (channelViewport.get());
 
     // ボタン
@@ -211,18 +189,18 @@ void MultiSplWebDialogContent::buildChannelRow (juce::Component& parent, int row
     ChannelRowWidgets* w = new ChannelRowWidgets();
     channelRows.add (w);
 
-    const int y = rowIndex * 34;
-    const int rowHeight = 30;
-    auto rowArea = juce::Rectangle<int> (0, y, 740, rowHeight);
+    const int y = rowIndex * 50;
+    auto rowArea = juce::Rectangle<int> (0, y, 740, 46);
 
-    const float colWidths[8] = { 60.0f, 50.0f, 80.0f, 120.0f, 60.0f, 70.0f, 80.0f, 80.0f };
-    auto r = rowArea;
+    // ---- 1 行目: 設定ウィジェット ----
+    const float colWidths[7] = { 50.0f, 60.0f, 150.0f, 80.0f, 60.0f, 80.0f, 90.0f };
+    auto settingsRow = rowArea.removeFromTop (26);
 
-    // 0: 有効トグル
+    // 0: 有効トグル（既定 ON。監視しない行だけ OFF にする）
     w->enabledToggle.setButtonText (juce::String());
+    w->enabledToggle.setToggleState (true, juce::dontSendNotification);
     styleToggle (w->enabledToggle);
-    w->enabledToggle.setBounds (r.removeFromLeft (juce::roundToInt (colWidths[0])).reduced (4, 4));
-    w->enabledToggle.onClick = [this, rowIndex] { updateChannelRow (rowIndex); };
+    w->enabledToggle.setBounds (settingsRow.removeFromLeft (juce::roundToInt (colWidths[0])).reduced (8, 4));
     parent.addAndMakeVisible (w->enabledToggle);
 
     // 1: 入力 ch (1..16)
@@ -230,19 +208,19 @@ void MultiSplWebDialogContent::buildChannelRow (juce::Component& parent, int row
         w->inputChCombo.addItem (juce::String (ch), ch); // ID は 1 以上
     w->inputChCombo.setSelectedItemIndex (rowIndex, juce::dontSendNotification);
     styleCombo (w->inputChCombo);
-    w->inputChCombo.setBounds (r.removeFromLeft (juce::roundToInt (colWidths[1])).reduced (2, 2));
+    w->inputChCombo.setBounds (settingsRow.removeFromLeft (juce::roundToInt (colWidths[1])).reduced (2, 2));
     parent.addAndMakeVisible (w->inputChCombo);
 
     // 2: ラベル
     w->labelEdit.setText (juce::String (u8"CH ") + juce::String (rowIndex + 1));
     styleTextEditor (w->labelEdit);
-    w->labelEdit.setBounds (r.removeFromLeft (juce::roundToInt (colWidths[2])).reduced (2, 2));
+    w->labelEdit.setBounds (settingsRow.removeFromLeft (juce::roundToInt (colWidths[2])).reduced (2, 2));
     parent.addAndMakeVisible (w->labelEdit);
 
     // 3: 校正オフセット dB
     w->offsetEdit.setText (juce::String (u8"0.0"));
     styleTextEditor (w->offsetEdit);
-    w->offsetEdit.setBounds (r.removeFromLeft (juce::roundToInt (colWidths[3])).reduced (2, 2));
+    w->offsetEdit.setBounds (settingsRow.removeFromLeft (juce::roundToInt (colWidths[3])).reduced (2, 2));
     parent.addAndMakeVisible (w->offsetEdit);
 
     // 4: 重み付け (A/C/Z)
@@ -251,7 +229,7 @@ void MultiSplWebDialogContent::buildChannelRow (juce::Component& parent, int row
     w->weightingCombo.addItem (juce::String (u8"Z"), 3);
     w->weightingCombo.setSelectedItemIndex (0, juce::dontSendNotification);
     styleCombo (w->weightingCombo);
-    w->weightingCombo.setBounds (r.removeFromLeft (juce::roundToInt (colWidths[4])).reduced (2, 2));
+    w->weightingCombo.setBounds (settingsRow.removeFromLeft (juce::roundToInt (colWidths[4])).reduced (2, 2));
     parent.addAndMakeVisible (w->weightingCombo);
 
     // 5: 時定数
@@ -259,45 +237,48 @@ void MultiSplWebDialogContent::buildChannelRow (juce::Component& parent, int row
     w->timeConstantCombo.addItem (juce::String (u8"Fast"), 2);
     w->timeConstantCombo.setSelectedItemIndex (0, juce::dontSendNotification);
     styleCombo (w->timeConstantCombo);
-    w->timeConstantCombo.setBounds (r.removeFromLeft (juce::roundToInt (colWidths[5])).reduced (2, 2));
+    w->timeConstantCombo.setBounds (settingsRow.removeFromLeft (juce::roundToInt (colWidths[5])).reduced (2, 2));
     parent.addAndMakeVisible (w->timeConstantCombo);
 
     // 6: 警報しきい値 dB
     w->alarmThresholdEdit.setText (juce::String (u8"100.0"));
     styleTextEditor (w->alarmThresholdEdit);
-    w->alarmThresholdEdit.setBounds (r.removeFromLeft (juce::roundToInt (colWidths[6])).reduced (2, 2));
+    w->alarmThresholdEdit.setBounds (settingsRow.removeFromLeft (juce::roundToInt (colWidths[6])).reduced (2, 2));
     parent.addAndMakeVisible (w->alarmThresholdEdit);
 
-    // 7: 状態（リアルタイムバー＋数値＋アラーム表示）
+    // ---- 2 行目: リアルタイムバー＋ Current / Leq1m / Leq15m / Peak ＋ OK/ALARM ----
+    auto valuesRow = rowArea.removeFromTop (20);
+
     w->levelBar = std::make_unique<juce::ProgressBar> (w->levelProgress);
     w->levelBar->setPercentageDisplay (false);
-    w->levelBar->setBounds (r.removeFromLeft (juce::roundToInt (colWidths[7])).reduced (2, 6));
+    w->levelBar->setBounds (valuesRow.removeFromLeft (150).reduced (0, 4));
     parent.addAndMakeVisible (w->levelBar.get());
 
-    // 数値ラベル（ツールチップやオーバーレイで表示するため、一旦非表示にして後で更新）
-    w->currentLabel.setText (juce::String (u8"-"), juce::dontSendNotification);
-    styleLabel (w->currentLabel, 9.0f, true);
-    w->leq1mLabel.setText (juce::String (u8"-"), juce::dontSendNotification);
-    styleLabel (w->leq1mLabel, 9.0f, true);
-    w->leq15mLabel.setText (juce::String (u8"-"), juce::dontSendNotification);
-    styleLabel (w->leq15mLabel, 9.0f, true);
-    w->peakLabel.setText (juce::String (u8"-"), juce::dontSendNotification);
-    styleLabel (w->peakLabel, 9.0f, true);
+    styleLabel (w->currentLabel, 12.0f, true);
+    w->currentLabel.setBounds (valuesRow.removeFromLeft (110));
+    parent.addAndMakeVisible (w->currentLabel);
+
+    styleLabel (w->leq1mLabel, 12.0f, true);
+    w->leq1mLabel.setBounds (valuesRow.removeFromLeft (110));
+    parent.addAndMakeVisible (w->leq1mLabel);
+
+    styleLabel (w->leq15mLabel, 12.0f, true);
+    w->leq15mLabel.setBounds (valuesRow.removeFromLeft (110));
+    parent.addAndMakeVisible (w->leq15mLabel);
+
+    styleLabel (w->peakLabel, 12.0f, true);
+    w->peakLabel.setBounds (valuesRow.removeFromLeft (100));
+    parent.addAndMakeVisible (w->peakLabel);
+
+    styleLabelWithColour (w->alarmLabel, theme::ColourId::ok, 12.0f, true);
+    w->alarmLabel.setBounds (valuesRow.reduced (2, 0));
+    parent.addAndMakeVisible (w->alarmLabel);
+
+    w->currentLabel.setText (juce::String (u8"Cur: -"), juce::dontSendNotification);
+    w->leq1mLabel.setText (juce::String (u8"Leq1m: -"), juce::dontSendNotification);
+    w->leq15mLabel.setText (juce::String (u8"Leq15m: -"), juce::dontSendNotification);
+    w->peakLabel.setText (juce::String (u8"Peak: -"), juce::dontSendNotification);
     w->alarmLabel.setText (juce::String (u8"OK"), juce::dontSendNotification);
-    styleLabelWithColour (w->alarmLabel, theme::ColourId::ok, 9.0f, true);
-
-    // コンテナの高さを調整
-    if (y + rowHeight > parent.getHeight())
-        parent.setSize (parent.getWidth(), y + rowHeight + 10);
-}
-
-void MultiSplWebDialogContent::updateChannelRow (int rowIndex)
-{
-    if (rowIndex < 0 || rowIndex >= channelRows.size())
-        return;
-
-    // monitor.configure() は Apply ボタンで呼ばれるため、ここでは即時反映しない
-    // （必要なら各ウィジェットの値を読んで即時適用することも可能）
 }
 
 void MultiSplWebDialogContent::buildLowerSection (juce::Component& parent)
@@ -306,6 +287,23 @@ void MultiSplWebDialogContent::buildLowerSection (juce::Component& parent)
     securityLabel.setText (juce::String (u8"既定 OFF・GET 専用・認証トークン必須（読み取り専用）"), juce::dontSendNotification);
     styleLabelWithColour (securityLabel, theme::ColourId::warn, 12.0f, false);
     parent.addAndMakeVisible (securityLabel);
+
+    // 入力欄の見出しラベル（スタイルはここで一度だけ適用し、resized() は位置だけを設定する）
+    portLabel.setText (juce::String (u8"ポート"), juce::dontSendNotification);
+    styleLabel (portLabel, 12.0f, false);
+    parent.addAndMakeVisible (portLabel);
+
+    bindLabel.setText (juce::String (u8"バインド"), juce::dontSendNotification);
+    styleLabel (bindLabel, 12.0f, false);
+    parent.addAndMakeVisible (bindLabel);
+
+    tokenLabel.setText (juce::String (u8"アクセストークン"), juce::dontSendNotification);
+    styleLabel (tokenLabel, 12.0f, false);
+    parent.addAndMakeVisible (tokenLabel);
+
+    urlTitleLabel.setText (juce::String (u8"URL"), juce::dontSendNotification);
+    styleLabel (urlTitleLabel, 12.0f, false);
+    parent.addAndMakeVisible (urlTitleLabel);
 
     // ポート入力
     portEdit.setText (juce::String (currentPort));
@@ -470,24 +468,20 @@ void MultiSplWebDialogContent::onApplySettings()
     }
 
     monitor.configure (engine.getCurrentSampleRate(), configs);
+    appliedConfigs = std::move (configs);
 }
 
 void MultiSplWebDialogContent::onResetAll()
 {
-    // UI を初期値に戻し、monitor.configure() で履歴・警報ラッチを含めて再初期化する
-    for (int i = 0; i < channelRows.size(); ++i)
+    // monitor.resetAll() 相当: 最後に「設定適用」した設定で monitor を再構成し、
+    // SPL 積算・履歴・警報ラッチをすべて初期化する（UI の未適用の編集内容は保持する）。
+    if (appliedConfigs.empty())
     {
-        auto& w = *channelRows[i];
-        w.enabledToggle.setToggleState (true, juce::dontSendNotification);
-        w.inputChCombo.setSelectedItemIndex (i, juce::dontSendNotification);
-        w.labelEdit.setText (juce::String (u8"CH ") + juce::String (i + 1));
-        w.offsetEdit.setText (juce::String (u8"0.0"));
-        w.weightingCombo.setSelectedItemIndex (0, juce::dontSendNotification);
-        w.timeConstantCombo.setSelectedItemIndex (0, juce::dontSendNotification);
-        w.alarmThresholdEdit.setText (juce::String (u8"100.0"));
+        onApplySettings(); // まだ適用が無い場合は現在の UI 値で構成する
+        return;
     }
 
-    onApplySettings();
+    monitor.configure (engine.getCurrentSampleRate(), appliedConfigs);
 }
 
 void MultiSplWebDialogContent::onExportPdf()

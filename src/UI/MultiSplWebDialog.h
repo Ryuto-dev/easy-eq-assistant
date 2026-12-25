@@ -4,9 +4,11 @@
 #include "Buttons.h"
 
 #include "Core/JuceModules.h"
+#include "DSP/MultiChannelSplMonitor.h"
 
 #include <atomic>
 #include <memory>
+#include <vector>
 
 namespace eeq::audio { class AudioEngine; }
 namespace eeq::dsp  { class MultiChannelSplMonitor; }
@@ -41,7 +43,6 @@ private:
     void buildUpperSection (juce::Component& parent);
     void buildLowerSection (juce::Component& parent);
     void buildChannelRow (juce::Component& parent, int rowIndex);
-    void updateChannelRow (int rowIndex);
 
     // ==== タイマー（10 Hz）====
     void timerCallback() override;
@@ -117,6 +118,9 @@ private:
     juce::String currentToken;
     int currentPort = 18765;
     juce::String currentBindAddr = "127.0.0.1";
+
+    // 最後に「設定適用」したチャンネル設定（リセット時に monitor をこの状態へ戻す）
+    std::vector<eeq::dsp::MultiSplChannelConfig> appliedConfigs;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MultiSplWebDialogContent)
 };
