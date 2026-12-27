@@ -192,6 +192,12 @@ private:
     bool hasPrevSync_ = false;
     std::int64_t prevMasterTxNs_ = 0;
     std::int64_t prevLocalSyncRecvNs_ = 0;
+    bool hasAnchor_ = false;
+    // False until the anchor seeded by a step/reacquisition has produced at least one plausible
+    // frequency observation (filters out anchors contaminated by a delayed bootstrap Sync).
+    bool anchorValidated_ = false;
+    std::int64_t anchorMasterTxNs_ = 0;
+    std::int64_t anchorLocalRecvNs_ = 0;
     std::int64_t lastSyncLocalRecvNs_ = 0;
     std::int64_t lastSyncMasterTxNs_ = 0;
     std::int64_t lastSyncPredictedPtpNs_ = 0;

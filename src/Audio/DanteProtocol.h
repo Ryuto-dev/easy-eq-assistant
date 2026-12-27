@@ -41,6 +41,10 @@ inline constexpr std::uint16_t kDbcp1Version = 0x1102;
 inline constexpr std::uint16_t kCodeOk = 1;
 inline constexpr std::uint16_t kCodeMore = 0x8112;
 inline constexpr std::uint16_t kArcOpcode2320ResponseCode = 0x30;
+inline constexpr std::uint16_t kFlowErrNotFound = 0x0103;
+inline constexpr std::uint16_t kFlowErrSampleRateMismatch = 0x0301;
+inline constexpr std::uint16_t kFlowErrInvalidRequest = 0x0302;
+inline constexpr std::uint16_t kFlowErrTooManyTxFlows = 0x0315;
 
 inline constexpr std::uint16_t kFppMin = 2;
 inline constexpr std::uint16_t kFppMax = 256;
