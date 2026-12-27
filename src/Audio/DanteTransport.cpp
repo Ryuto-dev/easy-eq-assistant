@@ -761,8 +761,10 @@ int DanteTransport::pushTxInterleaved (const float* interleavedSamples, int numF
         }
     }
 
-    txWritePos_.store (writePos + static_cast<std::uint64_t> (numFrames), std::memory_order_release);
+    // Publish the block-size metadata BEFORE the release store of txWritePos_ so a TX reader that
+    // acquires the new write position observes the block size that produced it.
     txLastBlockFrames_.store (static_cast<std::uint32_t> (numFrames), std::memory_order_relaxed);
+    txWritePos_.store (writePos + static_cast<std::uint64_t> (numFrames), std::memory_order_release);
 
     for (int ch = 0; ch < numCh; ++ch)
     {
@@ -1920,7 +1922,10 @@ void DanteTransport::handleFlowsControlPacket (const std::uint8_t* data,
                 {
                     auto& f = txFlows_[static_cast<std::size_t> (existingSlot)];
                     if (f.fpp != freq.fpp)
+                    {
                         f.nextTxTsSamples = 0;
+                        ++f.scheduleGeneration;
+                    }
                     f.rxHostname = freq.rxHostname;
                     f.rxFlowName = freq.rxFlowName;
                     f.fpp = freq.fpp;
@@ -2679,6 +2684,7 @@ void DanteTransport::txMediaThreadLoop()
             std::uint64_t nextTxTs = 0;
             bool prebuffered = false;
             bool hasSentAudio = false;
+            std::uint32_t scheduleGen = 0;
             std::vector<std::optional<std::uint16_t>> chIndices;
 
             {
@@ -2700,6 +2706,7 @@ void DanteTransport::txMediaThreadLoop()
                 nextTxTs = f.nextTxTsSamples;
                 prebuffered = f.prebuffered;
                 hasSentAudio = f.hasSentAudio;
+                scheduleGen = f.scheduleGeneration;
                 chIndices = f.localChannelIndices;
             }
 
@@ -2751,20 +2758,28 @@ void DanteTransport::txMediaThreadLoop()
 
             const int numFlowCh = static_cast<int> (chIndices.size());
             const int numTxCh = txChannelCount_.load (std::memory_order_relaxed);
-            const std::uint64_t producerBlock = static_cast<std::uint64_t> (
-                std::min<std::uint32_t> (txLastBlockFrames_.load (std::memory_order_relaxed), 4096u));
-            // Prebuffer at least max(8 ms, 4*fpp, producerBlock + 4*fpp) so audio-callback bursts never underrun
-            const std::uint64_t minPrebuf = std::max<std::uint64_t> ({
-                static_cast<std::uint64_t> (fpp) * 4u,
-                static_cast<std::uint64_t> (sampleRate_ / 125),
-                producerBlock + static_cast<std::uint64_t> (fpp) * 4u
-            });
-            const std::uint64_t maxRingLag = std::max<std::uint64_t> (minPrebuf * 4u, 2048u);
 
             int sentThisTick = 0;
             while (static_cast<std::int64_t> (nowSamples - nextTxTs) >= 0 && sentThisTick < 8)
             {
                 const std::uint64_t writePos = txWritePos_.load (std::memory_order_acquire);
+                // Read the block size AFTER acquiring the matching write position (pushTxInterleaved
+                // publishes it before its release store), so the prebuffer reflects the observed write.
+                const std::uint64_t producerBlock = static_cast<std::uint64_t> (
+                    std::min<std::uint32_t> (txLastBlockFrames_.load (std::memory_order_relaxed), 4096u));
+                // Prebuffer at least max(8 ms, 8*fpp, producerBlock + jitter margin) so audio-callback
+                // bursts and OS scheduling jitter (macOS CI, loaded systems) never underrun. The jitter
+                // margin is at least 10 ms worth of samples (or 4*fpp, whichever is larger).
+                const std::uint64_t jitterMargin = std::max<std::uint64_t> (
+                    static_cast<std::uint64_t> (fpp) * 4u,
+                    static_cast<std::uint64_t> (sampleRate_ / 100));
+                const std::uint64_t minPrebuf = std::max<std::uint64_t> ({
+                    static_cast<std::uint64_t> (fpp) * 8u,
+                    static_cast<std::uint64_t> (sampleRate_ / 125),
+                    producerBlock + jitterMargin
+                });
+                const std::uint64_t maxRingLag = std::max<std::uint64_t> (minPrebuf * 4u, 2048u);
+
                 if (writePos < readPos)
                 {
                     readPos = writePos;
@@ -2861,10 +2876,14 @@ void DanteTransport::txMediaThreadLoop()
                 auto& f = txFlows_[static_cast<std::size_t> (slot)];
                 if (f.active && f.sock == sock)
                 {
+                    // Read progress is still valid even if the flow configuration changed mid-flight.
                     f.nextReadPos = readPos;
-                    f.nextTxTsSamples = nextTxTs;
                     f.prebuffered = prebuffered;
                     f.hasSentAudio = hasSentAudio;
+                    // Do not overwrite a schedule reset (nextTxTsSamples = 0, new FPP alignment) made
+                    // by an accepted 0x0100 update while this iteration was in flight.
+                    if (f.scheduleGeneration == scheduleGen)
+                        f.nextTxTsSamples = nextTxTs;
                     if (pollKa)
                     {
                         f.lastKeepalivePollMs = nowMs;

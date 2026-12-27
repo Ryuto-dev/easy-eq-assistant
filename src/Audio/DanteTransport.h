@@ -171,6 +171,10 @@ private:
         std::int64_t lastKeepalivePollMs = 0;
         std::uint64_t nextReadPos = 0;
         std::uint64_t nextTxTsSamples = 0;
+        // Bumped whenever a configuration update resets nextTxTsSamples (e.g. an accepted FPP
+        // change on an existing destination). The TX thread snapshots this and skips the
+        // timestamp write-back if an in-flight iteration predates the reset.
+        std::uint32_t scheduleGeneration = 0;
         bool prebuffered = false;
         bool hasSentAudio = false;
         std::int64_t nextSendTimeNs = 0;

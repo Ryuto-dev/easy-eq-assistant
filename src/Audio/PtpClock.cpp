@@ -447,6 +447,7 @@ bool PtpClock::start (const juce::String& bindInterfaceIp,
         prevMasterTxNs_ = 0;
         prevLocalSyncRecvNs_ = 0;
         hasAnchor_ = false;
+        anchorValidated_ = false;
         anchorMasterTxNs_ = 0;
         anchorLocalRecvNs_ = 0;
         lastSyncLocalRecvNs_ = 0;
@@ -690,6 +691,7 @@ void PtpClock::updateServoLocked (std::int64_t masterTxNs,
         nextOv.freqScale = 0.0;
         hasPrevSync_ = false;
         hasAnchor_ = true;
+        anchorValidated_ = false;
         anchorMasterTxNs_ = masterTxNs;
         anchorLocalRecvNs_ = localSyncRecvNs;
     }
@@ -698,45 +700,69 @@ void PtpClock::updateServoLocked (std::int64_t masterTxNs,
         const auto dtLocal = localSyncRecvNs - prevLocalSyncRecvNs_;
         const bool isOutlierSpike = (syncCount_ >= 8) && (std::abs (offsetNs) > 2'000'000LL);
 
-        if (hasAnchor_)
+        if (! hasAnchor_)
+        {
+            hasAnchor_ = true;
+            anchorValidated_ = false;
+            anchorMasterTxNs_ = masterTxNs;
+            anchorLocalRecvNs_ = localSyncRecvNs;
+        }
+        else
         {
             const auto anchorDtLocal = localSyncRecvNs - anchorLocalRecvNs_;
             if (anchorDtLocal > kMinFreqEstDtNs)
             {
                 const auto anchorDtMaster = masterTxNs - anchorMasterTxNs_;
-                const double longTermFreq = std::clamp (
-                    static_cast<double> (anchorDtMaster - anchorDtLocal) / static_cast<double> (anchorDtLocal),
-                    -kMaxRawDrift, kMaxRawDrift);
-                const double effDt = static_cast<double> (std::max<std::int64_t> (dtLocal, 125'000'000LL));
-                const double phaseRateErr = std::clamp (static_cast<double> (offsetNs) / effDt,
-                                                        -50.0e-6, 50.0e-6);
+                const double rawLongTermFreq = static_cast<double> (anchorDtMaster - anchorDtLocal)
+                                             / static_cast<double> (anchorDtLocal);
 
-                double alpha = (syncCount_ < 16) ? kServoKp : 0.06;
-                double ki = (syncCount_ < 16) ? kServoKi : 0.015;
-                if (isOutlierSpike)
+                // A step/reacquisition anchor is seeded from a single Sync receive timestamp.
+                // If that Sync was delayed in the OS/network stack, the anchor stays offset and every
+                // later frequency estimate retains delay/interval bias. Validate the anchor on its
+                // first interval: a receive-delay spike looks like a frequency error far outside the
+                // servo range, in which case discard the suspect anchor and restart from this Sync.
+                if (! anchorValidated_)
                 {
-                    alpha *= 0.25;
-                    ki *= 0.25;
+                    if (std::abs (rawLongTermFreq) > kMaxFreqScale)
+                    {
+                        anchorMasterTxNs_ = masterTxNs;
+                        anchorLocalRecvNs_ = localSyncRecvNs;
+                        anchorValidated_ = false;
+                    }
+                    else
+                    {
+                        anchorValidated_ = true;
+                    }
                 }
 
-                const double freqErr = longTermFreq - currentOv.freqScale;
-                nextOv.freqScale = std::clamp (currentOv.freqScale + alpha * freqErr + ki * phaseRateErr,
-                                               -kMaxFreqScale, kMaxFreqScale);
-
-                // Keep a 30..60s sliding baseline so crystal temperature drift is tracked smoothly
-                constexpr std::int64_t kMaxAnchorWindowNs = 60'000'000'000LL;
-                if (anchorDtLocal > kMaxAnchorWindowNs && ! isOutlierSpike)
+                if (anchorValidated_)
                 {
-                    anchorLocalRecvNs_ += anchorDtLocal / 2;
-                    anchorMasterTxNs_ += anchorDtMaster / 2;
+                    const double longTermFreq = std::clamp (rawLongTermFreq, -kMaxRawDrift, kMaxRawDrift);
+                    const double effDt = static_cast<double> (std::max<std::int64_t> (dtLocal, 125'000'000LL));
+                    const double phaseRateErr = std::clamp (static_cast<double> (offsetNs) / effDt,
+                                                            -50.0e-6, 50.0e-6);
+
+                    double alpha = (syncCount_ < 16) ? kServoKp : 0.06;
+                    double ki = (syncCount_ < 16) ? kServoKi : 0.015;
+                    if (isOutlierSpike)
+                    {
+                        alpha *= 0.25;
+                        ki *= 0.25;
+                    }
+
+                    const double freqErr = longTermFreq - currentOv.freqScale;
+                    nextOv.freqScale = std::clamp (currentOv.freqScale + alpha * freqErr + ki * phaseRateErr,
+                                                   -kMaxFreqScale, kMaxFreqScale);
+
+                    // Keep a 30..60s sliding baseline so crystal temperature drift is tracked smoothly
+                    constexpr std::int64_t kMaxAnchorWindowNs = 60'000'000'000LL;
+                    if (anchorDtLocal > kMaxAnchorWindowNs && ! isOutlierSpike)
+                    {
+                        anchorLocalRecvNs_ += anchorDtLocal / 2;
+                        anchorMasterTxNs_ += anchorDtMaster / 2;
+                    }
                 }
             }
-        }
-        else
-        {
-            hasAnchor_ = true;
-            anchorMasterTxNs_ = masterTxNs;
-            anchorLocalRecvNs_ = localSyncRecvNs;
         }
 
         const double pullGain = (syncCount_ < 8) ? kPhasePullGain : (isOutlierSpike ? 0.02 : 0.08);
