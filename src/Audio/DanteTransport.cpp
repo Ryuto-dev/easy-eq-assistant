@@ -19,7 +19,8 @@ namespace
 {
 
 constexpr std::int64_t kKeepaliveIntervalMs = 250;
-constexpr std::int64_t kTxFlowTimeoutMs = 4000;
+constexpr std::int64_t kKeepalivePollIntervalMs = 30;
+constexpr std::int64_t kTxFlowTimeoutMs = 6000;
 constexpr std::int64_t kRxFlowWatchdogMs = 6000;
 constexpr std::int64_t kConMonIntervalMs = 1000;
 constexpr std::int64_t kResolveRetryMs = 1000;
@@ -233,6 +234,7 @@ bool DanteTransport::bindControlPorts (const DanteConfig& config, const juce::St
         identity_.cmcPort = actual[1];
         identity_.flowsControlPort = actual[2];
         identity_.infoRequestPort = actual[3];
+        net::setMulticastTtlLoopIf (infoReqSock_, 1, true, bindIp);
         return true;
     };
 
@@ -246,13 +248,16 @@ bool DanteTransport::bindControlPorts (const DanteConfig& config, const juce::St
                            false);
     }
 
+    // Bind unicast control ports exclusively (allowReuse=false) so co-located Dante Controller /
+    // DVS / ConMon services never share and steal packets on 4440/8800/4455/8700; if any standard
+    // port is occupied, cleanly fall back to kAltPortBase (14440..14443) and advertise via mDNS.
     if (! config.useAltPorts)
     {
         if (tryBindSet (dante::kArcPort,
                         dante::kCmcPort,
                         dante::kFlowsControlPort,
                         dante::kInfoRequestPort,
-                        true))
+                        false))
         {
             return true;
         }
@@ -263,7 +268,7 @@ bool DanteTransport::bindControlPorts (const DanteConfig& config, const juce::St
                     static_cast<std::uint16_t> (dante::kAltPortBase + 1),
                     static_cast<std::uint16_t> (dante::kAltPortBase + 2),
                     static_cast<std::uint16_t> (dante::kAltPortBase + 3),
-                    true))
+                    false))
     {
         return true;
     }
@@ -434,6 +439,7 @@ bool DanteTransport::startDante (const DanteConfig& config)
 
     // Reset rings, peaks, stats, and channel descriptors
     txWritePos_.store (0, std::memory_order_release);
+    txLastBlockFrames_.store (0, std::memory_order_relaxed);
     for (int ch = 0; ch < kMaxChannels; ++ch)
     {
         (*txRing_)[static_cast<std::size_t> (ch)].fill (0.0f);
@@ -502,7 +508,7 @@ bool DanteTransport::startDante (const DanteConfig& config)
         mdnsCfg.sampleRate = identity_.sampleRate;
         mdnsCfg.bitsPerSample = identity_.bitsPerSample;
         mdnsCfg.pcmType = identity_.pcmType;
-        mdnsCfg.latencyNs = identity_.rxLatencyNs;
+        mdnsCfg.latencyNs = identity_.txLatencyNs;
         mdnsCfg.fppMin = dante::kFppMin;
         mdnsCfg.fppMaxAdvertised = dante::kFppMaxAdvertised;
         mdnsCfg.maxChannelsInFlow = dante::kMaxChannelsInFlow;
@@ -756,6 +762,7 @@ int DanteTransport::pushTxInterleaved (const float* interleavedSamples, int numF
     }
 
     txWritePos_.store (writePos + static_cast<std::uint64_t> (numFrames), std::memory_order_release);
+    txLastBlockFrames_.store (static_cast<std::uint32_t> (numFrames), std::memory_order_relaxed);
 
     for (int ch = 0; ch < numCh; ++ch)
     {
@@ -1277,9 +1284,12 @@ bool DanteTransport::sendFlowControlRpc (const std::string& dstIp,
 
 void DanteTransport::sendMcastConMon (const std::vector<std::uint8_t>& pkt, const char* ip, std::uint16_t port)
 {
-    if (! config_.enableConMon || conMonTxSock_ == net::kInvalidSocket || pkt.empty())
+    if (! config_.enableConMon || pkt.empty())
         return;
-    net::sendTo (conMonTxSock_, pkt.data(), pkt.size(), juce::String (ip), port);
+    const net::SocketHandle txSock = (infoReqSock_ != net::kInvalidSocket) ? infoReqSock_ : conMonTxSock_;
+    if (txSock == net::kInvalidSocket)
+        return;
+    net::sendTo (txSock, pkt.data(), pkt.size(), juce::String (ip), port);
 }
 
 void DanteTransport::sendConMonStartupPackets()
@@ -1853,7 +1863,7 @@ void DanteTransport::handleFlowsControlPacket (const std::uint8_t* data,
     if (! dante::parseReqRespPacket (data, len, req))
         return;
 
-    std::uint16_t respCode = 0xffff;
+    std::uint16_t respCode = dante::kFlowErrInvalidRequest;
     std::vector<std::uint8_t> respPayload;
 
     if (req.opcode1 == 0x0100)
@@ -1864,6 +1874,10 @@ void DanteTransport::handleFlowsControlPacket (const std::uint8_t* data,
             const std::lock_guard<std::mutex> lock (stateMutex_);
             const bool validSr = (freq.sampleRate == identity_.sampleRate);
             const bool validFpp = (freq.fpp >= dante::kFppMin && freq.fpp <= dante::kFppMax);
+            const int reqBytesPerSample = (freq.bitsPerSample == 16u) ? 2
+                                        : (freq.bitsPerSample == 32u) ? 4
+                                        : (freq.bitsPerSample == 24u) ? 3
+                                        : 0;
             const bool validChCount = (! freq.txChannelIndices.empty()
                                        && freq.txChannelIndices.size() <= dante::kMaxChannelsInFlow);
             bool validChIds = true;
@@ -1876,54 +1890,105 @@ void DanteTransport::handleFlowsControlPacket (const std::uint8_t* data,
                 }
             }
 
-            if (validSr && validFpp && validChCount && validChIds && freq.rxPort > 0)
+            if (! validSr)
             {
-                int slot = -1;
+                respCode = dante::kFlowErrSampleRateMismatch;
+            }
+            else if (! validFpp || reqBytesPerSample == 0 || ! validChCount || ! validChIds || freq.rxPort == 0)
+            {
+                respCode = dante::kFlowErrInvalidRequest;
+            }
+            else
+            {
+                const std::uint32_t reqDstIpNet = bytesToIpv4Net (freq.rxIp);
+
+                // Match inferno flows_tx::add_flow: if a unicast flow to the exact same dstIp:dstPort
+                // already exists, update its channels/metadata and return the existing handle rather
+                // than spawning a duplicate competing stream.
+                int existingSlot = -1;
                 for (int i = 0; i < kMaxFlows; ++i)
                 {
-                    if (! txFlows_[static_cast<std::size_t> (i)].active)
+                    const auto& f = txFlows_[static_cast<std::size_t> (i)];
+                    if (f.active && ! f.isMulticast && f.dstIpNetOrder == reqDstIpNet && f.dstPort == freq.rxPort)
                     {
-                        slot = i;
+                        existingSlot = i;
                         break;
                     }
                 }
 
-                if (slot >= 0)
+                if (existingSlot >= 0)
                 {
-                    const net::SocketHandle s = net::createUdpSocket();
-                    if (s != net::kInvalidSocket)
-                    {
-                        net::setNonBlocking (s);
-                        if (net::bindUdp (s, boundIp_, 0))
-                        {
-                            net::setDscpTos (s, 46);
-                            const std::uint16_t cookie = (flowCookieCounter_ == 0) ? (flowCookieCounter_ = 1) : flowCookieCounter_++;
-                            auto& f = txFlows_[static_cast<std::size_t> (slot)];
-                            f = TxFlowRuntime {};
-                            f.active = true;
-                            f.isMulticast = false;
-                            f.needsKeepalives = true;
-                            f.flowId = static_cast<std::uint16_t> (slot + 1);
-                            f.cookie = cookie;
-                            f.rxHostname = freq.rxHostname;
-                            f.rxFlowName = freq.rxFlowName;
-                            f.dstIp = freq.rxIp;
-                            f.dstIpNetOrder = bytesToIpv4Net (freq.rxIp);
-                            f.dstPort = freq.rxPort;
-                            f.fpp = freq.fpp;
-                            f.latencyNs = identity_.txLatencyNs;
-                            f.localChannelIndices = freq.txChannelIndices;
-                            f.sock = s;
-                            f.lastKeepaliveMs = steadyNowMs();
-                            f.nextReadPos = txWritePos_.load (std::memory_order_acquire);
+                    auto& f = txFlows_[static_cast<std::size_t> (existingSlot)];
+                    if (f.fpp != freq.fpp)
+                        f.nextTxTsSamples = 0;
+                    f.rxHostname = freq.rxHostname;
+                    f.rxFlowName = freq.rxFlowName;
+                    f.fpp = freq.fpp;
+                    f.bytesPerSample = reqBytesPerSample;
+                    f.localChannelIndices = freq.txChannelIndices;
+                    f.lastKeepaliveMs = steadyNowMs();
 
-                            const auto handle = encodeFlowHandle (static_cast<std::uint32_t> (slot), cookie);
-                            respPayload.assign (handle.begin(), handle.end());
-                            respCode = dante::kCodeOk;
-                        }
-                        else
+                    const auto handle = encodeFlowHandle (static_cast<std::uint32_t> (existingSlot), f.cookie);
+                    respPayload.assign (handle.begin(), handle.end());
+                    respCode = dante::kCodeOk;
+                }
+                else
+                {
+                    int slot = -1;
+                    for (int i = 0; i < kMaxFlows; ++i)
+                    {
+                        if (! txFlows_[static_cast<std::size_t> (i)].active)
                         {
-                            net::closeSocket (s);
+                            slot = i;
+                            break;
+                        }
+                    }
+
+                    if (slot < 0)
+                    {
+                        respCode = dante::kFlowErrTooManyTxFlows;
+                    }
+                    else
+                    {
+                        const net::SocketHandle s = net::createUdpSocket();
+                        if (s != net::kInvalidSocket)
+                        {
+                            net::setNonBlocking (s);
+                            if (net::bindUdp (s, boundIp_, 0))
+                            {
+                                net::setDscpTos (s, 46);
+                                const std::uint16_t cookie = (flowCookieCounter_ == 0) ? (flowCookieCounter_ = 1) : flowCookieCounter_++;
+                                const std::int64_t nowMs = steadyNowMs();
+                                auto& f = txFlows_[static_cast<std::size_t> (slot)];
+                                f = TxFlowRuntime {};
+                                f.active = true;
+                                f.isMulticast = false;
+                                f.needsKeepalives = true;
+                                f.flowId = static_cast<std::uint16_t> (slot + 1);
+                                f.cookie = cookie;
+                                f.rxHostname = freq.rxHostname;
+                                f.rxFlowName = freq.rxFlowName;
+                                f.dstIp = freq.rxIp;
+                                f.dstIpNetOrder = reqDstIpNet;
+                                f.dstPort = freq.rxPort;
+                                f.fpp = freq.fpp;
+                                f.bytesPerSample = reqBytesPerSample;
+                                f.latencyNs = identity_.txLatencyNs;
+                                f.localChannelIndices = freq.txChannelIndices;
+                                f.sock = s;
+                                f.lastKeepaliveMs = nowMs;
+                                f.lastKeepalivePollMs = nowMs;
+                                f.nextReadPos = txWritePos_.load (std::memory_order_acquire);
+                                f.prebuffered = false;
+
+                                const auto handle = encodeFlowHandle (static_cast<std::uint32_t> (slot), cookie);
+                                respPayload.assign (handle.begin(), handle.end());
+                                respCode = dante::kCodeOk;
+                            }
+                            else
+                            {
+                                net::closeSocket (s);
+                            }
                         }
                     }
                 }
@@ -1932,6 +1997,7 @@ void DanteTransport::handleFlowsControlPacket (const std::uint8_t* data,
     }
     else if (req.opcode1 == 0x0101)
     {
+        respCode = dante::kFlowErrNotFound;
         dante::FlowHandle handle {};
         if (dante::parseFlowStop0101 (req.content, req.contentLen, handle))
         {
@@ -1955,6 +2021,7 @@ void DanteTransport::handleFlowsControlPacket (const std::uint8_t* data,
     }
     else if (req.opcode1 == 0x0102)
     {
+        respCode = dante::kFlowErrNotFound;
         dante::FlowHandle handle {};
         std::vector<std::optional<std::uint16_t>> indices;
         if (dante::parseFlowUpdate0102 (req.content, req.contentLen, handle, indices))
@@ -1997,6 +2064,7 @@ void DanteTransport::handleInfoRequestPacket (const std::uint8_t* data,
                                               const juce::String& srcIp,
                                               std::uint16_t srcPort)
 {
+    juce::ignoreUnused (srcIp, srcPort);
     if (len < dante::kMcastHeaderSize)
         return;
 
@@ -2025,8 +2093,11 @@ void DanteTransport::handleInfoRequestPacket (const std::uint8_t* data,
         case 0x0021:
         {
             const PtpStatus ptp = ptpClock_.getStatus();
-            sendMcastConMon (dante::buildClockStatsPacket (seq, idCopy, ptp.freqOffsetPpb, ptp.masterClockId, ptp.locked),
-                             dante::kDeviceInfoMulticastIp, dante::kDeviceInfoPort);
+            if (ptp.locked)
+            {
+                sendMcastConMon (dante::buildClockStatsPacket (seq, idCopy, ptp.freqOffsetPpb, ptp.masterClockId, true),
+                                 dante::kDeviceInfoMulticastIp, dante::kDeviceInfoPort);
+            }
             break;
         }
 
@@ -2037,9 +2108,12 @@ void DanteTransport::handleInfoRequestPacket (const std::uint8_t* data,
 
         case 0x0077:
         {
-            static constexpr std::array<std::uint8_t, 8> kAckOp { 0x07, 0x2a, 0x00, 0x76, 0, 0, 0, 0 };
-            const auto reply = dante::buildMcastPacket (0xffff, seq, idCopy, kAckOp, nullptr, 0);
-            net::sendTo (infoReqSock_, reply.data(), reply.size(), srcIp, srcPort);
+            // Match inferno info_mcast_server.rs response to opcode 0x0077
+            static constexpr std::array<std::uint8_t, 8> kAckOp { 0x07, 0x2a, 0x00, 0x78, 0, 0, 0, 0 };
+            static constexpr std::array<std::uint8_t, 8> kAckPayload { 0, 0, 0, 3, 0, 0, 0, 0 };
+            sendMcastConMon (dante::buildMcastPacket (0xffff, seq, idCopy, kAckOp,
+                                                      kAckPayload.data(), kAckPayload.size()),
+                             dante::kDeviceInfoMulticastIp, dante::kDeviceInfoPort);
             break;
         }
 
@@ -2569,8 +2643,12 @@ void DanteTransport::txMediaThreadLoop()
     std::vector<float> interleaved;
     std::vector<std::uint8_t> pktBuf;
     interleaved.reserve (dante::kFppMax * kMaxChannels);
-    pktBuf.reserve (dante::kAudioHeaderSize + dante::kFppMax * kMaxChannels * kAudioBytesPerSample);
+    pktBuf.reserve (dante::kAudioHeaderSize + dante::kFppMax * kMaxChannels * 4);
     std::array<std::uint8_t, 64> kaBuf {};
+
+    const auto srU32 = static_cast<std::uint32_t> (sampleRate_);
+    const std::int64_t offsetSamples = (dante::kTxClockOffsetNs * static_cast<std::int64_t> (sampleRate_))
+                                       / 1'000'000'000LL;
 
     while (! stopRequested_.load (std::memory_order_acquire))
     {
@@ -2583,9 +2661,8 @@ void DanteTransport::txMediaThreadLoop()
         for (const auto s : toClose)
             net::closeSocket (s);
 
-        const std::int64_t nowNs = steadyNowNs();
-        const std::int64_t nowMs = nowNs / 1'000'000;
-        std::int64_t earliestNextNs = nowNs + 5'000'000; // 5 ms max idle sleep
+        const std::int64_t nowMs = steadyNowMs();
+        std::int64_t minWaitNs = 5'000'000; // 5 ms max idle sleep
         bool anyActive = false;
 
         for (int slot = 0; slot < kMaxFlows; ++slot)
@@ -2594,163 +2671,208 @@ void DanteTransport::txMediaThreadLoop()
             std::uint32_t dstIpNet = 0;
             std::uint16_t dstPort = 0;
             std::uint16_t fpp = 0;
+            int bps = kAudioBytesPerSample;
             bool needsKa = false;
+            bool pollKa = false;
+            std::int64_t lastKaMs = 0;
             std::uint64_t readPos = 0;
             std::uint64_t nextTxTs = 0;
+            bool prebuffered = false;
             bool hasSentAudio = false;
             std::vector<std::optional<std::uint16_t>> chIndices;
-            std::int64_t nextSendNs = 0;
 
             {
                 const std::lock_guard<std::mutex> lock (stateMutex_);
-                auto& f = txFlows_[static_cast<std::size_t> (slot)];
+                const auto& f = txFlows_[static_cast<std::size_t> (slot)];
                 if (! f.active || f.sock == net::kInvalidSocket)
                     continue;
 
                 anyActive = true;
                 sock = f.sock;
-                needsKa = f.needsKeepalives;
-
-                // Drain incoming keepalives on TX flow socket
-                bool kaReceived = false;
-                while (net::recvFrom (sock, kaBuf.data(), kaBuf.size()) > 0)
-                    kaReceived = true;
-                if (kaReceived)
-                    f.lastKeepaliveMs = nowMs;
-
-                if (needsKa && (nowMs - f.lastKeepaliveMs) > kTxFlowTimeoutMs)
-                {
-                    net::closeSocket (f.sock);
-                    f = TxFlowRuntime {};
-                    continue;
-                }
-
-                if (f.nextSendTimeNs == 0)
-                    f.nextSendTimeNs = nowNs;
-
-                nextSendNs = f.nextSendTimeNs;
-                if (nowNs < nextSendNs)
-                {
-                    if (nextSendNs < earliestNextNs)
-                        earliestNextNs = nextSendNs;
-                    continue;
-                }
-
                 dstIpNet = f.dstIpNetOrder;
                 dstPort = f.dstPort;
                 fpp = f.fpp;
+                bps = (f.bytesPerSample == 2 || f.bytesPerSample == 4) ? f.bytesPerSample : 3;
+                needsKa = f.needsKeepalives;
+                lastKaMs = f.lastKeepaliveMs;
+                pollKa = needsKa && ((nowMs - f.lastKeepalivePollMs) >= kKeepalivePollIntervalMs);
                 readPos = f.nextReadPos;
                 nextTxTs = f.nextTxTsSamples;
+                prebuffered = f.prebuffered;
                 hasSentAudio = f.hasSentAudio;
                 chIndices = f.localChannelIndices;
+            }
+
+            // Poll incoming keepalives outside stateMutex_ (sockets are only closed by this thread)
+            bool kaReceived = false;
+            if (pollKa)
+            {
+                while (net::recvFrom (sock, kaBuf.data(), kaBuf.size()) > 0)
+                    kaReceived = true;
+                if (kaReceived)
+                    lastKaMs = nowMs;
+            }
+
+            if (needsKa && (nowMs - lastKaMs) > kTxFlowTimeoutMs)
+            {
+                const std::lock_guard<std::mutex> lock (stateMutex_);
+                auto& f = txFlows_[static_cast<std::size_t> (slot)];
+                if (f.active && f.sock == sock)
+                {
+                    // Re-check in case a 0x0100/0x0102 refreshed keepalive concurrently
+                    if ((nowMs - f.lastKeepaliveMs) > kTxFlowTimeoutMs)
+                    {
+                        retiredTxSockets_.push_back (f.sock);
+                        f = TxFlowRuntime {};
+                        continue;
+                    }
+                }
             }
 
             if (fpp == 0 || chIndices.empty())
                 continue;
 
+            std::uint64_t nowSamples = ptpClock_.nowInSampleRate (srU32);
+            const std::int64_t maxLagSamples = std::max<std::int64_t> (
+                static_cast<std::int64_t> (txLatencySamples_),
+                static_cast<std::int64_t> (fpp) * 8);
+            const std::int64_t maxFutureSamples = static_cast<std::int64_t> (sampleRate_ / 4);
+
+            // Match inferno flows_tx::bootstrap_next_ts: align packet schedule to fpp boundary
+            // and re-anchor immediately if severely stalled or if PTP stepped.
+            bool stateDirty = pollKa;
+            const std::int64_t initialLag = static_cast<std::int64_t> (nowSamples - nextTxTs);
+            if (nextTxTs == 0 || initialLag > maxLagSamples || initialLag < -maxFutureSamples)
+            {
+                const std::uint64_t rem = nowSamples % static_cast<std::uint64_t> (fpp);
+                nextTxTs = (rem == 0) ? nowSamples : (nowSamples + (static_cast<std::uint64_t> (fpp) - rem));
+                stateDirty = true;
+            }
+
             const int numFlowCh = static_cast<int> (chIndices.size());
             const int numTxCh = txChannelCount_.load (std::memory_order_relaxed);
-            const std::uint64_t writePos = txWritePos_.load (std::memory_order_acquire);
+            const std::uint64_t producerBlock = static_cast<std::uint64_t> (
+                std::min<std::uint32_t> (txLastBlockFrames_.load (std::memory_order_relaxed), 4096u));
+            // Prebuffer at least max(8 ms, 4*fpp, producerBlock + 4*fpp) so audio-callback bursts never underrun
+            const std::uint64_t minPrebuf = std::max<std::uint64_t> ({
+                static_cast<std::uint64_t> (fpp) * 4u,
+                static_cast<std::uint64_t> (sampleRate_ / 125),
+                producerBlock + static_cast<std::uint64_t> (fpp) * 4u
+            });
+            const std::uint64_t maxRingLag = std::max<std::uint64_t> (minPrebuf * 4u, 2048u);
 
-            // Prevent unbounded lag if flow fell behind
-            if (writePos > readPos && (writePos - readPos) > (kRingCapacity / 2))
-                readPos = (writePos > fpp) ? (writePos - fpp) : 0;
-
-            const bool haveFrames = (writePos >= readPos + fpp);
-            interleaved.assign (static_cast<std::size_t> (fpp) * static_cast<std::size_t> (numFlowCh), 0.0f);
-
-            if (haveFrames)
+            int sentThisTick = 0;
+            while (static_cast<std::int64_t> (nowSamples - nextTxTs) >= 0 && sentThisTick < 8)
             {
-                for (std::uint16_t frame = 0; frame < fpp; ++frame)
+                const std::uint64_t writePos = txWritePos_.load (std::memory_order_acquire);
+                if (writePos < readPos)
                 {
-                    const std::size_t ringSlot = static_cast<std::size_t> (
-                        (readPos + frame) & (kRingCapacity - 1));
-                    for (int c = 0; c < numFlowCh; ++c)
+                    readPos = writePos;
+                    prebuffered = false;
+                }
+
+                const std::uint64_t avail = writePos - readPos;
+                if (! prebuffered)
+                {
+                    if (avail >= minPrebuf)
                     {
-                        const auto localCh = chIndices[static_cast<std::size_t> (c)];
-                        if (localCh.has_value() && *localCh < static_cast<std::uint16_t> (numTxCh))
-                        {
-                            interleaved[static_cast<std::size_t> (frame) * static_cast<std::size_t> (numFlowCh)
-                                        + static_cast<std::size_t> (c)] = (*txRing_)[*localCh][ringSlot];
-                        }
+                        if (avail > maxRingLag)
+                            readPos = writePos - minPrebuf;
+                        prebuffered = true;
                     }
                 }
-
-                // Re-verify producer didn't overwrite while reading
-                const std::uint64_t writePosAfter = txWritePos_.load (std::memory_order_acquire);
-                if (writePosAfter - readPos > (kRingCapacity - fpp))
+                else if (avail > maxRingLag)
                 {
-                    std::fill (interleaved.begin(), interleaved.end(), 0.0f);
-                    readPos = writePosAfter;
+                    readPos = writePos - minPrebuf;
                 }
-                else
+
+                const bool haveFrames = prebuffered && (writePos >= readPos + fpp);
+                interleaved.assign (static_cast<std::size_t> (fpp) * static_cast<std::size_t> (numFlowCh), 0.0f);
+
+                if (haveFrames)
                 {
-                    readPos += fpp;
-                    hasSentAudio = true;
+                    for (std::uint16_t frame = 0; frame < fpp; ++frame)
+                    {
+                        const std::size_t ringSlot = static_cast<std::size_t> (
+                            (readPos + frame) & (kRingCapacity - 1));
+                        for (int c = 0; c < numFlowCh; ++c)
+                        {
+                            const auto localCh = chIndices[static_cast<std::size_t> (c)];
+                            if (localCh.has_value() && *localCh < static_cast<std::uint16_t> (numTxCh))
+                            {
+                                interleaved[static_cast<std::size_t> (frame) * static_cast<std::size_t> (numFlowCh)
+                                            + static_cast<std::size_t> (c)] = (*txRing_)[*localCh][ringSlot];
+                            }
+                        }
+                    }
+
+                    // Re-verify producer didn't overwrite while reading
+                    const std::uint64_t writePosAfter = txWritePos_.load (std::memory_order_acquire);
+                    if (writePosAfter - readPos > (kRingCapacity - fpp))
+                    {
+                        std::fill (interleaved.begin(), interleaved.end(), 0.0f);
+                        readPos = writePosAfter;
+                        prebuffered = false;
+                    }
+                    else
+                    {
+                        readPos += fpp;
+                        hasSentAudio = true;
+                    }
                 }
-            }
-            else if (hasSentAudio)
-            {
-                txUnderruns_.fetch_add (1, std::memory_order_relaxed);
-            }
+                else if (prebuffered)
+                {
+                    // Re-enter prebuffer mode after an underrun so we don't oscillate on the 0-sample edge
+                    prebuffered = false;
+                    if (hasSentAudio)
+                        txUnderruns_.fetch_add (1, std::memory_order_relaxed);
+                }
 
-            const auto srU32 = static_cast<std::uint32_t> (sampleRate_);
-            const std::uint64_t ptpSamples = ptpClock_.nowInSampleRate (srU32);
-            const std::int64_t offsetSamples = (dante::kTxClockOffsetNs * static_cast<std::int64_t> (sampleRate_))
-                                               / 1'000'000'000LL;
-            const std::uint64_t targetTs = static_cast<std::uint64_t> (
-                static_cast<std::int64_t> (ptpSamples) + offsetSamples);
+                const std::uint64_t pktTs = static_cast<std::uint64_t> (
+                    static_cast<std::int64_t> (nextTxTs) + offsetSamples);
 
-            // Dante receivers reconstruct sample alignment from the 9-byte packet timestamp.
-            // Keep packet timestamps strictly monotonic (+fpp per packet), only re-anchoring
-            // on flow start or large (>250 ms) PTP clock steps.
-            std::uint64_t pktTs = nextTxTs;
-            const std::int64_t maxDriftSamples = static_cast<std::int64_t> (sampleRate_ / 4);
-            if (pktTs == 0 || std::llabs (static_cast<std::int64_t> (targetTs - pktTs)) > maxDriftSamples)
-                pktTs = targetTs;
-            const std::uint64_t updatedTxTs = pktTs + fpp;
+                dante::encodeDanteAudioPacket (pktTs,
+                                               srU32,
+                                               bps,
+                                               numFlowCh,
+                                               static_cast<int> (fpp),
+                                               interleaved.data(),
+                                               pktBuf);
 
-            dante::encodeDanteAudioPacket (pktTs,
-                                           srU32,
-                                           kAudioBytesPerSample,
-                                           numFlowCh,
-                                           static_cast<int> (fpp),
-                                           interleaved.data(),
-                                           pktBuf);
+                if (! pktBuf.empty())
+                {
+                    net::sendToRaw (sock, pktBuf.data(), pktBuf.size(), dstIpNet, dstPort);
+                    txPacketsSent_.fetch_add (1, std::memory_order_relaxed);
+                }
 
-            if (! pktBuf.empty())
-            {
-                net::sendToRaw (sock, pktBuf.data(), pktBuf.size(), dstIpNet, dstPort);
-                txPacketsSent_.fetch_add (1, std::memory_order_relaxed);
+                nextTxTs += fpp;
+                stateDirty = true;
+                ++sentThisTick;
+                nowSamples = ptpClock_.nowInSampleRate (srU32);
             }
 
-            const std::uint64_t nextSendSample = static_cast<std::uint64_t> (
-                static_cast<std::int64_t> (updatedTxTs) - offsetSamples);
-            const std::int64_t waitToNextNs = ptpClock_.systemNsUntilSample (nextSendSample, srU32);
-            const std::int64_t periodNs = (static_cast<std::int64_t> (fpp) * 1'000'000'000LL)
-                                          / static_cast<std::int64_t> (sampleRate_);
-            const std::int64_t postSendNowNs = steadyNowNs();
-            std::int64_t nextTargetNs = postSendNowNs + std::clamp<std::int64_t> (waitToNextNs, 0, periodNs * 4);
-            if (waitToNextNs < -periodNs * 16)
-            {
-                // Severe scheduling stall (>16 packets behind): re-anchor smoothly on next packet
-                nextTargetNs = postSendNowNs + periodNs;
-            }
+            const std::int64_t waitToNextNs = ptpClock_.systemNsUntilSample (nextTxTs, srU32);
+            if (waitToNextNs < minWaitNs)
+                minWaitNs = waitToNextNs;
 
+            if (stateDirty)
             {
                 const std::lock_guard<std::mutex> lock (stateMutex_);
                 auto& f = txFlows_[static_cast<std::size_t> (slot)];
                 if (f.active && f.sock == sock)
                 {
                     f.nextReadPos = readPos;
-                    f.nextTxTsSamples = updatedTxTs;
+                    f.nextTxTsSamples = nextTxTs;
+                    f.prebuffered = prebuffered;
                     f.hasSentAudio = hasSentAudio;
-                    f.nextSendTimeNs = nextTargetNs;
+                    if (pollKa)
+                    {
+                        f.lastKeepalivePollMs = nowMs;
+                        if (kaReceived)
+                            f.lastKeepaliveMs = nowMs;
+                    }
                 }
             }
-
-            if (nextTargetNs < earliestNextNs)
-                earliestNextNs = nextTargetNs;
         }
 
         if (! anyActive)
@@ -2759,10 +2881,10 @@ void DanteTransport::txMediaThreadLoop()
             continue;
         }
 
-        const std::int64_t waitNs = earliestNextNs - steadyNowNs();
-        if (waitNs > 0)
+        if (minWaitNs > 0)
         {
-            net::sleepPreciseUntil (std::chrono::steady_clock::now() + std::chrono::nanoseconds (waitNs));
+            const std::int64_t sleepNs = std::min<std::int64_t> (minWaitNs, 5'000'000);
+            net::sleepPreciseUntil (std::chrono::steady_clock::now() + std::chrono::nanoseconds (sleepNs));
         }
     }
 }

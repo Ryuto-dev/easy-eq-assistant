@@ -124,7 +124,7 @@ std::vector<std::uint8_t> buildSyntheticPtpV1Sync (const std::array<std::uint8_t
     writeBe16 (pkt.data() + 28, 1u);
     writeBe16 (pkt.data() + 30, seqId);
     pkt[32] = 0x00u; // control = Sync
-    writeBe16 (pkt.data() + 34, twoStep ? 0x0200u : 0x0000u);
+    writeBe16 (pkt.data() + 34, twoStep ? 0x0008u : 0x0000u); // PTP_ASSIST (IEEE 1588-2002 bit 3)
 
     const auto sec = static_cast<std::uint32_t> (originNs / 1'000'000'000LL);
     const auto ns = static_cast<std::uint32_t> (originNs % 1'000'000'000LL);
@@ -1507,4 +1507,250 @@ TEST (AoipTests, DanteTxTimestampsAdvanceStrictlyByFpp)
     ASSERT_GE (timestamps.size(), 20u);
     for (std::size_t i = 1; i < timestamps.size(); ++i)
         EXPECT_EQ (timestamps[i] - timestamps[i - 1], kFpp) << "packet index " << i;
+}
+
+TEST (AoipTests, PtpV1TwoStepAssistFlagDelayRespAndJitterImmunity)
+{
+    // Verify IEEE 1588-2002 PTP_ASSIST (0x0008) two-step Sync with zero originTimestamp
+    // is ignored in favor of Follow_Up, and 0x0200 (PTPv2 flag) is NOT treated as PTPv1 twoStep.
+    const std::array<std::uint8_t, 6> uuid { 0x00, 0x1D, 0xC1, 0xAB, 0xCD, 0xEF };
+    auto syncTwoStep = buildSyntheticPtpV1Sync (uuid, 42u, true, 0);
+    eeq::audio::PtpSyncInfo syncInfo {};
+    ASSERT_TRUE (eeq::audio::PtpClock::parsePtpV1Sync (syncTwoStep.data(), syncTwoStep.size(), syncInfo));
+    EXPECT_TRUE (syncInfo.twoStep);
+    EXPECT_EQ (syncInfo.originTimestampNs, 0);
+
+    // Verify IEEE 1588-2002 Delay_Resp (60B) offsets: UUID@50, port@56, reqSeqId@58
+    std::vector<std::uint8_t> dr (60, 0u);
+    writeBe16 (dr.data() + 0, 1u);
+    writeBe16 (dr.data() + 2, 1u);
+    std::memcpy (dr.data() + 4, "_DFLT", 5);
+    dr[20] = 0x02u;
+    dr[32] = 0x03u; // Delay_Resp
+    writeBe16 (dr.data() + 30, 999u); // Delay_Resp's own seqId (NOT requesting seqId)
+    writeBe32 (dr.data() + 40, 1700000123u);
+    writeBe32 (dr.data() + 44, 456789u);
+    dr[49] = 0x01u; // requestingSourceCommunicationTechnology
+    const std::array<std::uint8_t, 6> reqUuid { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    std::memcpy (dr.data() + 50, reqUuid.data(), 6);
+    writeBe16 (dr.data() + 56, 1u);
+    writeBe16 (dr.data() + 58, 77u); // requestingSourceSequenceId
+
+    eeq::audio::PtpDelayRespInfo drInfo {};
+    ASSERT_TRUE (eeq::audio::PtpClock::parsePtpV1DelayResp (dr.data(), dr.size(), drInfo));
+    EXPECT_EQ (drInfo.sequenceId, 77u);
+    EXPECT_EQ (drInfo.requestingPortNumber, 1u);
+    EXPECT_EQ (drInfo.receiveTimestampNs, 1'700'000'123'000'456'789LL);
+    const std::array<std::uint8_t, 8> expectedReqId { 0x11, 0x22, 0x33, 0xFF, 0xFE, 0x44, 0x55, 0x66 };
+    EXPECT_EQ (drInfo.requestingClockId, expectedReqId);
+
+    // Servo stability: realistic Dante PTPv1 two-step (zero Sync originTimestamp, precise Follow_Up)
+    // with +15 ppm drift and a 3 ms OS receive-jitter spike must NOT destabilize freqOffsetPpb.
+    eeq::audio::PtpClock clock;
+    const std::int64_t baseLocalNs = eeq::audio::PtpClock::monotonicNowNs();
+    const std::int64_t baseMasterNs = 1'750'000'000'000'000'000LL;
+    constexpr std::int64_t kIntervalNs = 250'000'000LL; // 4 Hz Sync (typical Dante)
+    constexpr double kDrift = 1.000015;                 // +15 ppm
+
+    for (int i = 0; i < 24; ++i)
+    {
+        const std::int64_t jitterNs = (i == 18) ? 3'000'000LL : 0LL; // 3 ms OS delay spike
+        const std::int64_t localRecvNs = baseLocalNs + static_cast<std::int64_t> (i) * kIntervalNs + jitterNs;
+        const std::int64_t masterTxNs = baseMasterNs
+                                      + static_cast<std::int64_t> (std::llround (
+                                            static_cast<double> (i) * static_cast<double> (kIntervalNs) * kDrift));
+        const auto seqId = static_cast<std::uint16_t> (1000 + i);
+
+        // Two-step Sync carries originTimestamp = 0 like hardware Dante masters
+        const auto syncPkt = buildSyntheticPtpV1Sync (uuid, seqId, true, 0);
+        clock.injectPacketForTest (eeq::audio::PtpClock::kPtpEventPort, syncPkt.data(), syncPkt.size(), localRecvNs);
+
+        const auto fuPkt = buildSyntheticPtpV1FollowUp (uuid, seqId, masterTxNs);
+        clock.injectPacketForTest (eeq::audio::PtpClock::kPtpGeneralPort, fuPkt.data(), fuPkt.size(),
+                                   localRecvNs + 200'000LL);
+    }
+
+    const auto st = clock.getStatus();
+    EXPECT_TRUE (st.locked);
+    EXPECT_EQ (st.ptpVersion, 1);
+    EXPECT_EQ (st.syncCount, 24u);
+    EXPECT_NEAR (st.freqOffsetPpb, 15000, 15000); // stays tightly near +15 ppm despite 3 ms spike
+}
+
+TEST (AoipTests, DanteFlow0100ReusesExistingDestinationAndReturnsStandardErrors)
+{
+    const std::uint16_t txBase = findFreeUdpPortBlock4 (25600);
+    ASSERT_GT (txBase, 0u);
+
+    eeq::audio::DanteConfig txCfg;
+    txCfg.deviceName = "reuse-test-tx";
+    txCfg.bindInterfaceIp = "127.0.0.1";
+    txCfg.sampleRate = 48000;
+    txCfg.txChannels = 2;
+    txCfg.rxChannels = 2;
+    txCfg.customArcPort = txBase;
+    txCfg.enableMdns = false;
+    txCfg.enablePtp = false;
+    txCfg.enableConMon = false;
+
+    eeq::audio::DanteTransport tx;
+    ASSERT_TRUE (tx.startDante (txCfg)) << tx.getDanteStatus().lastError;
+    const auto st = tx.getDanteStatus();
+
+    juce::DatagramSocket rxMediaSock;
+    ASSERT_TRUE (rxMediaSock.bindToPort (0, "127.0.0.1"));
+    const auto rxMediaPort = static_cast<std::uint16_t> (rxMediaSock.getBoundPort());
+
+    juce::DatagramSocket ctrlSock;
+    ASSERT_TRUE (ctrlSock.bindToPort (0, "127.0.0.1"));
+
+    auto rpc = [&] (const std::vector<std::uint8_t>& pkt, eeq::audio::dante::ReqRespPacket& out,
+                    std::array<std::uint8_t, 256>& buf) -> bool
+    {
+        if (ctrlSock.write ("127.0.0.1", st.flowsControlPort, pkt.data(), static_cast<int> (pkt.size())) <= 0)
+            return false;
+        if (ctrlSock.waitUntilReady (true, 500) != 1)
+            return false;
+        const int n = ctrlSock.read (buf.data(), static_cast<int> (buf.size()), false);
+        return n > 0 && eeq::audio::dante::parseReqRespPacket (buf.data(), static_cast<std::size_t> (n), out);
+    };
+
+    std::array<std::uint8_t, 256> buf1 {}, buf2 {}, buf3 {}, buf4 {};
+    eeq::audio::dante::ReqRespPacket rr1 {}, rr2 {}, rr3 {}, rr4 {};
+
+    // First 0x0100 creates flow
+    const auto req1 = eeq::audio::dante::buildFlowRequest0100 (
+        1u, "dm3-rx", "flow-a", { 127, 0, 0, 1 }, rxMediaPort, 48000u, 24u, 32u, { 1 });
+    ASSERT_TRUE (rpc (req1, rr1, buf1));
+    ASSERT_EQ (rr1.opcode2, eeq::audio::dante::kCodeOk);
+    ASSERT_EQ (rr1.contentLen, 6u);
+    eeq::audio::dante::FlowHandle h1 {};
+    std::memcpy (h1.data(), rr1.content, 6);
+    EXPECT_EQ (tx.getDanteStatus().activeTxFlows, 1);
+
+    // Second 0x0100 to same dstIp:dstPort MUST reuse the existing slot and handle
+    const auto req2 = eeq::audio::dante::buildFlowRequest0100 (
+        2u, "dm3-rx", "flow-a", { 127, 0, 0, 1 }, rxMediaPort, 48000u, 24u, 32u, { 1, 2 });
+    ASSERT_TRUE (rpc (req2, rr2, buf2));
+    ASSERT_EQ (rr2.opcode2, eeq::audio::dante::kCodeOk);
+    ASSERT_EQ (rr2.contentLen, 6u);
+    eeq::audio::dante::FlowHandle h2 {};
+    std::memcpy (h2.data(), rr2.content, 6);
+    EXPECT_EQ (h1, h2);
+    EXPECT_EQ (tx.getDanteStatus().activeTxFlows, 1);
+
+    // Wrong sample rate returns kFlowErrSampleRateMismatch (0x0301)
+    const auto reqBadSr = eeq::audio::dante::buildFlowRequest0100 (
+        3u, "dm3-rx", "flow-b", { 127, 0, 0, 1 }, static_cast<std::uint16_t> (rxMediaPort + 1), 96000u, 24u, 32u, { 1 });
+    ASSERT_TRUE (rpc (reqBadSr, rr3, buf3));
+    EXPECT_EQ (rr3.opcode2, eeq::audio::dante::kFlowErrSampleRateMismatch);
+
+    // Unknown handle on 0x0101 returns kFlowErrNotFound (0x0103)
+    const eeq::audio::dante::FlowHandle bogusHandle { 0, 0, 0, 9, 0x99, 0x88 };
+    const auto reqBadStop = eeq::audio::dante::buildFlowStop0101 (4u, bogusHandle);
+    ASSERT_TRUE (rpc (reqBadStop, rr4, buf4));
+    EXPECT_EQ (rr4.opcode2, eeq::audio::dante::kFlowErrNotFound);
+
+    // Clean stop
+    const auto stopPkt = eeq::audio::dante::buildFlowStop0101 (5u, h1);
+    ASSERT_TRUE (rpc (stopPkt, rr4, buf4));
+    EXPECT_EQ (rr4.opcode2, eeq::audio::dante::kCodeOk);
+    EXPECT_EQ (tx.getDanteStatus().activeTxFlows, 0);
+
+    tx.stopDante();
+}
+
+TEST (AoipTests, DanteTxContinuousAudioWithoutUnderrunsUnder256SampleBursts)
+{
+    const std::uint16_t txBase = findFreeUdpPortBlock4 (25800);
+    ASSERT_GT (txBase, 0u);
+
+    eeq::audio::DanteConfig txCfg;
+    txCfg.deviceName = "burst-test-tx";
+    txCfg.bindInterfaceIp = "127.0.0.1";
+    txCfg.sampleRate = 48000;
+    txCfg.txChannels = 2;
+    txCfg.rxChannels = 2;
+    txCfg.rxLatencyMs = 5;
+    txCfg.txLatencyMs = 5;
+    txCfg.customArcPort = txBase;
+    txCfg.enableMdns = false;
+    txCfg.enablePtp = false;
+    txCfg.enableConMon = false;
+
+    eeq::audio::DanteTransport tx;
+    ASSERT_TRUE (tx.startDante (txCfg)) << tx.getDanteStatus().lastError;
+    const auto st = tx.getDanteStatus();
+
+    juce::DatagramSocket rxMediaSock;
+    ASSERT_TRUE (rxMediaSock.bindToPort (0, "127.0.0.1"));
+    const auto rxMediaPort = static_cast<std::uint16_t> (rxMediaSock.getBoundPort());
+
+    juce::DatagramSocket ctrlSock;
+    ASSERT_TRUE (ctrlSock.bindToPort (0, "127.0.0.1"));
+
+    constexpr std::uint16_t kFpp = 32;
+    const auto req = eeq::audio::dante::buildFlowRequest0100 (
+        1u, "burst-rx", "flow-1", { 127, 0, 0, 1 }, rxMediaPort, 48000u, 24u, kFpp, { 1, 2 });
+    ASSERT_GT (ctrlSock.write ("127.0.0.1", st.flowsControlPort, req.data(), static_cast<int> (req.size())), 0);
+    std::array<std::uint8_t, 256> respBuf {};
+    ASSERT_EQ (ctrlSock.waitUntilReady (true, 500), 1);
+    ASSERT_GT (ctrlSock.read (respBuf.data(), static_cast<int> (respBuf.size()), false), 10);
+
+    // Push 256-sample bursts every 5.333 ms (matching AudioEngine::aoipMasterThreadLoop) for ~220 ms
+    constexpr int kBlockFrames = 256;
+    std::vector<float> block (static_cast<std::size_t> (kBlockFrames * 2), 0.25f);
+    std::atomic<bool> producerDone { false };
+    std::thread producer ([&]
+    {
+        auto nextTick = std::chrono::steady_clock::now();
+        for (int b = 0; b < 45; ++b)
+        {
+            tx.pushTxInterleaved (block.data(), kBlockFrames);
+            nextTick += std::chrono::microseconds (5333);
+            std::this_thread::sleep_until (nextTick);
+        }
+        producerDone.store (true, std::memory_order_release);
+    });
+
+    int nonSilentPackets = 0;
+    int silentGapsAfterAudio = 0;
+    bool seenAudio = false;
+    std::array<std::uint8_t, 512> pktBuf {};
+    while (! producerDone.load (std::memory_order_acquire))
+    {
+        if (rxMediaSock.waitUntilReady (true, 10) == 1)
+        {
+            const int n = rxMediaSock.read (pktBuf.data(), static_cast<int> (pktBuf.size()), false);
+            if (n > 9)
+            {
+                std::uint64_t ts = 0;
+                std::vector<float> samples;
+                if (eeq::audio::dante::decodeDanteAudioPacket (pktBuf.data(), static_cast<std::size_t> (n),
+                                                               48000u, 3, 2, ts, samples))
+                {
+                    float peak = 0.0f;
+                    for (float s : samples)
+                        peak = std::max (peak, std::abs (s));
+                    if (peak > 0.1f)
+                    {
+                        seenAudio = true;
+                        ++nonSilentPackets;
+                    }
+                    else if (seenAudio)
+                    {
+                        ++silentGapsAfterAudio;
+                    }
+                }
+            }
+        }
+    }
+
+    producer.join();
+    const auto stats = tx.getStats();
+    tx.stopDante();
+
+    EXPECT_GT (nonSilentPackets, 100);
+    EXPECT_EQ (silentGapsAfterAudio, 0);
+    EXPECT_EQ (stats.txUnderruns, 0u);
 }

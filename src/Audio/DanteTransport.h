@@ -163,12 +163,15 @@ private:
         std::uint32_t dstIpNetOrder = 0;
         std::uint16_t dstPort = 0;
         std::uint16_t fpp = 32;
+        int bytesPerSample = 3;
         std::uint32_t latencyNs = 5000000;
         std::vector<std::optional<std::uint16_t>> localChannelIndices; // 0-based
         net::SocketHandle sock = net::kInvalidSocket;
         std::int64_t lastKeepaliveMs = 0;
+        std::int64_t lastKeepalivePollMs = 0;
         std::uint64_t nextReadPos = 0;
         std::uint64_t nextTxTsSamples = 0;
+        bool prebuffered = false;
         bool hasSentAudio = false;
         std::int64_t nextSendTimeNs = 0;
         int mcastBundleId = 0;
@@ -300,6 +303,7 @@ private:
     // Shared lock-free TX history buffer (single producer: audio thread; N readers: TX flows)
     // Heap-allocated in constructor to avoid placing ~4 MB of ring buffers on the stack.
     alignas (64) std::atomic<std::uint64_t> txWritePos_ { 0 };
+    std::atomic<std::uint32_t> txLastBlockFrames_ { 0 };
     std::unique_ptr<std::array<std::array<float, kRingCapacity>, kMaxChannels>> txRing_;
 
     // Per-channel lock-free SPSC RX rings (single producer: RX media thread; single consumer: audio thread)

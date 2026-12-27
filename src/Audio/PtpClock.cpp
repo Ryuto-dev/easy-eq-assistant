@@ -147,7 +147,9 @@ bool PtpClock::parsePtpV1Sync (const std::uint8_t* data, std::size_t len, PtpSyn
     out.version = 1;
     out.domain = 0;
     out.sequenceId = readBeU16 (data + 30);
-    out.twoStep = (flags & 0x0200u) != 0u;
+    // IEEE 1588-2002 (PTPv1): PTP_ASSIST (two-step / Follow_Up follows) is bit 3 (0x0008).
+    // (0x0200 is PTPv2 twoStepFlag, not PTPv1.)
+    out.twoStep = (flags & 0x0008u) != 0u;
     out.clockId = expandUuidToEui64 (data + 22);
     out.sourcePortNumber = readBeU16 (data + 28);
     out.originTimestampNs = originNs;
@@ -184,7 +186,14 @@ bool PtpClock::parsePtpV1FollowUp (const std::uint8_t* data, std::size_t len, Pt
 
 bool PtpClock::parsePtpV1DelayResp (const std::uint8_t* data, std::size_t len, PtpDelayRespInfo& out) noexcept
 {
-    if (data == nullptr || len < 56)
+    // IEEE 1588-2002 Delay_Resp layout:
+    //   0..39: common header
+    //  40..47: delayReceiptTimestamp (4B sec + 4B ns)
+    //  48..49: reserved + requestingSourceCommunicationTechnology
+    //  50..55: requestingSourceUuid (6B)
+    //  56..57: requestingSourcePortId (2B)
+    //  58..59: requestingSourceSequenceId (2B)
+    if (data == nullptr || len < 60)
         return false;
 
     if (readBeU16 (data + 0) != 1u)
@@ -202,11 +211,11 @@ bool PtpClock::parsePtpV1DelayResp (const std::uint8_t* data, std::size_t len, P
     out = {};
     out.version = 1;
     out.domain = 0;
-    out.sequenceId = readBeU16 (data + 30);
+    out.sequenceId = readBeU16 (data + 58);
     out.receiveTimestampNs = recvNs;
     out.correctionNs = 0;
-    out.requestingClockId = expandUuidToEui64 (data + 48);
-    out.requestingPortNumber = readBeU16 (data + 54);
+    out.requestingClockId = expandUuidToEui64 (data + 50);
+    out.requestingPortNumber = readBeU16 (data + 56);
     return true;
 }
 
@@ -437,6 +446,9 @@ bool PtpClock::start (const juce::String& bindInterfaceIp,
         hasPrevSync_ = false;
         prevMasterTxNs_ = 0;
         prevLocalSyncRecvNs_ = 0;
+        hasAnchor_ = false;
+        anchorMasterTxNs_ = 0;
+        anchorLocalRecvNs_ = 0;
         lastSyncLocalRecvNs_ = 0;
         lastSyncMasterTxNs_ = 0;
         lastSyncPredictedPtpNs_ = 0;
@@ -677,25 +689,64 @@ void PtpClock::updateServoLocked (std::int64_t masterTxNs,
         nextOv.basePtpNs = targetPtpNs;
         nextOv.freqScale = 0.0;
         hasPrevSync_ = false;
+        hasAnchor_ = true;
+        anchorMasterTxNs_ = masterTxNs;
+        anchorLocalRecvNs_ = localSyncRecvNs;
     }
     else
     {
         const auto dtLocal = localSyncRecvNs - prevLocalSyncRecvNs_;
-        if (hasPrevSync_ && dtLocal > kMinFreqEstDtNs)
+        const bool isOutlierSpike = (syncCount_ >= 8) && (std::abs (offsetNs) > 2'000'000LL);
+
+        if (hasAnchor_)
         {
-            const auto dtMaster = masterTxNs - prevMasterTxNs_;
-            const double rawFreqErr = std::clamp (static_cast<double> (dtMaster - dtLocal) / static_cast<double> (dtLocal),
-                                                  -kMaxRawDrift, kMaxRawDrift);
-            const double phaseRateErr = std::clamp (static_cast<double> (offsetNs) / static_cast<double> (dtLocal),
-                                                    -kMaxRawDrift, kMaxRawDrift);
-            const double freqErr = rawFreqErr - currentOv.freqScale;
-            nextOv.freqScale = std::clamp (currentOv.freqScale + kServoKp * freqErr + kServoKi * phaseRateErr,
-                                           -kMaxFreqScale, kMaxFreqScale);
+            const auto anchorDtLocal = localSyncRecvNs - anchorLocalRecvNs_;
+            if (anchorDtLocal > kMinFreqEstDtNs)
+            {
+                const auto anchorDtMaster = masterTxNs - anchorMasterTxNs_;
+                const double longTermFreq = std::clamp (
+                    static_cast<double> (anchorDtMaster - anchorDtLocal) / static_cast<double> (anchorDtLocal),
+                    -kMaxRawDrift, kMaxRawDrift);
+                const double effDt = static_cast<double> (std::max<std::int64_t> (dtLocal, 125'000'000LL));
+                const double phaseRateErr = std::clamp (static_cast<double> (offsetNs) / effDt,
+                                                        -50.0e-6, 50.0e-6);
+
+                double alpha = (syncCount_ < 16) ? kServoKp : 0.06;
+                double ki = (syncCount_ < 16) ? kServoKi : 0.015;
+                if (isOutlierSpike)
+                {
+                    alpha *= 0.25;
+                    ki *= 0.25;
+                }
+
+                const double freqErr = longTermFreq - currentOv.freqScale;
+                nextOv.freqScale = std::clamp (currentOv.freqScale + alpha * freqErr + ki * phaseRateErr,
+                                               -kMaxFreqScale, kMaxFreqScale);
+
+                // Keep a 30..60s sliding baseline so crystal temperature drift is tracked smoothly
+                constexpr std::int64_t kMaxAnchorWindowNs = 60'000'000'000LL;
+                if (anchorDtLocal > kMaxAnchorWindowNs && ! isOutlierSpike)
+                {
+                    anchorLocalRecvNs_ += anchorDtLocal / 2;
+                    anchorMasterTxNs_ += anchorDtMaster / 2;
+                }
+            }
+        }
+        else
+        {
+            hasAnchor_ = true;
+            anchorMasterTxNs_ = masterTxNs;
+            anchorLocalRecvNs_ = localSyncRecvNs;
         }
 
+        const double pullGain = (syncCount_ < 8) ? kPhasePullGain : (isOutlierSpike ? 0.02 : 0.08);
+        const std::int64_t rawPhaseStep = static_cast<std::int64_t> (std::llround (static_cast<double> (offsetNs) * pullGain));
+        const std::int64_t clampedPhaseStep = (syncCount_ < 8)
+                                                  ? std::clamp<std::int64_t> (rawPhaseStep, -2'000'000LL, 2'000'000LL)
+                                                  : std::clamp<std::int64_t> (rawPhaseStep, -100'000LL, 200'000LL);
+
         nextOv.baseLocalNs = localSyncRecvNs;
-        nextOv.basePtpNs = predictedPtpNs
-                         + static_cast<std::int64_t> (std::llround (static_cast<double> (offsetNs) * kPhasePullGain));
+        nextOv.basePtpNs = predictedPtpNs + clampedPhaseStep;
     }
 
     writeOverlay (nextOv);
@@ -884,6 +935,8 @@ void PtpClock::sendDelayReqIfDue (std::int64_t nowLocalNs)
 
 void PtpClock::runLoop()
 {
+    net::setRealtimeAudioThreadPriority();
+
     std::array<std::uint8_t, 2048> buffer {};
     const net::SocketHandle sockets[2] = { eventSock_, generalSock_ };
     bool readable[2] = { false, false };
@@ -891,7 +944,7 @@ void PtpClock::runLoop()
     while (! stopRequested_.load (std::memory_order_acquire))
     {
         const auto count = net::waitReadableMulti (sockets, 2, readable, 20);
-        const auto recvNs = monotonicNowNs();
+        auto nowNs = monotonicNowNs();
 
         if (count > 0)
         {
@@ -902,7 +955,8 @@ void PtpClock::runLoop()
                     const auto n = net::recvFrom (eventSock_, buffer.data(), buffer.size());
                     if (n <= 0)
                         break;
-                    handlePacket (static_cast<int> (kPtpEventPort), buffer.data(), static_cast<std::size_t> (n), recvNs);
+                    nowNs = monotonicNowNs();
+                    handlePacket (static_cast<int> (kPtpEventPort), buffer.data(), static_cast<std::size_t> (n), nowNs);
                 }
             }
 
@@ -913,12 +967,24 @@ void PtpClock::runLoop()
                     const auto n = net::recvFrom (generalSock_, buffer.data(), buffer.size());
                     if (n <= 0)
                         break;
-                    handlePacket (static_cast<int> (kPtpGeneralPort), buffer.data(), static_cast<std::size_t> (n), recvNs);
+                    nowNs = monotonicNowNs();
+                    handlePacket (static_cast<int> (kPtpGeneralPort), buffer.data(), static_cast<std::size_t> (n), nowNs);
                 }
             }
         }
 
-        sendDelayReqIfDue (recvNs);
+        {
+            std::lock_guard<std::mutex> lock (stateMutex_);
+            if (locked_ && lastSyncLocalRecvNs_ > 0 && (nowNs - lastSyncLocalRecvNs_) > kMasterTimeoutNs)
+            {
+                locked_ = false;
+                auto ov = getOverlay();
+                ov.locked = false;
+                writeOverlay (ov);
+            }
+        }
+
+        sendDelayReqIfDue (nowNs);
     }
 }
 
