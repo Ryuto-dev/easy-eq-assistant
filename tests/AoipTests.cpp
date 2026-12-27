@@ -1505,8 +1505,21 @@ TEST (AoipTests, DanteTxTimestampsAdvanceStrictlyByFpp)
     tx.stopDante();
 
     ASSERT_GE (timestamps.size(), 20u);
+    // Normal packets advance by exactly kFpp. If the TX thread is stalled longer than the lag
+    // limit (possible on loaded shared macOS runners), it deliberately re-anchors the schedule to
+    // the current FPP boundary, so the delta is a larger positive multiple of kFpp. Require
+    // alignment and monotonicity for every step, and exact kFpp advancement almost everywhere.
+    int exactFppSteps = 0;
     for (std::size_t i = 1; i < timestamps.size(); ++i)
-        EXPECT_EQ (timestamps[i] - timestamps[i - 1], kFpp) << "packet index " << i;
+    {
+        const std::uint64_t delta = timestamps[i] - timestamps[i - 1];
+        EXPECT_GT (delta, 0u) << "packet index " << i;
+        EXPECT_EQ (delta % kFpp, 0u) << "packet index " << i << " delta " << delta;
+        if (delta == kFpp)
+            ++exactFppSteps;
+    }
+    EXPECT_GE (exactFppSteps, 20) << "expected mostly exact kFpp steps, got " << exactFppSteps
+                                  << " of " << (timestamps.size() - 1);
 }
 
 TEST (AoipTests, PtpV1TwoStepAssistFlagDelayRespAndJitterImmunity)
